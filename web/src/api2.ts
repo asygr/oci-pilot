@@ -354,7 +354,7 @@ export const api2 = {
   }) => req('/tasks/rescue', post(p)),
 
   // install agent / reinstall OS on an existing instance (background tasks)
-  installAgentOn: (id: string, iid: string, region: string, p: { server_url: string; key_id?: string; private_key?: string }) =>
+  installAgentOn: (id: string, iid: string, region: string, p: { server_url: string; key_id?: string; private_key?: string; save_key?: boolean }) =>
     req<TaskView>(withQ(`/accounts/${id}/instances/${iid}/agent-install`, rq(region)), post(p)),
   reinstallOs: (
     id: string,
@@ -372,7 +372,7 @@ export const api2 = {
       ssh_port: number
       install_agent: boolean
       confirm: string
-      login: { key_id?: string; private_key?: string }
+      login: { key_id?: string; private_key?: string; save_key?: boolean }
     },
   ) => req<TaskView>(withQ(`/accounts/${id}/instances/${iid}/dd`, rq(region)), post(p)),
 

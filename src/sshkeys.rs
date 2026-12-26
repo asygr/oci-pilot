@@ -94,6 +94,21 @@ pub fn generate(name: &str) -> Result<SshKey> {
     Ok(build(name, public, private, "generated"))
 }
 
+/// Keep a private key that was pasted for a one-off login, so machines launched with the same
+/// key match it from now on. Fills in the private half of a public-only entry; returns its name.
+pub fn remember_private(cfg: &mut AppConfig, pem: &str, name: &str) -> Result<String> {
+    let public = public_from_private(pem, "oci-pilot")?;
+    let body = key_body(&public);
+    if let Some(k) = cfg.ssh_keys.iter_mut().find(|k| key_body(&k.public_key) == body) {
+        if k.private_key.is_empty() {
+            k.private_key = pem.trim().to_string() + "\n";
+        }
+        return Ok(k.name.clone());
+    }
+    cfg.ssh_keys.push(build(name, public, pem.trim().to_string() + "\n", "imported"));
+    Ok(name.to_string())
+}
+
 /// Merge keys from a backup. Never drops local keys: a lost private key means a lost machine.
 pub fn merge(cfg: &mut AppConfig, incoming: Vec<SshKey>, default_id: Option<String>, replace_default: bool) {
     let default_body = incoming.iter().find(|k| Some(&k.id) == default_id.as_ref()).map(|k| key_body(&k.public_key));
@@ -412,6 +427,27 @@ mod tests {
 
     fn account(default: Option<&str>) -> AccountConfig {
         crate::config::parse_oci_ini("a".into(), "user=u\nfingerprint=f\ntenancy=t\nregion=r", "k".into(), default.map(String::from)).unwrap()
+    }
+
+    #[test]
+    fn pasted_key_is_remembered_once() {
+        let mut cfg = AppConfig::default();
+        let k = generate("x").unwrap();
+        // first time: a new imported entry, with the public half derived
+        assert_eq!(remember_private(&mut cfg, &k.private_key, "m1 的登录密钥").unwrap(), "m1 的登录密钥");
+        assert_eq!(cfg.ssh_keys.len(), 1);
+        assert_eq!(key_body(&cfg.ssh_keys[0].public_key), key_body(&k.public_key));
+        assert_eq!(cfg.ssh_keys[0].source, "imported");
+        // same key again (pasted for another machine): no duplicate
+        remember_private(&mut cfg, &k.private_key, "m2 的登录密钥").unwrap();
+        assert_eq!(cfg.ssh_keys.len(), 1);
+        // a public-only entry gets its private half filled in
+        let other = generate("y").unwrap();
+        cfg.ssh_keys.push(SshKey { private_key: String::new(), ..other.clone() });
+        assert_eq!(remember_private(&mut cfg, &other.private_key, "z").unwrap(), "y");
+        assert_eq!(cfg.ssh_keys.len(), 2);
+        assert!(!cfg.ssh_keys[1].private_key.is_empty());
+        assert!(remember_private(&mut cfg, "not a key", "w").is_err());
     }
 
     #[test]

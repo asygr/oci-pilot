@@ -32,6 +32,8 @@ function LoginFields({
   setKeyId,
   pasted,
   setPasted,
+  saveKey,
+  setSaveKey,
 }: {
   keys: SshKeyInfo[]
   inst: FleetInstance
@@ -40,6 +42,8 @@ function LoginFields({
   setKeyId: (v: string) => void
   pasted: string
   setPasted: (v: string) => void
+  saveKey: boolean
+  setSaveKey: (v: boolean) => void
 }) {
   if (hasAgent)
     return (
@@ -49,19 +53,29 @@ function LoginFields({
     )
   const launched = findKey(keys, inst.ssh_authorized_keys)
   const usable = keys.filter((k) => k.has_private_key)
+  // Machines launched outside the panel (or before the key library) have no private key here.
+  const nothing = !launched?.has_private_key && usable.length === 0
   return (
     <Field
       label="登录现在的系统"
       hint={
         keyId === 'paste'
-          ? '只用于这一次，不会保存'
+          ? undefined
           : launched?.has_private_key && !keyId
             ? `用创建时的密钥「${launched.name}」，依次尝试 ubuntu / opc / root`
             : undefined
       }
     >
+      {nothing && (
+        <p className="mb-2 rounded-md bg-surface-2 px-3 py-2 text-[12px] text-ink-2">
+          {launched
+            ? `这台机器创建时用的是「${launched.name}」，但库里只有它的公钥，没有私钥。`
+            : '密钥库里没有这台机器的私钥（它是用你自己的密钥创建的）。'}
+          把你平时登录这台机器用的私钥粘贴到下面即可。
+        </p>
+      )}
       <Select value={keyId} onChange={(e) => setKeyId(e.target.value)}>
-        <option value="">{launched?.has_private_key ? `创建时的密钥（${launched.name}）` : '自动匹配密钥库'}</option>
+        {!nothing && <option value="">{launched?.has_private_key ? `创建时的密钥（${launched.name}）` : '自动匹配密钥库'}</option>}
         {usable.map((k) => (
           <option key={k.id} value={k.id}>
             {k.name}
@@ -77,6 +91,12 @@ function LoginFields({
           onChange={(e) => setPasted(e.target.value)}
         />
       )}
+      {keyId === 'paste' && (
+        <label className="mt-2 flex items-start gap-2 text-[12px] text-ink-2">
+          <input type="checkbox" className="mt-0.5" checked={saveKey} onChange={(e) => setSaveKey(e.target.checked)} />
+          <span>存进密钥库。用同一把密钥创建的其他机器，以后不用再粘贴，会自动匹配。</span>
+        </label>
+      )}
     </Field>
   )
 }
@@ -90,6 +110,7 @@ export function useRemoteActions() {
   const [hasAgent, setHasAgent] = useState(false)
   const [keyId, setKeyId] = useState('')
   const [pasted, setPasted] = useState('')
+  const [saveKey, setSaveKey] = useState(true)
   const [os, setOs] = useState('debian')
   const [version, setVersion] = useState('12')
   const [winImage, setWinImage] = useState(WIN_IMAGES[0].name)
@@ -104,7 +125,14 @@ export function useRemoteActions() {
 
   useEffect(() => {
     if (!inst) return
-    api.listSshKeys().then(setKeys, () => setKeys([]))
+    api.listSshKeys().then(
+      (ks) => {
+        setKeys(ks)
+        // No private key the panel could use: go straight to pasting one.
+        if (!findKey(ks, inst.ssh_authorized_keys)?.has_private_key && !ks.some((k) => k.has_private_key)) setKeyId('paste')
+      },
+      () => setKeys([]),
+    )
     api.listAgents().then(
       (a) => setHasAgent(a.some((x) => x.online && x.metrics?.public_ip && x.metrics.public_ip === inst.public_ip)),
       () => setHasAgent(false),
@@ -116,6 +144,7 @@ export function useRemoteActions() {
     setInst(i)
     setKeyId('')
     setPasted('')
+    setSaveKey(true)
     setConfirm('')
     setWinPass('')
     setPort('')
@@ -144,7 +173,7 @@ export function useRemoteActions() {
     ]
   }
 
-  const login = () => (keyId === 'paste' ? { private_key: pasted } : keyId ? { key_id: keyId } : {})
+  const login = () => (keyId === 'paste' ? { private_key: pasted, save_key: saveKey } : keyId ? { key_id: keyId } : {})
   const server_url = window.location.origin + window.location.pathname.replace(/\/$/, '')
   const distro = LINUX.find((d) => d.key === os)
   const windows = os === 'windows'
@@ -220,7 +249,7 @@ export function useRemoteActions() {
       {inst && mode === 'agent' && (
         <div className="space-y-4">
           {LOCAL_ORIGIN && <p className="rounded-md bg-warn-soft px-3 py-2 text-warn">当前用内网地址打开面板，服务器连不回来。请用公网地址打开面板再安装。</p>}
-          <LoginFields keys={keys} inst={inst} hasAgent={hasAgent} keyId={keyId} setKeyId={setKeyId} pasted={pasted} setPasted={setPasted} />
+          <LoginFields keys={keys} inst={inst} hasAgent={hasAgent} keyId={keyId} setKeyId={setKeyId} pasted={pasted} setPasted={setPasted} saveKey={saveKey} setSaveKey={setSaveKey} />
           <p className="text-[12px] text-ink-3">装好后在「节点控制」里查看；这台机器之后的 OCI API 请求也会经它发出。</p>
         </div>
       )}
@@ -322,7 +351,7 @@ export function useRemoteActions() {
               </Select>
             </Field>
           )}
-          <LoginFields keys={keys} inst={inst} hasAgent={hasAgent} keyId={keyId} setKeyId={setKeyId} pasted={pasted} setPasted={setPasted} />
+          <LoginFields keys={keys} inst={inst} hasAgent={hasAgent} keyId={keyId} setKeyId={setKeyId} pasted={pasted} setPasted={setPasted} saveKey={saveKey} setSaveKey={setSaveKey} />
           {agentOk ? (
             <label className="flex items-center gap-2">
               <input type="checkbox" checked={withAgent} disabled={LOCAL_ORIGIN} onChange={(e) => setWithAgent(e.target.checked)} />

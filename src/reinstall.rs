@@ -150,6 +150,17 @@ struct LoginReq {
     username: Option<String>,
     #[serde(default)]
     port: Option<u16>,
+    /// Also keep the pasted private key in the library.
+    #[serde(default)]
+    save_key: bool,
+}
+
+/// Store the pasted key when asked (after it has been checked to be a private key).
+async fn keep_pasted(st: &AppState, r: &LoginReq, inst: &InstanceInfo) -> Result<()> {
+    let Some(pem) = r.private_key.as_deref().map(str::trim).filter(|s| !s.is_empty() && r.save_key) else { return Ok(()) };
+    let mut cfg = st.config.write().await;
+    crate::sshkeys::remember_private(&mut cfg, pem, &format!("{} 的登录密钥", inst.display_name))?;
+    crate::api::save(st, &cfg).await
 }
 
 async fn instance(c: &crate::oci::OciClient, iid: &str) -> Result<InstanceInfo> {
@@ -222,6 +233,7 @@ async fn start_agent_install(st: &AppState, id: &str, iid: &str, region: &Option
     ensure!(crate::agent::hub().online_by_ip(&ip).await.is_none(), "这台机器的 Agent 已经在线了");
     let key = login_key(&st.config.read().await.ssh_keys, &inst, &r.login)?;
     let ssh = ssh_for(&ip, key, &r.login).ok_or_else(|| anyhow!("面板没有这台机器的私钥：请选一个密钥或粘贴登录用的私钥"))?;
+    keep_pasted(st, &r.login, &inst).await?;
     let node = crate::agent::ensure_node(st, &inst.display_name, &acc.id, Some(&ip)).await?;
     let notify = st.config.read().await.notify.clone();
     let params = json!({ "instance_id": iid.to_string(), "instance_name": inst.display_name, "ip": ip });
@@ -362,6 +374,7 @@ async fn start_reinstall(st: &AppState, id: &str, iid: &str, region: &Option<Str
         login.is_some() || crate::agent::hub().online_by_ip(&ip).await.is_some(),
         "这台机器没有在线的 Agent，面板也没有它的私钥：请先安装 Agent，或粘贴登录用的私钥"
     );
+    keep_pasted(st, &r.login, &inst).await?;
     let key = if windows { None } else { Some(target_key(st, r.new_key_id.as_deref(), &inst.display_name).await?) };
     let script = reinstall_script(&target.args(key.as_ref().map(|k| k.0.public_key.as_str()).unwrap_or(""), port)?);
     let secret = match &target {
