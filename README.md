@@ -57,7 +57,8 @@
 - **账号类型自动识别与试用期告警**：结合计算限额与注册时间自动区分 `永久免费（FREE）`、`30 天试用（TRIAL，自动计算剩余天数）`、`按量付费（PAYG）`；后台巡检在试用期剩余 ≤ 3 天时自动推送到期提醒。
 - **分组与全局范围**：支持为账号批量设置分组（如 `欧洲`、`亚洲`、`美西`），顶部范围选择器支持按全部 / 分组 / 单号即时过滤全站资源。
 - **代理自动分配**：在「租户账号 → 代理池」填一次代理列表，新导入的账号自动分到用得最少的代理，也可一键补给没有代理的账号；账号下有在线 Agent 节点时，API 请求自动从那台机器发出，离线时回到代理。
-- **DD 重装系统**：实例「更多操作 → DD 重装系统」，用开源脚本 [bin456789/reinstall](https://github.com/bin456789/reinstall) 换成 Debian / Ubuntu / Rocky / Alma / Oracle Linux / Alpine，新系统只能用密钥库里的密钥以 root 登录；装好后面板自动连上并重装 Agent，进度在「后台任务」。
+- **DD 重装系统**：实例「更多操作 → DD 重装系统」，用开源脚本 [bin456789/reinstall](https://github.com/bin456789/reinstall)：18 个 Linux 发行版任选版本（Debian、Ubuntu、Rocky、Alma、Oracle Linux、CentOS Stream、Fedora、Alpine、openSUSE、Arch、Kali、openEuler、龙蜥、OpenCloudOS、Gentoo、安同、NixOS、飞牛），也可装 Windows（11 / 10 LTSC / Server 2019–2025，需设置密码）或写入自定义镜像。Linux 新系统只能用密钥库里的密钥以 root 登录；装好后面板自动连上并重装 Agent，进度在「后台任务」。
+- **Agent 监控**：装了 Agent 的机器，实例「监控」页显示 Agent 上报的 CPU / 内存 / 硬盘 / 网络（按分钟保留 7 天）以及 7 天 P95，云监控插件不可用时（例如 DD 之后）自动改用 Agent 数据。
 - **给现有实例装 Agent**：不是面板创建的机器，在「更多操作 → 安装 Agent」，面板用密钥库里的私钥（或临时粘贴的私钥）SSH 上去自动安装；已有在线 Agent 的机器直接经 Agent 执行。需要用公网地址打开面板。
 - **批量运维**：批量探活、批量同步元数据、**批量设置出口代理（支持单代理或代理池轮询分配，HTTP / HTTPS / SOCKS5）**、批量放通全部安全列表、批量创建抢机任务、导出账号 CSV。
 - **健康巡检历史**：自动记录每个账号最近 30 次探活/巡检结果、响应延迟与连续失败次数，落盘保存至 `data/health_history.json`。

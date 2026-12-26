@@ -13,6 +13,7 @@ mod tgbot;
 mod updater;
 mod selfupdate;
 mod sshkeys;
+mod agent_history;
 mod proxypool;
 mod reinstall;
 mod remote;

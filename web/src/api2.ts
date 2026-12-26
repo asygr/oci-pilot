@@ -1,4 +1,4 @@
-import { enc, post, put, req, rq, TaskView, withQ } from './api'
+import { AgentMetrics, enc, post, put, req, rq, TaskView, withQ } from './api'
 
 const del = (): RequestInit => ({ method: 'DELETE' })
 const patch = (body: unknown): RequestInit => ({ method: 'PATCH', body: JSON.stringify(body) })
@@ -59,6 +59,19 @@ export interface InstanceMetrics {
   disk_write: Point[]
   errors: string[]
   agent_note?: string | null
+}
+
+/** Monitoring from the oci-pilot agent on an instance (matched by public IP). */
+export interface AgentMonitor {
+  agent: { id: string; name: string; online: boolean; last_seen_at: string; metrics: AgentMetrics } | null
+  interval_sec: number
+  cpu: Point[]
+  memory: Point[]
+  disk: Point[]
+  /** bytes per second */
+  net_in: Point[]
+  net_out: Point[]
+  week: { hours: number; cpu_p95?: number | null; mem_p95?: number | null }
 }
 
 export interface IdleCheck {
@@ -279,6 +292,7 @@ export const api2 = {
     req<InstanceMetrics>(withQ(`/accounts/${id}/instances/${inst}/metrics`, rq(region), `range=${range}`, vnic ? `vnic_id=${enc(vnic)}` : '')),
   idleCheck: (id: string, inst: string, region: string, shape: string) =>
     req<IdleCheck>(withQ(`/accounts/${id}/instances/${inst}/idle-check`, rq(region), `shape=${enc(shape)}`)),
+  agentMetrics: (ip: string, range: string) => req<AgentMonitor>(withQ(`/agents/by-ip/${enc(ip)}/metrics`, `range=${range}`)),
   enableMonitoring: (id: string, inst: string, region: string) => req(withQ(`/accounts/${id}/instances/${inst}/enable-monitoring`, rq(region)), post()),
   accountEgress: (id: string, region?: string) => req<EgressReport[]>(withQ(`/accounts/${id}/egress`, rq(region))),
   fleetEgress: () => req<FleetEgress[]>('/fleet/egress'),
@@ -346,7 +360,20 @@ export const api2 = {
     id: string,
     iid: string,
     region: string,
-    p: { server_url: string; os: string; version: string; new_key_id?: string; ssh_port: number; install_agent: boolean; confirm: string; login: { key_id?: string; private_key?: string } },
+    p: {
+      server_url: string
+      os: string
+      version: string
+      image_name?: string
+      lang?: string
+      password?: string
+      img?: string
+      new_key_id?: string
+      ssh_port: number
+      install_agent: boolean
+      confirm: string
+      login: { key_id?: string; private_key?: string }
+    },
   ) => req<TaskView>(withQ(`/accounts/${id}/instances/${iid}/dd`, rq(region)), post(p)),
 
   // automation

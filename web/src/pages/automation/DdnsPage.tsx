@@ -3,7 +3,7 @@ import { CheckCircle2, Globe2, KeyRound, Pencil, Plus, RefreshCw, Trash2 } from 
 import { api2, DdnsRecord, DnsKind, DnsProvider } from '../../api2'
 import { useApp } from '../../app/store'
 import { fmtAgo } from '../../lib/format'
-import { errMsg, useAsync } from '../../lib/hooks'
+import { errMsg, useAsync, asArray } from '../../lib/hooks'
 import { Badge, ErrorBanner, Field, PageHeader, Section } from '../../ui/bits'
 import { ConfirmDialog, Dialog } from '../../ui/overlay'
 import { useToast } from '../../ui/toast'
@@ -80,7 +80,7 @@ export function DdnsPage() {
           </button>
         }
       >
-        {(recs.data ?? []).length === 0 ? (
+        {asArray(recs.data).length === 0 ? (
           <p className="px-4 py-8 text-center text-ink-3">{provs.data?.length ? '还没有记录。' : '先在下方添加一个 DNS 服务商，再添加记录。'}</p>
         ) : (
           <table className="tbl">
@@ -94,7 +94,7 @@ export function DdnsPage() {
               </tr>
             </thead>
             <tbody>
-              {(recs.data ?? []).map((x) => (
+              {asArray(recs.data).map((x) => (
                 <tr key={x.id}>
                   <td>
                     <span className="mono font-medium">{x.fqdn}</span> <Badge>{x.record_type}</Badge> {!x.enabled && <Badge>暂停</Badge>}
@@ -144,12 +144,12 @@ export function DdnsPage() {
           </button>
         }
       >
-        {(provs.data ?? []).length === 0 ? (
+        {asArray(provs.data).length === 0 ? (
           <p className="px-4 py-8 text-center text-ink-3">支持 Cloudflare、阿里云、DNSPod、Namecheap。密钥加密保存在面板本地。</p>
         ) : (
           <table className="tbl">
             <tbody>
-              {(provs.data ?? []).map((x) => (
+              {asArray(provs.data).map((x) => (
                 <tr key={x.id}>
                   <td className="font-medium">{x.name}</td>
                   <td className="text-ink-2">{KINDS[x.kind]?.label ?? x.kind}</td>
@@ -260,7 +260,7 @@ export function DdnsPage() {
             <div className="grid grid-cols-2 gap-3">
               <Field label="DNS 服务商">
                 <Select className="select" value={r.provider_id} onChange={(e) => setR({ ...r, provider_id: e.target.value })}>
-                  {(provs.data ?? []).map((x) => (
+                  {asArray(provs.data).map((x) => (
                     <option key={x.id} value={x.id}>
                       {x.name}
                     </option>

@@ -155,9 +155,14 @@ export function LineChart({
                 {fmtTick(t, span)}
               </text>
             ))}
-            {series.map((s) => (
-              <path key={s.name} d={path(s.points)} fill="none" stroke={s.color} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
-            ))}
+            {series.map((s) =>
+              s.points.length === 1 ? (
+                // a single point draws no line: show it as a dot
+                <circle key={s.name} cx={x(s.points[0][0])} cy={y(s.points[0][1])} r={3.5} fill={s.color} />
+              ) : (
+                <path key={s.name} d={path(s.points)} fill="none" stroke={s.color} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
+              ),
+            )}
             {ht != null && (
               <>
                 <line x1={x(ht)} x2={x(ht)} y1={PAD.t} y2={PAD.t + ih} stroke="var(--ink-3)" strokeWidth={1} />

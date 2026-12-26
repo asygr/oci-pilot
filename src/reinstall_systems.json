@@ -1,0 +1,291 @@
+{
+  "_comment": "Systems offered by DD reinstall. Checked against verify_os_name in bin456789/reinstall (see the test in src/reinstall.rs). Used by the backend (include_str!) and the web UI.",
+  "linux": [
+    {
+      "key": "debian",
+      "name": "Debian",
+      "versions": [
+        "13",
+        "12",
+        "11",
+        "10",
+        "9"
+      ],
+      "default": "12",
+      "ids": [
+        "debian"
+      ],
+      "agent": true
+    },
+    {
+      "key": "ubuntu",
+      "name": "Ubuntu",
+      "versions": [
+        "26.10",
+        "26.04",
+        "24.04",
+        "22.04",
+        "20.04",
+        "18.04"
+      ],
+      "default": "24.04",
+      "ids": [
+        "ubuntu"
+      ],
+      "agent": true
+    },
+    {
+      "key": "rocky",
+      "name": "Rocky Linux",
+      "versions": [
+        "10",
+        "9",
+        "8"
+      ],
+      "default": "9",
+      "ids": [
+        "rocky"
+      ],
+      "agent": true
+    },
+    {
+      "key": "almalinux",
+      "name": "AlmaLinux",
+      "versions": [
+        "10",
+        "9",
+        "8"
+      ],
+      "default": "9",
+      "ids": [
+        "almalinux"
+      ],
+      "agent": true
+    },
+    {
+      "key": "oracle",
+      "name": "Oracle Linux",
+      "versions": [
+        "10",
+        "9",
+        "8"
+      ],
+      "default": "9",
+      "ids": [
+        "ol"
+      ],
+      "agent": true
+    },
+    {
+      "key": "centos",
+      "name": "CentOS Stream",
+      "versions": [
+        "10",
+        "9"
+      ],
+      "default": "9",
+      "ids": [
+        "centos"
+      ],
+      "agent": true
+    },
+    {
+      "key": "fedora",
+      "name": "Fedora",
+      "versions": [
+        "45",
+        "44"
+      ],
+      "default": "44",
+      "ids": [
+        "fedora"
+      ],
+      "agent": true
+    },
+    {
+      "key": "alpine",
+      "name": "Alpine",
+      "versions": [
+        "3.25",
+        "3.24",
+        "3.23",
+        "3.22"
+      ],
+      "default": "3.23",
+      "ids": [
+        "alpine"
+      ],
+      "agent": false
+    },
+    {
+      "key": "opensuse",
+      "name": "openSUSE",
+      "versions": [
+        "16.1",
+        "16.0",
+        "tumbleweed"
+      ],
+      "default": "16.0",
+      "ids": [
+        "opensuse-leap",
+        "opensuse-tumbleweed",
+        "opensuse"
+      ],
+      "agent": true
+    },
+    {
+      "key": "arch",
+      "name": "Arch Linux",
+      "versions": [],
+      "default": "",
+      "ids": [
+        "arch"
+      ],
+      "agent": true
+    },
+    {
+      "key": "kali",
+      "name": "Kali",
+      "versions": [
+        "rolling",
+        "last-snapshot"
+      ],
+      "default": "rolling",
+      "ids": [
+        "kali"
+      ],
+      "agent": true
+    },
+    {
+      "key": "openeuler",
+      "name": "openEuler",
+      "versions": [
+        "26.09",
+        "24.03",
+        "22.03",
+        "20.03"
+      ],
+      "default": "24.03",
+      "ids": [
+        "openeuler"
+      ],
+      "agent": true
+    },
+    {
+      "key": "anolis",
+      "name": "Anolis OS（龙蜥）",
+      "versions": [
+        "23",
+        "8",
+        "7"
+      ],
+      "default": "8",
+      "ids": [
+        "anolis"
+      ],
+      "agent": true
+    },
+    {
+      "key": "opencloudos",
+      "name": "OpenCloudOS",
+      "versions": [
+        "23",
+        "9",
+        "8"
+      ],
+      "default": "9",
+      "ids": [
+        "opencloudos"
+      ],
+      "agent": true
+    },
+    {
+      "key": "gentoo",
+      "name": "Gentoo",
+      "versions": [],
+      "default": "",
+      "ids": [
+        "gentoo"
+      ],
+      "agent": false
+    },
+    {
+      "key": "aosc",
+      "name": "AOSC OS（安同）",
+      "versions": [],
+      "default": "",
+      "ids": [
+        "aosc"
+      ],
+      "agent": true
+    },
+    {
+      "key": "nixos",
+      "name": "NixOS",
+      "versions": [
+        "26.11"
+      ],
+      "default": "26.11",
+      "ids": [
+        "nixos"
+      ],
+      "agent": false
+    },
+    {
+      "key": "fnos",
+      "name": "飞牛 fnOS",
+      "versions": [
+        "1"
+      ],
+      "default": "1",
+      "ids": [],
+      "agent": false
+    }
+  ],
+  "windows": {
+    "images": [
+      {
+        "name": "Windows 11 Pro",
+        "arm64": true
+      },
+      {
+        "name": "Windows 11 Enterprise LTSC 2024",
+        "arm64": true
+      },
+      {
+        "name": "Windows 10 Enterprise LTSC 2021",
+        "arm64": true
+      },
+      {
+        "name": "Windows Server 2025 SERVERDATACENTER",
+        "arm64": false
+      },
+      {
+        "name": "Windows Server 2022 SERVERDATACENTER",
+        "arm64": false
+      },
+      {
+        "name": "Windows Server 2019 SERVERDATACENTER",
+        "arm64": false
+      }
+    ],
+    "langs": [
+      {
+        "key": "zh-cn",
+        "name": "简体中文"
+      },
+      {
+        "key": "zh-tw",
+        "name": "繁體中文"
+      },
+      {
+        "key": "en-us",
+        "name": "English"
+      },
+      {
+        "key": "ja-jp",
+        "name": "日本語"
+      }
+    ]
+  }
+}

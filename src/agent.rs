@@ -13,7 +13,7 @@
 use crate::api::{ApiError, ApiResult, AppState, save};
 use crate::config::AgentNodeConfig;
 use anyhow::{Context, Result, anyhow};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -287,6 +287,7 @@ pub fn admin_routes() -> Router<AppState> {
         .route("/agents", get(list_agents).post(create_agent))
         .route("/agents/{id}", delete(delete_agent))
         .route("/agents/{id}/exec", post(exec_on_agent))
+        .route("/agents/by-ip/{ip}/metrics", get(metrics_by_ip))
 }
 
 async fn authenticate_agent(state: &AppState, headers: &HeaderMap) -> Option<AgentNodeConfig> {
@@ -313,6 +314,7 @@ async fn agent_heartbeat(
     let Some(node) = authenticate_agent(&state, &headers).await else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid agent token" }))).into_response();
     };
+    crate::agent_history::record(&node.id, &metrics);
     hub().upsert_heartbeat(&node.id, node.account_id, metrics).await;
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
@@ -492,6 +494,54 @@ impl AgentHub {
     }
 }
 
+#[derive(Deserialize)]
+struct MetricsQ {
+    #[serde(default = "d_range")]
+    range: String,
+}
+fn d_range() -> String {
+    "24h".into()
+}
+
+/// Monitoring for an instance from the agent on it (matched by public IP): live values,
+/// history, and the 7-day P95 that Oracle's idle reclaim rule looks at.
+async fn metrics_by_ip(State(state): State<AppState>, Path(ip): Path<String>, Query(q): Query<MetricsQ>) -> ApiResult<Value> {
+    let (id, online, last_seen, m) = {
+        let live = hub().live.read().await;
+        match live.iter().filter(|(_, a)| a.metrics.public_ip.as_deref() == Some(ip.as_str())).max_by_key(|(_, a)| a.last_seen) {
+            Some((id, a)) => (id.clone(), a.last_seen.elapsed() <= ONLINE_WINDOW, a.last_seen_iso.clone(), a.metrics.clone()),
+            None => return Ok(Json(json!({ "agent": null }))),
+        }
+    };
+    let name = state.config.read().await.agents.iter().find(|n| n.id == id).map(|n| n.name.clone()).unwrap_or_default();
+    let (secs, step) = match q.range.as_str() {
+        "1h" => (3600, 60),
+        "6h" => (6 * 3600, 60),
+        "7d" | "30d" => (7 * 86400, 1800),
+        _ => (86400, 300),
+    };
+    let now = Utc::now().timestamp();
+    let pts = crate::agent_history::query(&id, now - secs, step);
+    let week = crate::agent_history::query(&id, now - 7 * 86400, 60);
+    let mut cpu: Vec<f32> = week.iter().map(|s| s.cpu).collect();
+    let mut mem: Vec<f32> = week.iter().map(|s| s.mem).collect();
+    let line = |f: fn(&crate::agent_history::Sample) -> f64| pts.iter().map(|s| json!([s.t, f(s)])).collect::<Vec<_>>();
+    Ok(Json(json!({
+        "agent": { "id": id, "name": name, "online": online, "last_seen_at": last_seen, "metrics": m },
+        "interval_sec": step,
+        "cpu": line(|s| s.cpu as f64),
+        "memory": line(|s| s.mem as f64),
+        "disk": line(|s| s.disk as f64),
+        "net_in": line(|s| s.rx),
+        "net_out": line(|s| s.tx),
+        "week": {
+            "hours": week.len() as f64 / 60.0,
+            "cpu_p95": crate::agent_history::p95(&mut cpu),
+            "mem_p95": crate::agent_history::p95(&mut mem),
+        },
+    })))
+}
+
 async fn create_agent(State(state): State<AppState>, Json(req): Json<CreateAgentReq>) -> ApiResult<Value> {
     let name = req.name.trim().to_string();
     if name.is_empty() {
@@ -539,6 +589,7 @@ async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>) -> 
         save(&state, &cfg).await?;
     }
     hub().remove(&id).await;
+    crate::agent_history::forget(&id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -769,7 +820,10 @@ async fn collect_metrics(public_ip: Option<String>) -> AgentMetrics {
         .unwrap_or_else(|_| "unknown".into());
     AgentMetrics {
         hostname,
-        os: std::env::consts::OS.to_string(),
+        os: std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_string())))
+            .unwrap_or_else(|| std::env::consts::OS.to_string()),
         arch: std::env::consts::ARCH.to_string(),
         public_ip,
         cpu_pct,

@@ -3,7 +3,7 @@ import { ArrowDown, ArrowUp, Pencil, Play, Plus, RefreshCw, Trash2, Workflow as 
 import { api2, WfAction, WfTrigger, Workflow } from '../../api2'
 import { useApp } from '../../app/store'
 import { fmtAgo } from '../../lib/format'
-import { errMsg, useAsync } from '../../lib/hooks'
+import { errMsg, useAsync, asArray } from '../../lib/hooks'
 import { Badge, EmptyState, ErrorBanner, Field, PageHeader, Section } from '../../ui/bits'
 import { ConfirmDialog, Drawer } from '../../ui/overlay'
 import { useToast } from '../../ui/toast'
@@ -94,7 +94,7 @@ export function WorkflowsPage() {
         }
       />
       {list.error && <ErrorBanner error={list.error} onRetry={() => list.reload()} />}
-      {!list.loading && (list.data ?? []).length === 0 ? (
+      {!list.loading && asArray(list.data).length === 0 ? (
         <EmptyState
           icon={Zap}
           title="还没有工作流"
@@ -119,7 +119,7 @@ export function WorkflowsPage() {
               </tr>
             </thead>
             <tbody>
-              {(list.data ?? []).map((w) => (
+              {asArray(list.data).map((w) => (
                 <tr key={w.id}>
                   <td>
                     <span className="font-medium">{w.name}</span> {!w.enabled && <Badge>暂停</Badge>}

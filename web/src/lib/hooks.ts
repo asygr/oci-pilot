@@ -229,3 +229,6 @@ export function downloadFile(name: string, content: string, type = 'text/plain')
   a.click()
   URL.revokeObjectURL(url)
 }
+
+/** The value if it is an array, else []: tolerates an API (or preview mock) answering with something else. */
+export const asArray = <T,>(v: T[] | null | undefined): T[] => (Array.isArray(v) ? v : [])

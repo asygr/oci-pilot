@@ -5,7 +5,7 @@ import { Download, KeyRound, Plus, RefreshCw, Save, ShieldCheck, Smartphone, Upl
 import { api, BackupEnvelope } from '../api'
 import { useApp } from '../app/store'
 import { fmtAgo, fmtTime } from '../lib/format'
-import { downloadFile, errMsg, useAsync } from '../lib/hooks'
+import { downloadFile, errMsg, useAsync, asArray } from '../lib/hooks'
 import { Badge, CopyButton, ErrorBanner, Field, PageHeader, Section } from '../ui/bits'
 import { ConfirmDialog, Dialog } from '../ui/overlay'
 import { useToast } from '../ui/toast'
@@ -62,8 +62,8 @@ export function SecurityPage() {
     if (!setup) setCode('')
   }, [setup])
 
-  const apiTokens = s?.tokens.filter((t) => t.kind === 'api') ?? []
-  const sessions = s?.tokens.filter((t) => t.kind === 'session') ?? []
+  const apiTokens = asArray(s?.tokens).filter((t) => t.kind === 'api')
+  const sessions = asArray(s?.tokens).filter((t) => t.kind === 'session')
 
   return (
     <>

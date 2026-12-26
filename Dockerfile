@@ -8,6 +8,8 @@ WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY web/ ./
+# DD system list shared with the backend (src/reinstall.rs)
+COPY src/reinstall_systems.json /src/src/reinstall_systems.json
 RUN npm run build
 
 # ---------- 2. backend ----------
