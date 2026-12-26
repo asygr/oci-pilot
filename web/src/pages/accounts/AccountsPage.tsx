@@ -6,7 +6,7 @@ import { fmtAgo, fmtTime, STATE_LABEL, stateTone } from '../../lib/format'
 import { downloadFile, errMsg, useNow } from '../../lib/hooks'
 import { href, navigate, Route, setQuery } from '../../lib/router'
 import { ProxyPoolDialog } from './ProxyPoolDialog'
-import { Badge, BulkBar, Copyable, EmptyState, FilterGroup, FilterPanel, PageHeader, SearchInput, StateBadge } from '../../ui/bits'
+import { Badge, Bar, BulkBar, Copyable, EmptyState, FilterGroup, FilterPanel, PageHeader, SearchInput, StateBadge } from '../../ui/bits'
 import { Column, DataTable } from '../../ui/DataTable'
 import { MenuItem } from '../../ui/Menu'
 import { ConfirmDialog } from '../../ui/overlay'
@@ -325,7 +325,7 @@ export function AccountsPage({ route }: { route: Route }) {
       sortValue: (r) => armFree(r.audit) ?? -1,
       cell: ({ audit }) =>
         audit ? (
-          <span className={`mono ${armFree(audit)! > 0 ? 'text-good' : 'text-ink-3'}`}>
+          <span className={`mono ${armFree(audit)! > 0 ? 'text-ink' : 'text-ink-3'}`}>
             {armFree(audit)}C / {Math.max(0, audit.arm_memory_gb_limit - audit.arm_memory_gb_used)}G
           </span>
         ) : (
@@ -345,9 +345,7 @@ export function AccountsPage({ route }: { route: Route }) {
               <span>{audit.boot_volume_gb_used} GB</span>
               {audit.orphaned_volumes_count > 0 && <span className="text-warn">孤立 {audit.orphaned_volumes_count}</span>}
             </div>
-            <div className="mt-1 h-1 overflow-hidden rounded-full bg-surface-3">
-              <div className={`h-full ${pct >= 0.9 ? 'bg-warn' : 'bg-accent'}`} style={{ width: `${pct * 100}%` }} />
-            </div>
+            <Bar pct={pct * 100} tone={pct >= 0.9 ? 'warn' : 'accent'} className="mt-1 h-1" />
           </div>
         )
       },

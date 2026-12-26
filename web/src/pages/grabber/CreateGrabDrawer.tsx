@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ChevronDown, ChevronRight, Rocket, Sparkles } from 'lucide-react'
+import { CheckCircle2, ChevronDown, ChevronRight, Rocket, Sparkles } from 'lucide-react'
 import { api, GrabJobView, GrabMode, GrabSpec } from '../../api'
 import { useApp } from '../../app/store'
 import { errMsg } from '../../lib/hooks'
@@ -397,7 +397,8 @@ export function CreateGrabDrawer({
                   </span>
                   {st && st !== 'ALIVE' && <span className="badge badge-bad">{st}</span>}
                   {f && (
-                    <span className={`mono flex-none text-[12px] ${f.c >= needC && f.g >= needG ? 'text-good' : 'text-ink-3'}`} title="ARM 剩余额度">
+                    <span className="mono flex flex-none items-center gap-1 text-[12px] text-ink-3" title="ARM 剩余额度">
+                      {f.c >= needC && f.g >= needG && <CheckCircle2 className="h-3.5 w-3.5 text-good" aria-label="额度够用" />}
                       余 {f.c}C/{f.g}G
                     </span>
                   )}

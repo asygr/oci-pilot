@@ -4,7 +4,7 @@ import { api2, EgressGuard, fmtBytes } from '../../api2'
 import { useApp } from '../../app/store'
 import { errMsg, useAsync } from '../../lib/hooks'
 import { href } from '../../lib/router'
-import { ErrorBanner, ErrorsBanner, Field, PageHeader, Section } from '../../ui/bits'
+import { Bar, ErrorBanner, ErrorsBanner, Field, PageHeader, Section } from '../../ui/bits'
 import { Select } from '../../ui/Select'
 import { useToast } from '../../ui/toast'
 import { instPath } from '../instances/actions'
@@ -98,9 +98,7 @@ export function TrafficPage() {
                       <td className="text-right font-medium tabular-nums">{fmtBytes(a.total_bytes)}</td>
                       <td>
                         <div className="flex items-center gap-2">
-                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-3">
-                            <div className={`h-full rounded-full ${pct >= 90 ? 'bg-bad' : pct >= 70 ? 'bg-warn' : 'bg-accent'}`} style={{ width: `${Math.min(100, Math.max(pct, pct > 0 ? 0.5 : 0))}%` }} />
-                          </div>
+                          <Bar pct={Math.max(pct, pct > 0 ? 0.5 : 0)} tone={pct >= 90 ? 'bad' : pct >= 70 ? 'warn' : 'accent'} className="h-1.5 flex-1" />
                           <span className="w-14 text-right text-[12px] tabular-nums text-ink-2">{pct < 0.01 && pct > 0 ? '<0.01' : pct.toFixed(2)}%</span>
                         </div>
                       </td>

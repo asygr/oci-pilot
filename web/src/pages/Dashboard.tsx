@@ -6,7 +6,7 @@ import { useApp } from '../app/store'
 import { fmtAgo } from '../lib/format'
 import { useAsync, useInterval, useNow } from '../lib/hooks'
 import { href, navigate } from '../lib/router'
-import { Badge, EmptyState, PageHeader, Section } from '../ui/bits'
+import { Badge, Bar, EmptyState, PageHeader, Section } from '../ui/bits'
 
 function Tile({
   icon: Icon,
@@ -304,9 +304,7 @@ export function Dashboard() {
                         {v.accounts} 个账号 · {v.running} 台运行
                       </span>
                     </div>
-                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-surface-3">
-                      <div className="h-full rounded-full bg-accent" style={{ width: `${(v.accounts / maxRegion) * 100}%` }} />
-                    </div>
+                    <Bar pct={(v.accounts / maxRegion) * 100} className="mt-1 h-1.5" />
                   </li>
                 ))}
               </ul>

@@ -1,5 +1,5 @@
 import { ReactNode, useState } from 'react'
-import { Check, Copy, Search, X } from 'lucide-react'
+import { AlertTriangle, Check, Copy, Search, X } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { copyText } from '../lib/hooks'
 import { STATE_LABEL, stateTone, Tone, TRANSITIONAL } from '../lib/format'
@@ -267,25 +267,50 @@ export function BulkBar({ count, onClear, children }: { count: number; onClear: 
   )
 }
 
+export type BarTone = 'accent' | 'warn' | 'bad'
+
+/**
+ * dataviz meter: the fill carries the state; the track is a lighter step of the same hue,
+ * so a short fill still reads as part of one bar.
+ */
+export function Bar({ pct, tone = 'accent', className = 'h-1.5', label }: { pct: number; tone?: BarTone; className?: string; label?: string }) {
+  const c = `var(--${tone})`
+  const p = Math.max(0, Math.min(100, pct))
+  return (
+    <div
+      className={`overflow-hidden rounded-full ${className}`}
+      style={{ background: `color-mix(in srgb, ${c} 16%, transparent)` }}
+      role={label ? 'meter' : undefined}
+      aria-label={label}
+      aria-valuenow={label ? Math.round(p) : undefined}
+      aria-valuemin={label ? 0 : undefined}
+      aria-valuemax={label ? 100 : undefined}
+    >
+      <div className="h-full rounded-full transition-[width] duration-500" style={{ width: `${p}%`, background: c }} />
+    </div>
+  )
+}
+
 export function Meter({ used, limit, unit, warnAt = 0.9 }: { used: number; limit: number; unit?: string; warnAt?: number }) {
   const rawPct = limit > 0 ? Math.round((used / limit) * 100) : 0
   const pct = limit > 0 ? Math.min(1, used / limit) : 0
-  const tone = used > limit ? 'bg-bad' : pct >= warnAt ? 'bg-warn' : 'bg-accent'
+  const tone: BarTone = used > limit ? 'bad' : pct >= warnAt ? 'warn' : 'accent'
   return (
     <div>
       <div className="flex items-baseline justify-between text-[12px]">
         <span>
-          <span className="text-[15px] font-semibold text-ink">{used}</span>
+          <span className="font-display text-[17px] font-semibold text-ink">{used}</span>
           <span className="text-ink-3">
             {' '}
             / {limit} {unit}
           </span>
         </span>
-        <span className={used > limit ? 'font-semibold text-bad' : 'text-ink-3'}>{rawPct}%</span>
+        <span className="flex items-center gap-1 text-ink-3">
+          {used > limit && <AlertTriangle className="h-3.5 w-3.5 text-bad" role="img" aria-label="超额" />}
+          <span className={used > limit ? 'font-semibold text-ink' : ''}>{rawPct}%</span>
+        </span>
       </div>
-      <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-surface-3">
-        <div className={`h-full rounded-full ${tone} transition-[width] duration-500`} style={{ width: `${pct * 100}%` }} />
-      </div>
+      <Bar pct={pct * 100} tone={tone} className="mt-1.5 h-1.5" />
     </div>
   )
 }
@@ -375,9 +400,7 @@ export function LoadProgress({ done, total, loading }: { done: number; total: nu
       <span>
         正在陆续加载账号：{done} / {total}
       </span>
-      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-3">
-        <div className="h-full rounded-full bg-accent transition-[width] duration-300" style={{ width: `${pct}%` }} />
-      </div>
+      <Bar pct={pct} className="h-1.5 flex-1" />
     </div>
   )
 }

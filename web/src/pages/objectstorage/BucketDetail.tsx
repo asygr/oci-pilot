@@ -7,7 +7,7 @@ import { useApp } from '../../app/store'
 import { fmtTime } from '../../lib/format'
 import { copyText, errMsg, useAsync } from '../../lib/hooks'
 import { href } from '../../lib/router'
-import { Badge, EmptyState, ErrorBanner, Field, KV, Section, Tabs } from '../../ui/bits'
+import { Badge, Bar, EmptyState, ErrorBanner, Field, KV, Section, Tabs } from '../../ui/bits'
 import { ConfirmDialog, Dialog } from '../../ui/overlay'
 import { useToast } from '../../ui/toast'
 import { ACCESS } from './BucketsPage'
@@ -189,9 +189,7 @@ function Files({ accountId, region, bucket, isPublic }: { accountId: string; reg
                   <span className={u.error ? 'text-bad' : 'text-ink-3'}>{u.error ?? `${fmtBytes(u.loaded)} / ${fmtBytes(u.size)}`}</span>
                 </div>
                 {!u.error && (
-                  <div className="mt-0.5 h-1 overflow-hidden rounded bg-surface-3">
-                    <div className="h-full bg-accent transition-[width]" style={{ width: `${u.size ? (u.loaded / u.size) * 100 : 100}%` }} />
-                  </div>
+                  <Bar pct={u.size ? (u.loaded / u.size) * 100 : 100} className="mt-0.5 h-1" />
                 )}
               </div>
             ))}

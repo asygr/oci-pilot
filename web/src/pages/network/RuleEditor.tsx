@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Plus, RotateCcw, Save, Trash2, Unlock } from 'lucide-react'
+import { AlertTriangle, Plus, RotateCcw, Save, Trash2, Unlock } from 'lucide-react'
 import { api, SecurityListInfo } from '../../api'
 import { errMsg } from '../../lib/hooks'
 import { Field, Tabs } from '../../ui/bits'
@@ -194,7 +194,15 @@ export function RuleEditor({
                   const open = cidr === '0.0.0.0/0' || cidr === '::/0'
                   return (
                     <tr key={i}>
-                      <td className={`mono ${open ? 'text-warn' : ''}`}>{cidr}</td>
+                      <td>
+                        <span className="mono">{cidr}</span>
+                        {open && (
+                          <span className="ml-1.5 inline-flex items-center gap-0.5 text-[11px] text-ink-2">
+                            <AlertTriangle className="h-3.5 w-3.5 text-warn" />
+                            全网开放
+                          </span>
+                        )}
+                      </td>
                       <td>{PROTO[proto] ?? proto}</td>
                       <td className="mono">{proto === '6' || proto === '17' ? portRange(r) : proto === 'all' ? '全部' : '—'}</td>
                       <td className="max-w-[200px] truncate text-ink-3">{String(r.description ?? '') || '—'}</td>

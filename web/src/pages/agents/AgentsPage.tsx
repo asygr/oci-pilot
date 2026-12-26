@@ -4,7 +4,7 @@ import { AgentExecResult, AgentView, api } from '../../api'
 import { useApp } from '../../app/store'
 import { fmtAgo } from '../../lib/format'
 import { copyText, errMsg, useAsync, useInterval, useNow } from '../../lib/hooks'
-import { Badge, BulkBar, EmptyState, ErrorBanner, Field, PageHeader } from '../../ui/bits'
+import { Badge, Bar, BulkBar, EmptyState, ErrorBanner, Field, PageHeader } from '../../ui/bits'
 import { ConfirmDialog, Dialog, Drawer } from '../../ui/overlay'
 import { Select } from '../../ui/Select'
 import { useSshKeys } from '../../ui/SshKeySelect'
@@ -23,19 +23,15 @@ function fmtUptime(sec: number) {
   return `${m}分`
 }
 
-function Bar({ pct, label }: { pct: number; label: string }) {
+function Usage({ pct, label }: { pct: number; label: string }) {
   const p = Math.max(0, Math.min(100, pct))
-  // Meter: the fill carries severity; the track is a lighter step of the same hue.
-  const tone = p >= 90 ? 'var(--bad)' : p >= 75 ? 'var(--warn)' : 'var(--accent)'
   return (
     <div className="min-w-[100px]">
       <div className="mb-1 flex justify-between text-[11px] text-ink-2">
         <span>{label}</span>
         <span className="tabular-nums">{p.toFixed(0)}%</span>
       </div>
-      <div className="h-1.5 overflow-hidden rounded-full" style={{ background: `color-mix(in srgb, ${tone} 16%, transparent)` }}>
-        <div className="h-full rounded-full" style={{ width: `${p}%`, background: tone }} />
-      </div>
+      <Bar pct={p} tone={p >= 90 ? 'bad' : p >= 75 ? 'warn' : 'accent'} />
     </div>
   )
 }
@@ -240,9 +236,9 @@ export function AgentsPage() {
 
                 {m ? (
                   <div className="mt-4 grid grid-cols-3 gap-3 border-t border-line pt-3">
-                    <Bar pct={m.cpu_pct} label={`CPU`} />
-                    <Bar pct={memPct} label={`内存 ${gb(m.mem_used_mb)}/${gb(m.mem_total_mb)} GB`} />
-                    <Bar pct={diskPct} label={`磁盘 ${m.disk_used_gb}/${m.disk_total_gb} GB`} />
+                    <Usage pct={m.cpu_pct} label={`CPU`} />
+                    <Usage pct={memPct} label={`内存 ${gb(m.mem_used_mb)}/${gb(m.mem_total_mb)} GB`} />
+                    <Usage pct={diskPct} label={`磁盘 ${m.disk_used_gb}/${m.disk_total_gb} GB`} />
                   </div>
                 ) : (
                   <div className="mt-3 border-t border-line pt-2.5 text-[12px] text-ink-3">

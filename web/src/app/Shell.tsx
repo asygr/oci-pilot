@@ -131,6 +131,17 @@ function healthTone(s?: string) {
   return s === 'ALIVE' ? 'text-good' : s === 'RATE_LIMITED' ? 'text-warn' : s ? 'text-bad' : 'text-ink-3'
 }
 
+// A status colour never stands alone: the dot always carries the words too.
+function healthLabel(s?: string) {
+  return s === 'ALIVE' ? '正常' : s === 'RATE_LIMITED' ? '限流' : s ? '异常' : '未巡检'
+}
+
+function HealthDot({ status }: { status?: string }) {
+  return (
+    <span className={`dot ${healthTone(status)}`} title={healthLabel(status)} role="img" aria-label={healthLabel(status)} />
+  )
+}
+
 function Sidebar({ route, collapsed, onNavigate }: { route: Route; collapsed: boolean; onNavigate?: () => void }) {
   const { fleet, edition } = useApp()
   const active = matchNav(route.path)
@@ -246,7 +257,7 @@ function ScopePicker() {
         <span className="hidden text-ink-3 sm:inline">范围</span>
         {active ? (
           <>
-            <span className={`dot ${healthTone(health[active.id]?.status)}`} />
+            <HealthDot status={health[active.id]?.status} />
             <span className="truncate font-medium">{active.tenancy_name || active.name}</span>
             <span className="hidden text-[11px] text-ink-3 md:inline">{active.region}</span>
           </>
@@ -310,12 +321,15 @@ function ScopePicker() {
             {accounts.length > 0 && <div className="my-1 border-t border-line" />}
             {list.map((a) => (
               <button key={a.id} type="button" onClick={() => pick(a.id)} className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left hover:bg-surface-3">
-                <span className={`dot ${healthTone(health[a.id]?.status)}`} />
+                <HealthDot status={health[a.id]?.status} />
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-2">
                     <span className="truncate font-medium">{a.tenancy_name || a.name}</span>
                     {a.group && <span className="flex-none rounded bg-surface-3 px-1.5 text-[10px] text-ink-2">{a.group}</span>}
                     <span className="flex-none text-[11px] text-ink-3">{a.region}</span>
+                    {health[a.id]?.status && health[a.id]?.status !== 'ALIVE' && (
+                      <span className="flex-none text-[11px] text-ink-2">{healthLabel(health[a.id]?.status)}</span>
+                    )}
                   </span>
                   {a.user_email && <span className="block truncate text-[12px] text-ink-3">{a.user_email}</span>}
                 </span>

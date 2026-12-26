@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Copy, Crosshair, LifeBuoy, ListChecks, Plus, RefreshCw, Square, Trash2, Undo2 } from 'lucide-react'
+import { CheckCircle2, Copy, Crosshair, LifeBuoy, ListChecks, Plus, RefreshCw, Square, Trash2, Undo2 } from 'lucide-react'
 import { api2 } from '../../api2'
 import { api, TaskView } from '../../api'
 import { useApp } from '../../app/store'
@@ -126,7 +126,15 @@ export function IpHuntPage({ route }: { route: Route }) {
       header: '最新 IP',
       cell: (t) =>
         t.result?.ip ? (
-          <span className={`mono ${t.result.hit ? 'font-semibold text-good' : 'text-ink-2'}`}>{t.result.ip}</span>
+          <span className="inline-flex items-center gap-1">
+            <span className={`mono ${t.result.hit ? 'font-semibold text-ink' : 'text-ink-2'}`}>{t.result.ip}</span>
+            {t.result.hit && (
+              <span className="inline-flex items-center gap-0.5 text-[11px] text-ink-2">
+                <CheckCircle2 className="h-3.5 w-3.5 text-good" />
+                命中
+              </span>
+            )}
+          </span>
         ) : (
           <span className="text-ink-3">—</span>
         ),

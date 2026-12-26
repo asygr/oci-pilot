@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Activity, ArrowLeft, ChevronDown, Crosshair, Gauge, HardDrive, KeyRound, Pencil, RefreshCw, Rocket, ScrollText, Server, Shield, Trash2, Users } from 'lucide-react'
+import { Activity, AlertTriangle, ArrowLeft, CheckCircle2, ChevronDown, Crosshair, Gauge, HardDrive, KeyRound, Pencil, RefreshCw, Rocket, ScrollText, Server, Shield, Trash2, Users } from 'lucide-react'
 import { api, ApiKeyInfo, HealthReport } from '../../api'
 import { useCrumb } from '../../app/Shell'
 import { useApp } from '../../app/store'
@@ -492,8 +492,14 @@ function Stat({ label, value, sub, tone, to }: { label: string; value: string; s
   return (
     <button type="button" onClick={to} className="card p-4 text-left transition-colors hover:border-line-strong">
       <div className="text-[12px] font-semibold text-ink-2">{label}</div>
-      <div className={`mt-1 text-[22px] font-semibold ${tone === 'good' ? 'text-good' : tone === 'warn' ? 'text-warn' : ''}`}>{value}</div>
-      {sub && <div className="text-[12px] text-ink-3">{sub}</div>}
+      <div className="font-display mt-1.5 text-[26px] font-semibold leading-tight text-ink">{value}</div>
+      {sub && (
+        <div className="mt-0.5 flex items-center gap-1 text-[12px] text-ink-3">
+          {tone === 'good' && <CheckCircle2 className="h-3.5 w-3.5 flex-none text-good" />}
+          {tone === 'warn' && <AlertTriangle className="h-3.5 w-3.5 flex-none text-warn" />}
+          {sub}
+        </div>
+      )}
     </button>
   )
 }
