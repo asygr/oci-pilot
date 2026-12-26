@@ -239,8 +239,14 @@ async fn list_accounts(State(state): State<AppState>) -> ApiResult<Vec<AccountSu
         }
         let _ = save(&state, &cfg).await;
     }
-    let cfg = state.config.read().await;
-    Ok(Json(cfg.accounts.iter().map(AccountConfig::redacted).collect()))
+    let mut out: Vec<AccountSummary> = {
+        let cfg = state.config.read().await;
+        cfg.accounts.iter().map(AccountConfig::redacted).collect()
+    };
+    for a in &mut out {
+        a.agent_online_ip = crate::agent::hub().online_ip_for_account(&a.id).await;
+    }
+    Ok(Json(out))
 }
 
 struct Enrich {

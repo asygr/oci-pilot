@@ -269,7 +269,15 @@ export function AccountsPage({ route }: { route: Route }) {
           ) : (
             <Badge>未知</Badge>
           )}
-          {a.proxy && <Badge>代理</Badge>}
+          {a.use_agent_proxy ? (
+            a.agent_online_ip ? (
+              <span title={`通过在线 Agent 转发 API (${a.agent_online_ip})`}><Badge tone="good">Agent</Badge></span>
+            ) : (
+              <span title="已开启 Agent 转发但节点离线，当前回退直连/代理"><Badge tone="warn">Agent 离线</Badge></span>
+            )
+          ) : a.proxy ? (
+            <Badge>代理</Badge>
+          ) : null}
         </span>
       ),
     },

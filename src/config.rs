@@ -110,6 +110,7 @@ impl AccountConfig {
             created_at: self.created_at.clone(),
             trial_days_left: self.trial_days_left(),
             use_agent_proxy: self.use_agent_proxy,
+            agent_online_ip: None,
         }
     }
 }
@@ -136,6 +137,8 @@ pub struct AccountSummary {
     pub created_at: Option<String>,
     pub trial_days_left: Option<i64>,
     pub use_agent_proxy: bool,
+    #[serde(default)]
+    pub agent_online_ip: Option<String>,
 }
 
 /// Hide proxy credentials: socks5://user:pass@host:1080 -> socks5://user:***@host:1080
@@ -493,6 +496,9 @@ pub fn load_config(path: &Path) -> Result<AppConfig> {
     for p in &mut cfg.automation.dns_providers {
         p.secret = crate::crypto::open(&p.secret)?;
     }
+    for ag in &mut cfg.agents {
+        ag.token = crate::crypto::open(&ag.token).with_context(|| format!("decrypting agent token {}", ag.name))?;
+    }
     if !cfg.panel_password.is_empty() && !crate::crypto::is_password_hash(&cfg.panel_password) {
         cfg.panel_password = crate::crypto::hash_password(cfg.panel_password.trim());
     }
@@ -531,6 +537,9 @@ pub fn sealed_json(cfg: &AppConfig) -> Result<String> {
     out.notify.smtp_password = crate::crypto::seal(&out.notify.smtp_password)?;
     for p in &mut out.automation.dns_providers {
         p.secret = crate::crypto::seal(&p.secret)?;
+    }
+    for ag in &mut out.agents {
+        ag.token = crate::crypto::seal(&ag.token)?;
     }
     Ok(serde_json::to_string_pretty(&out)?)
 }

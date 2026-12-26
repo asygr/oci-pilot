@@ -19,6 +19,7 @@ export interface AccountSummary {
   created_at?: string | null
   trial_days_left?: number | null
   use_agent_proxy?: boolean
+  agent_online_ip?: string | null
 }
 
 export interface AgentMetrics {
@@ -599,7 +600,7 @@ export const api = {
   // agents
   listAgents: () => req<AgentView[]>('/agents'),
   createAgent: (p: { name: string; account_id?: string; server_url?: string }) =>
-    req<{ id: string; name: string; account_id?: string | null; token: string; run_cmd: string; install_cmd: string }>('/agents', post(p)),
+    req<{ id: string; name: string; account_id?: string | null; token: string; run_cmd: string; install_cmd: string; cloud_init: string }>('/agents', post(p)),
   deleteAgent: (id: string) => req(`/agents/${id}`, { method: 'DELETE' }),
   execAgent: (id: string, command: string, timeout_sec = 30) => req<AgentExecResult>(`/agents/${id}/exec`, post({ command, timeout_sec })),
 

@@ -243,14 +243,14 @@ impl OciClient {
                 .proxy_for_account(&self.account.id, method.as_str(), &url, hdrs, body_str)
                 .await
             {
-                let (status, text) = proxied?;
+                let (status, text, next_page) = proxied?;
                 let ok = (200..300).contains(&status);
                 let json = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
                 return Ok(OciResponse {
                     status,
                     ok,
                     body: json,
-                    next_page: None,
+                    next_page,
                 });
             }
         }

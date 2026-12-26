@@ -44,7 +44,16 @@ export function CreateGrabDrawer({
   const [fallback, setFallback] = useState<GrabSpec[]>([])
   const [postOpenPorts, setPostOpenPorts] = useState(false)
   const [postEnableIpv6, setPostEnableIpv6] = useState(false)
+  const [autoAgent, setAutoAgent] = useState(false)
   const [queueAmd, setQueueAmd] = useState<0 | 1 | 2>(0)
+  const [dependsOn, setDependsOn] = useState('')
+  const [activeJobs, setActiveJobs] = useState<{ id: string; account_id: string; display_name: string; status: string }[]>([])
+
+  useEffect(() => {
+    if (!open) return
+    setDependsOn('')
+    api.listGrabJobs().then((list) => setActiveJobs(list.filter((j) => j.status === 'RUNNING' || j.status === 'QUEUED'))).catch(() => {})
+  }, [open])
   const [os, setOs] = useState('Canonical Ubuntu')
   const [ssh, setSsh] = useState(NO_CHOICE)
   const sshKeys = useSshKeys(open)
@@ -127,31 +136,80 @@ export function CreateGrabDrawer({
     if (resize && tOcpus === ocpus && tMem === mem) return toast('先抢的规格和目标规格一样，直接用「直接抢」即可', { isErr: true })
     setBusy(true)
     try {
-      const res = await api.fleetBatchGrab({
-        account_ids: ids,
-        display_name: name,
-        shape,
-        ocpus,
-        memory_in_gbs: mem,
-        boot_volume_gb: disk,
-        interval_sec: interval,
-        os_filter: os,
-        ...choicePayload(ssh),
-        cloud_init_script: cloudInit.trim() || undefined,
-        jitter_sec: jitter,
-        region: region || undefined,
-        availability_domains: ads,
-        fallback,
-        post_open_ports: postOpenPorts,
-        post_enable_ipv6: postEnableIpv6,
-        mode,
-        ...(resize ? { target_ocpus: tOcpus, target_memory_in_gbs: tMem, resize_step: step } : {}),
-      })
-      const file = res.generated_key?.id ? await exportKey(res.generated_key.id) : null
+      let startedJobs: { id: string; account_id: string }[] = []
+      let failedList: { account: string; error: string }[] = []
+      let generatedKeyId: string | undefined
+
+      if (autoAgent) {
+        // Per-account agent token + cloud-init injection
+        for (const accId of ids) {
+          const acc = accounts.find((a) => a.id === accId)
+          const label = acc?.tenancy_name || acc?.name || accId
+          try {
+            const ag = await api.createAgent({
+              name: `${label}-${name}`,
+              account_id: accId,
+              server_url: window.location.origin,
+            })
+            const mergedInit = cloudInit.trim() ? `${ag.cloud_init}\n${cloudInit.trim()}` : ag.cloud_init
+            const job = await api.startGrabJob({
+              account_id: accId,
+              display_name: name,
+              shape,
+              ocpus,
+              memory_in_gbs: mem,
+              boot_volume_gb: disk,
+              interval_sec: interval,
+              os_filter: os,
+              ...choicePayload(ssh),
+              cloud_init_script: mergedInit,
+              jitter_sec: jitter,
+              region: region || undefined,
+              availability_domains: ads,
+              fallback,
+              post_open_ports: postOpenPorts,
+              post_enable_ipv6: postEnableIpv6,
+              mode,
+              ...(resize ? { target_ocpus: tOcpus, target_memory_in_gbs: tMem, resize_step: step } : {}),
+              depends_on_job_id: ids.length === 1 && dependsOn ? dependsOn : undefined,
+            })
+            startedJobs.push(job)
+          } catch (e) {
+            failedList.push({ account: label, error: errMsg(e) })
+          }
+        }
+      } else {
+        const res = await api.fleetBatchGrab({
+          account_ids: ids,
+          display_name: name,
+          shape,
+          ocpus,
+          memory_in_gbs: mem,
+          boot_volume_gb: disk,
+          interval_sec: interval,
+          os_filter: os,
+          ...choicePayload(ssh),
+          cloud_init_script: cloudInit.trim() || undefined,
+          jitter_sec: jitter,
+          region: region || undefined,
+          availability_domains: ads,
+          fallback,
+          post_open_ports: postOpenPorts,
+          post_enable_ipv6: postEnableIpv6,
+          mode,
+          ...(resize ? { target_ocpus: tOcpus, target_memory_in_gbs: tMem, resize_step: step } : {}),
+          depends_on_job_id: ids.length === 1 && dependsOn ? dependsOn : undefined,
+        })
+        startedJobs = res.started
+        failedList = res.failed
+        generatedKeyId = res.generated_key?.id ?? undefined
+      }
+
+      const file = generatedKeyId ? await exportKey(generatedKeyId) : null
       let queuedCount = 0
-      if (queueAmd > 0 && res.started.length > 0) {
-        const keyPayload = res.generated_key?.id ? { ssh_key_id: res.generated_key.id } : choicePayload(ssh)
-        for (const baseJob of res.started) {
+      if (queueAmd > 0 && startedJobs.length > 0) {
+        const keyPayload = generatedKeyId ? { ssh_key_id: generatedKeyId } : choicePayload(ssh)
+        for (const baseJob of startedJobs) {
           let prevId = baseJob.id
           for (let k = 1; k <= queueAmd; k++) {
             try {
@@ -182,10 +240,10 @@ export function CreateGrabDrawer({
         }
       }
       toast(
-        `已创建 ${res.started.length} 个抢机任务${queuedCount ? ` + ${queuedCount} 个顺序排队 AMD 任务` : ''}${file ? `，已生成新密钥并下载 ${file}` : ''}${res.failed.length ? `，${res.failed.length} 个失败：${res.failed.map((f) => f.account).join('、')}` : ''}`,
-        { isErr: res.started.length === 0 },
+        `已创建 ${startedJobs.length} 个抢机任务${queuedCount ? ` + ${queuedCount} 个顺序排队 AMD 任务` : ''}${autoAgent ? '（已注入 Agent 自动安装脚本）' : ''}${file ? `，已生成新密钥并下载 ${file}` : ''}${failedList.length ? `，${failedList.length} 个失败：${failedList.map((f) => f.account).join('、')}` : ''}`,
+        { isErr: startedJobs.length === 0 },
       )
-      if (res.started.length) {
+      if (startedJobs.length) {
         onCreated?.()
         onClose()
       }
@@ -414,6 +472,20 @@ export function CreateGrabDrawer({
 
           <div className="mt-4 rounded-lg border border-line bg-surface-2 px-3.5 py-2.5">
             <div className="mb-1.5 text-[12px] font-semibold text-ink-2">顺序抢机排队（避免同账号并发 429）</div>
+            {ids.length === 1 && activeJobs.some((j) => j.account_id === ids[0]) && (
+              <div className="mb-2">
+                <Select className="select input-sm" value={dependsOn} onChange={(e) => setDependsOn(e.target.value)}>
+                  <option value="">立即开始（不等待前置任务）</option>
+                  {activeJobs
+                    .filter((j) => j.account_id === ids[0])
+                    .map((j) => (
+                      <option key={j.id} value={j.id}>
+                        排在「{j.display_name}」({j.status === 'QUEUED' ? '排队中' : '运行中'}) 之后
+                      </option>
+                    ))}
+                </Select>
+              </div>
+            )}
             <div className="flex flex-wrap items-center gap-2 text-[13px]">
               <span className="text-ink-2">当前任务成功后，继续顺序排队抢：</span>
               <div className="seg" role="group">
@@ -437,6 +509,10 @@ export function CreateGrabDrawer({
               <label className="flex cursor-pointer items-center gap-1.5">
                 <input type="checkbox" checked={postEnableIpv6} onChange={(e) => setPostEnableIpv6(e.target.checked)} />
                 自动开启 IPv6
+              </label>
+              <label className="flex cursor-pointer items-center gap-1.5">
+                <input type="checkbox" checked={autoAgent} onChange={(e) => setAutoAgent(e.target.checked)} />
+                开机自动安装并接入 Agent
               </label>
             </div>
           </div>

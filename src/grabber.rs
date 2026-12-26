@@ -426,7 +426,7 @@ impl GrabberManager {
             if let Some(h) = job.handle.take() {
                 h.abort();
             }
-            if job.view.status == "RUNNING" {
+            if job.view.status == "RUNNING" || job.view.status == "QUEUED" {
                 job.view.status = "STOPPED".to_string();
                 job.view.next_retry_at = None;
                 job.push_log("任务已手动停止".to_string());

@@ -71,6 +71,8 @@ pub enum AgentTaskResult {
     HttpProxy {
         status: u16,
         body: String,
+        #[serde(default)]
+        next_page: Option<String>,
         error: Option<String>,
     },
     Exec {
@@ -208,6 +210,14 @@ impl AgentHub {
         }
     }
 
+    /// Return the public IP (or "online") of an online agent bound to `account_id`, if any.
+    pub async fn online_ip_for_account(&self, account_id: &str) -> Option<String> {
+        let map = self.live.read().await;
+        map.values()
+            .find(|a| a.account_id.as_deref() == Some(account_id) && a.last_seen.elapsed() <= ONLINE_WINDOW)
+            .map(|a| a.metrics.public_ip.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "在线".into()))
+    }
+
     /// Find an online agent bound to `account_id` and forward an HTTP request through it.
     /// Returns `None` if no online agent exists for that account (caller falls back to direct).
     pub async fn proxy_for_account(
@@ -217,7 +227,7 @@ impl AgentHub {
         url: &str,
         headers: Vec<(String, String)>,
         body: Option<String>,
-    ) -> Option<Result<(u16, String)>> {
+    ) -> Option<Result<(u16, String, Option<String>)>> {
         let agent_id = {
             let map = self.live.read().await;
             map.iter()
@@ -233,11 +243,11 @@ impl AgentHub {
             body,
         };
         match self.dispatch(&agent_id, task, Duration::from_secs(40)).await {
-            Ok(AgentTaskResult::HttpProxy { status, body, error }) => {
+            Ok(AgentTaskResult::HttpProxy { status, body, next_page, error }) => {
                 if let Some(err) = error {
                     Some(Err(anyhow!("Agent 代理请求失败: {}", err)))
                 } else {
-                    Some(Ok((status, body)))
+                    Some(Ok((status, body, next_page)))
                 }
             }
             Ok(_) => Some(Err(anyhow!("Agent 返回类型不匹配"))),
@@ -387,8 +397,9 @@ async fn create_agent(State(state): State<AppState>, Json(req): Json<CreateAgent
         srv, token
     );
     let install_cmd = format!(
-        "curl -fsSL https://github.com/xirichuyi/oci-pilot/releases/latest/download/oci-pilot-linux-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') -o /usr/local/bin/oci-pilot && chmod +x /usr/local/bin/oci-pilot && cat >/etc/systemd/system/oci-pilot-agent.service <<'EOF'\n[Unit]\nDescription=OCI Pilot Agent\nAfter=network-online.target\n[Service]\nExecStart=/usr/local/bin/oci-pilot agent --server {srv} --token {token}\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\nEOF\nsystemctl daemon-reload && systemctl enable --now oci-pilot-agent"
+        "ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSL \"https://github.com/xirichuyi/oci-pilot/releases/latest/download/oci-pilot-linux-${{ARCH}}.tar.gz\" | tar -xzf - -C /usr/local/bin oci-pilot && chmod +x /usr/local/bin/oci-pilot && cat >/etc/systemd/system/oci-pilot-agent.service <<'EOF'\n[Unit]\nDescription=OCI Pilot Agent\nAfter=network-online.target\nWants=network-online.target\n[Service]\nExecStart=/usr/local/bin/oci-pilot agent --server {srv} --token {token}\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\nEOF\nsystemctl daemon-reload && systemctl enable --now oci-pilot-agent"
     );
+    let cloud_init = format!("#!/bin/bash\nset -e\n{}\n", install_cmd);
     Ok(Json(json!({
         "id": node.id,
         "name": node.name,
@@ -396,6 +407,7 @@ async fn create_agent(State(state): State<AppState>, Json(req): Json<CreateAgent
         "token": token,
         "run_cmd": run_cmd,
         "install_cmd": install_cmd,
+        "cloud_init": cloud_init,
     })))
 }
 
@@ -561,16 +573,19 @@ async fn execute_task(http: &reqwest::Client, task: AgentTask) -> (String, Agent
             let res = match rb.send().await {
                 Ok(r) => {
                     let status = r.status().as_u16();
+                    let next_page = r.headers().get("opc-next-page").and_then(|v| v.to_str().ok()).map(String::from);
                     let text = r.text().await.unwrap_or_default();
                     AgentTaskResult::HttpProxy {
                         status,
                         body: text,
+                        next_page,
                         error: None,
                     }
                 }
                 Err(e) => AgentTaskResult::HttpProxy {
                     status: 0,
                     body: String::new(),
+                    next_page: None,
                     error: Some(e.to_string()),
                 },
             };
