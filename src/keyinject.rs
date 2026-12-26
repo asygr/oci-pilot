@@ -127,7 +127,7 @@ async fn start(st: &AppState, id: &str, iid: &str, region: &Option<String>, r: I
     ensure!(r.helper_id != iid, "辅助机不能是这台机器自己");
     let helper = crate::reinstall::instance(&c, &r.helper_id).await?;
     ensure!(helper.availability_domain == inst.availability_domain, "辅助机必须和这台机器在同一个可用域");
-    ensure!(!st.tasks.rescue_running(iid).await, "这台实例已有正在进行的救援任务");
+    crate::lifecycle::ensure_free(st, iid).await?;
     let cands = logins::candidates(&*st.config.read().await, &helper, &r.login)?;
     ensure!(
         !cands.is_empty() || crate::agent::hub().exec_agent_for(&helper.id, helper.public_ip.as_deref().unwrap_or("")).await.is_some(),
@@ -146,12 +146,11 @@ async fn start(st: &AppState, id: &str, iid: &str, region: &Option<String>, r: I
         boot_volume_id: None,
         attachment_id: None,
     };
-    let notify = st.config.read().await.notify.clone();
     let st = st.clone();
     let tasks = st.tasks.clone();
     let region = c.region.clone();
     tasks
-        .start_job("RESCUE_KEY", format!("写入新密钥 · {}", inst.display_name), &acc, region, serde_json::to_value(&rp)?, notify, move |ctx| async move {
+        .start_job("RESCUE_KEY", format!("写入新密钥 · {}", inst.display_name), &acc, region, serde_json::to_value(&rp)?, move |ctx| async move {
             // Everything that can be checked is checked while the machine is still running.
             let via = logins::reach(&ctx, &st, &helper_m, cands).await?;
             let out = remote::run_via(&via, LIST_DISKS, Duration::from_secs(60)).await?;
@@ -168,6 +167,7 @@ async fn start(st: &AppState, id: &str, iid: &str, region: &Option<String>, r: I
             };
             ctx.log(format!("已生成新密钥「{}」并存进密钥库", key.name)).await;
 
+            crate::patrol::mark_manual(&target.instance_id);
             let written = async {
                 ctx.rescue_enter(&c, &rp).await?;
                 let out = remote::run_via(&via, &write_script(&before, &key.public_key), Duration::from_secs(240)).await?;
@@ -184,6 +184,7 @@ async fn start(st: &AppState, id: &str, iid: &str, region: &Option<String>, r: I
             }
             written?;
 
+            crate::patrol::mark_manual(&target.instance_id);
             ctx.log("等待开机…").await;
             let mut m = target.clone();
             for i in 0..40 {

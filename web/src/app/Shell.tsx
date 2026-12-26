@@ -40,6 +40,7 @@ import { api, getPilotToken, setPilotToken } from '../api'
 import { usePersistent } from '../lib/hooks'
 import { href, navigate, Route } from '../lib/router'
 import { useApp } from './store'
+import { NoticeBell } from './NoticeBell'
 import { SidebarVersion, UpdateBanner } from '../pages/system/Update'
 
 export interface NavItem {
@@ -66,7 +67,7 @@ export const NAV: { group: string | null; items: NavItem[] }[] = [
       { label: '实例', lite: true, path: '/compute/instances', icon: Server, desc: '跨账号、跨区域实例列表，创建、电源、换 IP、重装' },
       { label: '抢机任务', lite: true, path: '/compute/grabber', icon: Rocket, desc: '多可用域轮询、规格降级、排队与限流退避' },
       { label: '节点控制', path: '/compute/agents', icon: Terminal, desc: '服务器负载、远程命令、API 出口' },
-      { label: '后台任务', path: '/compute/tasks', icon: ListChecks, desc: '刷 IP、DD 重装、安装 Agent、救援模式等长时间运行的任务' },
+      { label: '后台任务', path: '/compute/tasks', icon: ListChecks, desc: '接入新机器、重装、刷 IP、安装 Agent、救援模式等长时间运行的任务' },
       { label: '自定义镜像', path: '/storage/images', icon: Image, desc: '从实例制作镜像，用于创建或重装' },
     ],
   },
@@ -443,6 +444,7 @@ export function Shell({ route, children, onOpenPalette }: { route: Route; childr
             </button>
 
             <ScopePicker />
+            <NoticeBell />
 
             <button
               type="button"

@@ -206,7 +206,7 @@ export function SystemPage() {
   const toast = useToast()
   const [s, setS] = useState<SystemSettings | null>(null)
   const [interval, setIntervalMin] = useState(0)
-  const [watch, setWatch] = useState({ alert_unexpected_stop: true, auto_restart: false })
+  const [watch, setWatch] = useState({ alert_unexpected_stop: true, auto_restart: false, alert_agent_offline: true })
   const [pw, setPw] = useState('')
   const [pw2, setPw2] = useState('')
   const [busy, setBusy] = useState(false)
@@ -250,6 +250,7 @@ export function SystemPage() {
             <Select className="select" value={interval} onChange={(e) => setIntervalMin(Number(e.target.value))}>
               <option value={0}>关闭</option>
               <option value={5}>每 5 分钟</option>
+              <option value={10}>每 10 分钟</option>
               <option value={15}>每 15 分钟</option>
               <option value={30}>每 30 分钟</option>
               <option value={60}>每 60 分钟</option>
@@ -261,18 +262,25 @@ export function SystemPage() {
               <input type="checkbox" className="mt-0.5" checked={watch.alert_unexpected_stop} onChange={(e) => setWatch({ ...watch, alert_unexpected_stop: e.target.checked })} />
               <span>
                 <span className="font-medium">实例意外停机告警</span>
-                <span className="block text-[12px] text-ink-3">实例从运行中变为停止、且 30 分钟内没有从面板操作过时推送告警（例如被云厂商回收或宿主机故障）。</span>
+                <span className="block text-[12px] text-ink-3">实例停机、而且不是从面板操作的，就推送告警（例如被云厂商回收或宿主机故障），恢复后再通知一次。</span>
               </span>
             </label>
             <label className="flex items-start gap-2.5">
               <input type="checkbox" className="mt-0.5" checked={watch.auto_restart} onChange={(e) => setWatch({ ...watch, auto_restart: e.target.checked })} />
               <span>
                 <span className="font-medium">自动拉起</span>
-                <span className="block text-[12px] text-ink-3">发现上述情况时自动发送开机指令。</span>
+                <span className="block text-[12px] text-ink-3">发现上述情况时自动开机，连续几次开不起来就停手并通知你。</span>
+              </span>
+            </label>
+            <label className="flex items-start gap-2.5">
+              <input type="checkbox" className="mt-0.5" checked={watch.alert_agent_offline} onChange={(e) => setWatch({ ...watch, alert_agent_offline: e.target.checked })} />
+              <span>
+                <span className="font-medium">Agent 离线告警</span>
+                <span className="block text-[12px] text-ink-3">装了 Agent 的机器失去联系时推送告警，恢复后再通知一次。</span>
               </span>
             </label>
           </div>
-          {interval === 0 && (watch.alert_unexpected_stop || watch.auto_restart) && <p className="mt-3 text-[12px] text-warn">巡检关闭时以上两项不会生效。</p>}
+          {interval === 0 && (watch.alert_unexpected_stop || watch.auto_restart) && <p className="mt-3 text-[12px] text-warn">巡检关闭时以上几项不会生效。</p>}
           <div className="mt-4 flex justify-end">
             <button className="btn btn-primary" onClick={() => save({ monitor_interval_min: interval, watch }, '巡检设置已保存')} disabled={busy}>
               保存

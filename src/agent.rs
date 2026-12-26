@@ -109,6 +109,8 @@ pub struct AgentView {
     pub last_seen_at: Option<String>,
     pub metrics: Option<AgentMetrics>,
     pub instance_id: Option<String>,
+    /// Older than this panel: 「更新」 is offered.
+    pub outdated: bool,
 }
 
 // ============================================================
@@ -312,6 +314,7 @@ pub fn admin_routes() -> Router<AppState> {
         .route("/agents", get(list_agents).post(create_agent))
         .route("/agents/{id}", delete(delete_agent))
         .route("/agents/{id}/exec", post(exec_on_agent))
+        .route("/agents/{id}/update", post(update_agent))
         .route("/agents/by-ip/{ip}/metrics", get(metrics_by_ip))
 }
 
@@ -393,6 +396,7 @@ async fn list_agents(State(state): State<AppState>) -> ApiResult<Vec<AgentView>>
         .into_iter()
         .map(|n| {
             let l = live.get(&n.id);
+            let seen_id = n.id.clone();
             let online = l.map(|x| x.last_seen.elapsed() <= ONLINE_WINDOW).unwrap_or(false);
             AgentView {
                 id: n.id,
@@ -402,7 +406,12 @@ async fn list_agents(State(state): State<AppState>) -> ApiResult<Vec<AgentView>>
                 created_at: n.created_at,
                 instance_id: l.and_then(|x| x.metrics.instance_id.clone()).or(n.instance_id),
                 online,
-                last_seen_at: l.map(|x| x.last_seen_iso.clone()),
+                outdated: l.is_some_and(|x| outdated(&x.metrics)),
+                // Remembered across panel restarts.
+                last_seen_at: l.map(|x| x.last_seen_iso.clone()).or_else(|| {
+                    let t = crate::patrol::read(|m| m.agents.get(&seen_id).map(|a| a.seen)).filter(|t| *t > 0)?;
+                    chrono::DateTime::from_timestamp(t, 0).map(|d| d.to_rfc3339())
+                }),
                 metrics: l.map(|x| x.metrics.clone()),
             }
         })
@@ -429,9 +438,69 @@ fn yes() -> bool {
     true
 }
 
+/// Fetch the program (this panel's version if it is released, else the latest) and swap it in only
+/// after it has proved to run. Expects $ARCH.
+fn download_script() -> String {
+    format!(
+        r#"R=https://github.com/xirichuyi/oci-pilot/releases
+T=$(mktemp -d /tmp/oci-pilot-XXXXXX)
+curl -fsSL "$R/download/v{version}/oci-pilot-linux-$ARCH.tar.gz" -o "$T/p.tgz" || curl -fsSL "$R/latest/download/oci-pilot-linux-$ARCH.tar.gz" -o "$T/p.tgz"
+tar -xzf "$T/p.tgz" -C "$T" oci-pilot
+chmod 755 "$T/oci-pilot"
+"$T/oci-pilot" --version
+mv -f "$T/oci-pilot" /usr/local/bin/oci-pilot
+rm -f "$T/p.tgz"; rmdir "$T"
+"#,
+        version = env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Replace the program of a running agent. The restart is left to systemd a moment later, because it
+/// also ends the shell this runs in.
+fn update_script() -> String {
+    format!(
+        r#"set -e
+ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+{}systemd-run --collect --on-active=2 systemctl restart oci-pilot-agent
+echo OCIPILOT_UPDATED
+"#,
+        download_script()
+    )
+}
+
+/// Stop and remove an agent whose node was deleted, so it does not knock forever.
+const UNINSTALL: &str = "systemd-run --collect --on-active=2 sh -c 'systemctl disable --now oci-pilot-agent; rm -f /etc/systemd/system/oci-pilot-agent.service; systemctl daemon-reload'";
+
+fn outdated(m: &AgentMetrics) -> bool {
+    !m.version.is_empty() && crate::updater::is_newer(env!("CARGO_PKG_VERSION"), &m.version)
+}
+
+/// Agents online now that run an older version: (id, accepts commands).
+pub async fn outdated_agents() -> Vec<String> {
+    let live = hub().live.read().await;
+    live.iter().filter(|(_, a)| a.last_seen.elapsed() <= ONLINE_WINDOW && outdated(&a.metrics)).map(|(id, _)| id.clone()).collect()
+}
+
+async fn update_agent(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let node = state.config.read().await.agents.iter().find(|a| a.id == id).cloned().ok_or_else(|| anyhow!("节点不存在"))?;
+    let (exec_off, before) = match hub().live.read().await.get(&id) {
+        Some(a) if a.last_seen.elapsed() <= ONLINE_WINDOW => (a.metrics.exec_off, a.metrics.version.clone()),
+        _ => return Err(ApiError(anyhow!("「{}」不在线，上线后才能更新", node.name))),
+    };
+    if exec_off {
+        return Err(ApiError(anyhow!("「{}」安装时关闭了远程命令，不能从面板更新；请在机器上重新运行一次安装命令", node.name)));
+    }
+    let (code, out, err) = hub().exec(&id, &update_script(), 75).await?;
+    if code != 0 || !out.contains("OCIPILOT_UPDATED") {
+        return Err(ApiError(anyhow!("更新没有成功（退出码 {}）：{}", code, crate::remote::tail(&format!("{}\n{}", out, err), 300))));
+    }
+    Ok(Json(json!({ "ok": true, "from": before })))
+}
+
 /// Shell script that installs the agent binary and a systemd unit, then starts it (run as root).
 pub fn install_script(server: &str, token: &str, allow_exec: bool) -> String {
     let no_exec = if allow_exec { "" } else { " --no-exec" };
+    let download = download_script();
     format!(
         r#"set -e
 need() {{ command -v "$1" >/dev/null 2>&1; }}
@@ -443,9 +512,7 @@ if ! need curl || ! need tar; then
   fi
 fi
 ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-curl -fsSL "https://github.com/xirichuyi/oci-pilot/releases/latest/download/oci-pilot-linux-$ARCH.tar.gz" | tar -xzf - -C /usr/local/bin oci-pilot
-chmod +x /usr/local/bin/oci-pilot
-cat >/etc/systemd/system/oci-pilot-agent.service <<'UNIT'
+{download}cat >/etc/systemd/system/oci-pilot-agent.service <<'UNIT'
 [Unit]
 Description=OCI Pilot Agent
 After=network-online.target
@@ -648,15 +715,24 @@ async fn create_agent(State(state): State<AppState>, Json(req): Json<CreateAgent
     })))
 }
 
+/// Forget everything kept in memory and on disk about a node that is no longer in the config.
+pub async fn drop_node(id: &str) {
+    hub().remove(id).await;
+    crate::agent_history::forget(id);
+    crate::patrol::update(|m| m.agents.remove(id));
+}
+
 async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    // While it still answers, let it take itself off the machine.
+    let exec = hub().live.read().await.get(&id).is_some_and(|a| !a.metrics.exec_off && a.last_seen.elapsed() <= ONLINE_WINDOW);
+    let uninstalled = exec && matches!(hub().exec(&id, UNINSTALL, 10).await, Ok((0, ..)));
     {
         let mut cfg = state.config.write().await;
         cfg.agents.retain(|a| a.id != id);
         save(&state, &cfg).await?;
     }
-    hub().remove(&id).await;
-    crate::agent_history::forget(&id);
-    Ok(Json(json!({ "ok": true })))
+    drop_node(&id).await;
+    Ok(Json(json!({ "ok": true, "uninstalled": uninstalled })))
 }
 
 #[derive(Deserialize)]

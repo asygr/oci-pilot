@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { CheckCircle2, ChevronDown, Copy, Cpu, Crosshair, HardDriveDownload, KeyRound, LifeBuoy, ListChecks, Plus, RefreshCw, Square, Trash2, Undo2 } from 'lucide-react'
+import { CheckCircle2, ChevronDown, Copy, Cpu, Crosshair, HardDriveDownload, KeyRound, LifeBuoy, ListChecks, Plus, RefreshCw, RotateCcw, Square, Trash2, Undo2 } from 'lucide-react'
 import { api2 } from '../../api2'
 import { api, FleetInstance, TaskView } from '../../api'
 import { useApp } from '../../app/store'
@@ -12,6 +12,7 @@ import { ConfirmDialog, Dialog, Drawer } from '../../ui/overlay'
 import { useToast } from '../../ui/toast'
 import { instPath } from '../instances/actions'
 import { useExtraActions } from '../instances/actions2'
+import { ReimageDialog } from '../instances/ReimageDialog'
 import { useRemoteActions } from '../instances/RemoteActions'
 import { Menu, MenuItem } from '../../ui/Menu'
 import { useAccountInstances } from './ReservedIpsPage'
@@ -25,12 +26,12 @@ const STATUS: Record<TaskView['status'], { label: string; tone: 'info' | 'good' 
 }
 const statusOf = (t: TaskView) =>
   t.kind === 'IP_HUNT' && t.status === 'SUCCEEDED' ? { label: '已命中', tone: 'good' as const } : t.kind === 'IP_HUNT' && t.status === 'FAILED' ? { label: '未命中', tone: 'bad' as const } : STATUS[t.status]
-const KIND: Record<TaskView['kind'], string> = { IP_HUNT: '刷 IP', RESCUE: '进入救援', RESCUE_EXIT: '结束救援', RESCUE_KEY: '写入新密钥', AGENT_INSTALL: '安装 Agent', REINSTALL: 'DD 重装' }
+const KIND: Record<TaskView['kind'], string> = { IP_HUNT: '刷 IP', RESCUE: '进入救援', RESCUE_EXIT: '结束救援', RESCUE_KEY: '写入新密钥', AGENT_INSTALL: '安装 Agent', REINSTALL: 'DD 重装', REIMAGE: '换系统盘', ONBOARD: '接入新机器' }
 
 /** A task that left the boot volume off its instance (no later successful exit). A failed or stopped one counts too. */
 export function openRescue(tasks: TaskView[], t: TaskView) {
-  if ((t.kind !== 'RESCUE' && t.kind !== 'RESCUE_KEY') || t.status === 'RUNNING' || !t.result?.boot_volume_id) return false
-  return !tasks.some((x) => x.kind === 'RESCUE_EXIT' && x.params.instance_id === t.params.instance_id && x.started_at > t.started_at && x.status !== 'FAILED')
+  if ((t.kind !== 'RESCUE' && t.kind !== 'RESCUE_KEY') || t.status === 'RUNNING' || !t.result?.boot_volume_id || t.result.restored) return false
+  return !tasks.some((x) => x.kind === 'RESCUE_EXIT' && x.params.instance_id === t.params.instance_id && x.started_at > t.started_at && (x.status === 'SUCCEEDED' || x.status === 'RUNNING'))
 }
 
 export function IpHuntPage({ route }: { route: Route }) {
@@ -53,6 +54,7 @@ export function IpHuntPage({ route }: { route: Route }) {
     { label: '定向刷 IP', icon: Crosshair, hint: '反复换临时公网 IP，直到落入指定网段', onSelect: () => setCreate(true) },
     { label: '安装 Agent', icon: Cpu, hint: '给已有实例装上监控 Agent', onSelect: () => setPick('agent') },
     { label: '找回登录（私钥丢了）', icon: KeyRound, hint: '写入一把新密钥，数据保留，需停机几分钟', onSelect: () => setPick('key') },
+    { label: '重装系统', icon: RotateCcw, hint: '同一种系统换版本或恢复干净状态，公网 IP 不变', onSelect: () => setPick('image') },
     { label: 'DD 重装系统', icon: HardDriveDownload, hint: '用 DD 脚本重装成其他系统', onSelect: () => setPick('dd') },
     { label: '救援模式', icon: LifeBuoy, hint: '把引导卷挂到另一台机器修复', onSelect: () => setPick('rescue') },
   ]
@@ -68,6 +70,7 @@ export function IpHuntPage({ route }: { route: Route }) {
     />
   )
   const [del, setDel] = useState<TaskView | null>(null)
+  const [image, setImage] = useState<FleetInstance | null>(null)
 
   const { data, loading, error, reload } = useAsync(() => api.listTasks(), [])
   useInterval(() => reload(true), 4000)
@@ -95,6 +98,15 @@ export function IpHuntPage({ route }: { route: Route }) {
       })
       .then(() => (toast('已开始结束救援：卸载磁盘 → 装回引导卷 → 开机'), reload(true)))
       .catch((e) => toast(errMsg(e), { isErr: true }))
+  /** Same steps again, e.g. after opening port 22. */
+  const again = (t: TaskView) => {
+    const server = t.params.server ?? t.params.server_url
+    return api2
+      .onboard(t.account_id, t.params.instance_id, t.region, { install_agent: Boolean(server), server_url: server ?? undefined })
+      .then((n) => (toast('已重新开始接入'), setView(n.id), reload(true)))
+      .catch((e) => toast(errMsg(e), { isErr: true }))
+  }
+  const canRetry = (t: TaskView) => (t.kind === 'ONBOARD' || (t.kind === 'REIMAGE' && Boolean(t.result?.new_volume_id))) && (t.status === 'FAILED' || t.status === 'STOPPED')
   const current = rows.find((t) => t.id === view) ?? null
 
   const stop = (t: TaskView) =>
@@ -120,7 +132,7 @@ export function IpHuntPage({ route }: { route: Route }) {
         </div>
       ),
     },
-    { id: 'kind', header: '类型', sortValue: (t) => t.kind, cell: (t) => <Badge tone={t.kind === 'IP_HUNT' ? 'info' : t.kind === 'AGENT_INSTALL' ? 'neutral' : 'warn'}>{KIND[t.kind] ?? t.kind}</Badge> },
+    { id: 'kind', header: '类型', sortValue: (t) => t.kind, cell: (t) => <Badge tone={t.kind === 'IP_HUNT' ? 'info' : t.kind === 'AGENT_INSTALL' || t.kind === 'ONBOARD' ? 'neutral' : 'warn'}>{KIND[t.kind] ?? t.kind}</Badge> },
     {
       id: 'status',
       header: '状态',
@@ -144,8 +156,8 @@ export function IpHuntPage({ route }: { route: Route }) {
           <span className="text-[12px] text-ink-2">救援机 {t.params.helper_name}</span>
         ) : (
           <span className="text-[12px] text-ink-2">
-            {t.kind === 'REINSTALL' ? `${t.params.os} · ` : ''}
-            <span className="mono">{t.params.ip}</span>
+            {t.kind === 'REINSTALL' ? `${t.params.os} · ` : t.kind === 'REIMAGE' ? t.params.source_name : ''}
+            <span className="mono">{t.params.ip ?? (t.kind === 'ONBOARD' ? t.result?.ip : '')}</span>
           </span>
         ),
     },
@@ -185,7 +197,7 @@ export function IpHuntPage({ route }: { route: Route }) {
       <PageHeader
         icon={ListChecks}
         title="后台任务"
-        description="定向刷 IP、DD 重装、安装 Agent、救援模式等长时间运行的操作，在这里看进度和日志。刷 IP 任务在服务重启后自动续跑，完成时推送通知。"
+        description="接入新机器、重装、刷 IP、安装 Agent、救援模式等长时间运行的操作，在这里看进度和日志。面板重启后会自动接着做，结束时推送通知。"
         actions={
           <>
             <button className="btn" onClick={() => reload()} disabled={loading}>
@@ -216,6 +228,7 @@ export function IpHuntPage({ route }: { route: Route }) {
           defaultSort={{ id: 'started', dir: -1 }}
           rowMenu={(t) => [
             ...(openRescue(data ?? [], t) ? [{ label: '结束救援（装回引导卷并开机）', icon: Undo2, onSelect: () => exitRescue(t) }] : []),
+            ...(canRetry(t) ? [{ label: '重新接入', icon: RefreshCw, onSelect: () => again(t) }] : []),
             { label: '复制最新 IP', icon: Copy, disabled: !t.result?.ip, onSelect: () => copyText(t.result?.ip ?? '').then(() => toast('已复制')) },
             { label: '停止', icon: Square, disabled: t.status !== 'RUNNING', onSelect: () => stop(t) },
             'sep',
@@ -229,7 +242,8 @@ export function IpHuntPage({ route }: { route: Route }) {
                   ['', '全部'],
                   ['IP_HUNT', '刷 IP'],
                   ['RESCUE', '救援'],
-                  ['REINSTALL', 'DD 重装'],
+                  ['ONBOARD', '接入'],
+                  ['REI', '重装'],
                   ['AGENT_INSTALL', 'Agent'],
                 ].map(([k, l]) => (
                   <button key={k} type="button" aria-pressed={kind === k} onClick={() => setQuery({ kind: k || null })}>
@@ -257,6 +271,10 @@ export function IpHuntPage({ route }: { route: Route }) {
             <button className="btn btn-primary" onClick={() => exitRescue(current)}>
               <LifeBuoy /> 结束救援
             </button>
+          ) : current && canRetry(current) ? (
+            <button className="btn btn-primary" onClick={() => again(current)}>
+              <RefreshCw /> 重新接入
+            </button>
           ) : undefined
         }
       >
@@ -280,6 +298,11 @@ export function IpHuntPage({ route }: { route: Route }) {
                       ]
                     : current.kind === 'AGENT_INSTALL'
                       ? [{ k: '公网 IP', v: <span className="mono">{current.params.ip}</span> }]
+                      : current.kind === 'ONBOARD' || current.kind === 'REIMAGE'
+                        ? [
+                            ...(current.kind === 'REIMAGE' ? [{ k: '新系统盘', v: current.params.source_name || '—' }] : []),
+                            { k: '登录', v: current.result?.user && current.result.ip ? <span className="mono">ssh {current.result.user}@{current.result.ip}</span> : '—' },
+                          ]
                       : [{ k: current.kind === 'RESCUE_KEY' ? '辅助机' : '救援机', v: current.params.helper_name || '—' }]),
                 { k: '开始时间', v: fmtTime(current.started_at) },
                 ...(current.last_error ? [{ k: '最近错误', v: <span className="text-bad">{current.last_error}</span> }] : []),
@@ -302,9 +325,11 @@ export function IpHuntPage({ route }: { route: Route }) {
           const k = pick
           setPick(null)
           if (k === 'rescue') extra.openRescue(inst)
+          else if (k === 'image') setImage(inst)
           else if (k) remote.open(k, inst)
         }}
       />
+      <ReimageDialog inst={image} onClose={() => setImage(null)} />
       {remote.dialogs}
       {extra.dialogs}
       <ConfirmDialog
@@ -421,8 +446,8 @@ function NewHuntDialog({ open, onClose, onDone }: { open: boolean; onClose: () =
   )
 }
 
-type PickKind = 'agent' | 'key' | 'dd' | 'rescue'
-const PICK_TITLE: Record<PickKind, string> = { agent: '安装 Agent', key: '找回登录', dd: 'DD 重装系统', rescue: '救援模式' }
+type PickKind = 'agent' | 'key' | 'dd' | 'image' | 'rescue'
+const PICK_TITLE: Record<PickKind, string> = { agent: '安装 Agent', key: '找回登录', dd: 'DD 重装系统', image: '重装系统', rescue: '救援模式' }
 
 /** Step one of a task started from this page: choose the instance, then the usual dialog opens. */
 function PickInstanceDialog({ kind, onClose, onPick }: { kind: PickKind | null; onClose: () => void; onPick: (i: FleetInstance) => void }) {

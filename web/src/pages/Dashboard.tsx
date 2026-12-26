@@ -1,10 +1,10 @@
 import { useEffect, useMemo } from 'react'
-import { AlertTriangle, ArrowRight, CheckCircle2, HardDrive, LayoutDashboard, Plus, RefreshCw, Rocket, Server, ShieldAlert, Users, Wallet } from 'lucide-react'
+import { AlertTriangle, ArrowRight, Bell, CheckCircle2, HardDrive, LayoutDashboard, Plus, RefreshCw, Rocket, Server, ShieldAlert, Users, Wallet } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { api } from '../api'
 import { useApp } from '../app/store'
 import { fmtAgo } from '../lib/format'
-import { useAsync, useInterval, useNow } from '../lib/hooks'
+import { asArray, useAsync, useInterval, useNow } from '../lib/hooks'
 import { href, navigate } from '../lib/router'
 import { Badge, Bar, EmptyState, PageHeader, Section } from '../ui/bits'
 
@@ -62,7 +62,9 @@ export function Dashboard() {
 
   const jobs = useAsync(() => api.listGrabJobs(), [])
   const usage = useAsync(() => (app.accounts.length ? api.fleetUsage() : Promise.resolve([])), [app.accounts.length])
+  const todo = useAsync(() => api.todo().catch(() => null), [app.accounts.length])
   useInterval(() => jobs.reload(true), 5000)
+  useInterval(() => todo.reload(true), 15000)
 
   const goScoped = (path: string) => {
     app.setScope('ALL')
@@ -70,14 +72,16 @@ export function Dashboard() {
   }
 
   const attention = useMemo(() => {
-    if (!fleet) return []
     const runningJobs = new Set((jobs.data ?? []).filter((j) => j.status === 'RUNNING').map((j) => j.account_id))
     const out: { key: string; tone: 'bad' | 'warn' | 'info'; icon: LucideIcon; title: string; sub: string; action: string; run: () => void }[] = []
-    for (const { account: a, health: h, audit } of fleet.accounts) {
+    const known = asArray(todo.data?.items)
+    for (const t of known)
+      out.push({ key: t.id, tone: t.level, icon: t.level === 'info' ? Bell : AlertTriangle, title: t.title, sub: t.detail, action: t.action, run: () => navigate(t.link) })
+    for (const { account: a, health: h, audit } of fleet?.accounts ?? []) {
       const name = a.tenancy_name || a.name
       const to = `/identity/accounts/${encodeURIComponent(a.id)}`
-      if (h.status !== 'ALIVE')
-        out.push({ key: `h${a.id}`, tone: h.status === 'RATE_LIMITED' ? 'warn' : 'bad', icon: ShieldAlert, title: `${name}：${h.status}`, sub: h.message, action: '查看', run: () => navigate(to) })
+      if (h.status !== 'ALIVE' && !known.some((t) => t.id === `key:${a.id}`))
+        out.push({ key: `h${a.id}`, tone: h.status === 'RATE_LIMITED' ? 'warn' : 'bad', icon: ShieldAlert, title: `${name} ${{ RATE_LIMITED: '被限流', AUTH_FAILED: '的 API 密钥已失效', ERROR: '连接失败' }[h.status] ?? h.status}`, sub: h.message, action: h.status === 'AUTH_FAILED' ? '更换密钥' : '查看', run: () => navigate(h.status === 'AUTH_FAILED' ? `${to}?edit=key` : to) })
       if (a.account_type === 'TRIAL' && a.trial_days_left != null && a.trial_days_left <= 5)
         out.push({
           key: `t${a.id}`,
@@ -139,7 +143,7 @@ export function Dashboard() {
     }
     const rank = { bad: 0, warn: 1, info: 2 }
     return out.sort((x, y) => rank[x.tone] - rank[y.tone])
-  }, [fleet, jobs.data, usage.data, app])
+  }, [fleet, jobs.data, usage.data, todo.data, app])
 
   const regions = useMemo(() => {
     if (!fleet) return []
@@ -222,7 +226,7 @@ export function Dashboard() {
       <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-5">
         <div className="min-w-0 xl:col-span-3">
           <Section title={`需要处理${attention.length ? `（${attention.length}）` : ''}`} pad={false}>
-            {!fleet ? (
+            {!fleet && attention.length === 0 ? (
               <div className="space-y-2 p-4">
                 {[0, 1, 2].map((i) => (
                   <div key={i} className="h-10 animate-pulse rounded bg-surface-3" />

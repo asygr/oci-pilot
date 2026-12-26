@@ -1,8 +1,9 @@
 import { useMemo, useState } from 'react'
-import { Archive, CalendarClock, HardDrive, Maximize2, RefreshCw, Trash2 } from 'lucide-react'
+import { Archive, CalendarClock, HardDrive, HardDriveUpload, Maximize2, RefreshCw, Trash2 } from 'lucide-react'
 import { SnapshotPolicyDialog, SnapshotTarget } from './SnapshotPolicyDialog'
 import { api, BootVolumeInfo } from '../../api'
 import { useApp } from '../../app/store'
+import { DiskSource, ReimageDialog } from '../instances/ReimageDialog'
 import { fmtTime, shortAd } from '../../lib/format'
 import { errMsg, useFanout } from '../../lib/hooks'
 import { href, Route, setQuery } from '../../lib/router'
@@ -28,6 +29,7 @@ export function BootVolumesPage({ route }: { route: Route }) {
   const [del, setDel] = useState<Row[] | null>(null)
   const [busy, setBusy] = useState(false)
   const [snap, setSnap] = useState<SnapshotTarget | null>(null)
+  const [use, setUse] = useState<DiskSource | null>(null)
 
   const ids = app.scopedIds
   const { rows, errors, loading, progress, reload } = useFanout('boot-volumes', ids, (id) => api.listBootVolumes(id))
@@ -299,6 +301,13 @@ export function BootVolumesPage({ route }: { route: Route }) {
                     setResize(r)
                   },
                 },
+                {
+                  label: '换到机器上用…',
+                  icon: HardDriveUpload,
+                  disabled: !r.is_orphaned,
+                  hint: r.is_orphaned ? '作为系统盘启动' : '已经在机器上',
+                  onSelect: () => setUse({ kind: 'volume', id: r.id, name: r.display_name, account_id: r.account_id, region: r.region, ad: r.availability_domain }),
+                },
                 { label: '立即备份', icon: Archive, onSelect: () => backup(r) },
                 { label: '定时快照…', icon: CalendarClock, onSelect: () => setSnap({ account_id: r.account_id, region: r.region, volume_kind: 'boot', volume_id: r.id, volume_name: r.display_name }) },
                 'sep',
@@ -366,6 +375,7 @@ export function BootVolumesPage({ route }: { route: Route }) {
         <p className="text-ink-2">数据无法恢复，如需保留请先创建快照。</p>
       </ConfirmDialog>
       <SnapshotPolicyDialog target={snap} onClose={() => setSnap(null)} />
+      <ReimageDialog disk={use} onClose={() => setUse(null)} />
     </>
   )
 }

@@ -6,6 +6,8 @@ import { useApp } from '../../app/store'
 import { shortAd } from '../../lib/format'
 import { errMsg } from '../../lib/hooks'
 import { navigate } from '../../lib/router'
+import { LOCAL_ORIGIN, PANEL_URL } from '../../lib/panel'
+import { AgentCheckbox } from '../../ui/AgentCheckbox'
 import { Field } from '../../ui/bits'
 import { Drawer } from '../../ui/overlay'
 import { useToast } from '../../ui/toast'
@@ -61,6 +63,7 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
   const exportKey = useKeyExport()
   const [cloudInit, setCloudInit] = useState('')
   const [publicIp, setPublicIp] = useState(true)
+  const [agent, setAgent] = useState(!LOCAL_ORIGIN)
   const [advanced, setAdvanced] = useState(false)
   const [busy, setBusy] = useState(false)
   const [capacityErr, setCapacityErr] = useState('')
@@ -110,33 +113,56 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
 
   const autoName = useMemo(() => `${shape.includes('A1') ? 'arm' : 'amd'}-${ocpus}c${mem}g-${new Date().toISOString().slice(5, 10).replace('-', '')}`, [shape, ocpus, mem])
 
+  const common = () => ({
+    display_name: name.trim() || autoName,
+    shape,
+    image_id: imageId,
+    subnet_id: subnet || undefined,
+    boot_volume_gb: disk,
+    boot_volume_vpus_per_gb: vpus,
+    ...choicePayload(ssh),
+    cloud_init_script: cloudInit.trim() || undefined,
+    assign_public_ip: publicIp,
+    install_agent: agent && !LOCAL_ORIGIN,
+    server_url: PANEL_URL,
+  })
+
   const submit = async () => {
     if (!ad || !imageId) return toast('可用域或镜像还没加载好', { isErr: true })
     setBusy(true)
     setCapacityErr('')
     try {
       const r = await api.createInstance(accountId, reg, {
-        display_name: name.trim() || autoName,
+        ...common(),
         availability_domain: ad,
-        shape,
         ocpus: spec.flex ? ocpus : undefined,
         memory_in_gbs: spec.flex ? mem : undefined,
-        image_id: imageId,
-        subnet_id: subnet || undefined,
-        boot_volume_gb: disk,
-        boot_volume_vpus_per_gb: vpus,
-        ...choicePayload(ssh),
-        cloud_init_script: cloudInit.trim() || undefined,
-        assign_public_ip: publicIp,
       })
       const file = r.ssh_key?.generated && r.ssh_key.id ? await exportKey(r.ssh_key.id) : null
-      toast(`已提交创建「${r.displayName}」，几分钟后进入运行状态${file ? `。已生成新密钥并下载 ${file}` : ''}`)
+      toast(`已提交创建「${r.displayName}」，后台会跟进到可以登录为止${file ? `。已生成新密钥并下载 ${file}` : ''}`, { actionLabel: '看进度', onAction: () => navigate('/compute/tasks?kind=ONBOARD') })
       onCreated()
       onClose()
     } catch (e) {
       const msg = errMsg(e)
       if (/capacity|资源不足/i.test(msg)) setCapacityErr(msg)
       else toast(msg, { isErr: true })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // Out of stock: the same machine, retried in the background until it is there.
+  const toGrab = async () => {
+    setBusy(true)
+    try {
+      const job = await api.startGrabJob({ ...common(), account_id: accountId, region: reg, ocpus: spec.flex ? ocpus : 1, memory_in_gbs: spec.flex ? mem : 1, os_filter: os === CUSTOM ? undefined : os, interval_sec: 40, jitter_sec: 10 })
+      const key = job.request?.ssh_key_id
+      const file = ssh.mode === 'auto' && key ? await exportKey(key) : null
+      toast(`已转为抢机任务，抢到后自动接入并通知${file ? `。新密钥已下载 ${file}` : ''}`)
+      onClose()
+      navigate('/compute/grabber')
+    } catch (e) {
+      toast(errMsg(e), { isErr: true })
     } finally {
       setBusy(false)
     }
@@ -170,10 +196,8 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
             <p className="text-warn">{capacityErr}</p>
             <button
               className="btn btn-sm btn-primary mt-2"
-              onClick={() => {
-                onClose()
-                navigate(`/compute/grabber?create=1&accounts=${encodeURIComponent(accountId)}`)
-              }}
+              disabled={busy}
+              onClick={toGrab}
             >
               <Rocket /> 转为抢机任务
             </button>
@@ -209,7 +233,7 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
               </Select>
             </Field>
           </div>
-          {ads.error && <p className="mt-1 text-[12px] text-bad">{ads.error}</p>}
+          {ads.error && <p className="mt-1 break-words text-[12px] text-bad">{ads.error}</p>}
         </section>
 
         <section>
@@ -284,7 +308,7 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
               </Select>
             </Field>
           </div>
-          {oses.error && <p className="mt-1 text-[12px] text-bad">{oses.error}</p>}
+          {oses.error && <p className="mt-1 break-words text-[12px] text-bad">{oses.error}</p>}
           <p className="mt-2 text-[12px] text-ink-3">需要 Debian、Windows 等其他系统时，可以先用 Ubuntu 创建，再到实例「重装系统」或自行 DD。</p>
         </section>
 
@@ -309,9 +333,12 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
             </Field>
           </div>
           {noSubnet && <p className="mt-2 text-[12px] text-warn">该区域还没有子网，请先到「网络 › 安全列表」点击「初始化网络」。</p>}
-          <label className="mt-3 flex items-center gap-2 text-[13px]">
-            <input type="checkbox" checked={publicIp} onChange={(e) => setPublicIp(e.target.checked)} /> 分配公网 IPv4
-          </label>
+          <div className="mt-3 flex flex-wrap gap-x-5 gap-y-2">
+            <label className="flex items-center gap-1.5 text-[13px]">
+              <input type="checkbox" checked={publicIp} onChange={(e) => setPublicIp(e.target.checked)} /> 分配公网 IPv4
+            </label>
+            <AgentCheckbox checked={agent} onChange={setAgent} />
+          </div>
           <button type="button" className="mt-4 inline-flex items-center gap-1 text-[13px] font-medium text-ink-2 hover:text-ink" onClick={() => setAdvanced((v) => !v)}>
             {advanced ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
             初始化脚本

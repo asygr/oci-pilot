@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Save } from 'lucide-react'
+import { KeyRound, Save } from 'lucide-react'
 import { AccountSummary, api } from '../../api'
 import { useApp } from '../../app/store'
 import { errMsg } from '../../lib/hooks'
@@ -7,8 +7,10 @@ import { Field } from '../../ui/bits'
 import { Drawer } from '../../ui/overlay'
 import { AccountKeySelect, useSshKeys } from '../../ui/SshKeySelect'
 import { useToast } from '../../ui/toast'
+import { DropText, isPem, parseIni } from './keyFiles'
 
-export function EditAccountDrawer({ account, onClose }: { account: AccountSummary | null; onClose: () => void }) {
+/** `rekey`: open with the key replacement unfolded. */
+export function EditAccountDrawer({ account, rekey = false, onClose }: { account: AccountSummary | null; rekey?: boolean; onClose: () => void }) {
   const app = useApp()
   const toast = useToast()
   const [name, setName] = useState('')
@@ -18,6 +20,9 @@ export function EditAccountDrawer({ account, onClose }: { account: AccountSummar
   const [proxy, setProxy] = useState('')
   const [useAgentProxy, setUseAgentProxy] = useState(false)
   const [compartment, setCompartment] = useState('')
+  const [keyOpen, setKeyOpen] = useState(false)
+  const [ini, setIni] = useState('')
+  const [pem, setPem] = useState('')
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
@@ -28,12 +33,17 @@ export function EditAccountDrawer({ account, onClose }: { account: AccountSummar
     setProxy(account.proxy ?? '')
     setUseAgentProxy(Boolean(account.use_agent_proxy))
     setCompartment(account.compartment_id ?? '')
-  }, [account])
+    setKeyOpen(rekey)
+    setIni('')
+    setPem('')
+  }, [account, rekey])
 
   const save = async () => {
     if (!account) return
     const p = proxy.trim()
     if (p && !/^(https?|socks5h?):\/\/[^\s]+$/i.test(p)) return toast('代理格式：http://、https://、socks5:// 或 socks5h:// 开头', { isErr: true })
+    const newKey = keyOpen && (ini.trim() || pem.trim())
+    if (newKey && !(iniOk && isPem(pem))) return toast('更换密钥需要完整的配置文件和私钥', { isErr: true })
     setBusy(true)
     try {
       const res = await api.updateAccount(account.id, {
@@ -44,9 +54,11 @@ export function EditAccountDrawer({ account, onClose }: { account: AccountSummar
         // Unchanged redacted value is kept server-side.
         proxy: p === (account.proxy ?? '') ? undefined : p,
         use_agent_proxy: useAgentProxy,
+        ...(newKey ? { ini_config: ini, private_key_pem: pem } : {}),
       })
       if (res.health) app.mergeHealth([res.health])
-      toast(res.health && p ? `已保存，通过代理连接 OCI 正常（${res.health.latency_ms}ms）` : '已保存')
+      if (res.rekeyed) toast(`密钥已更换，连接正常${res.resumed_jobs ? `，${res.resumed_jobs} 个因密钥失效停下的抢机任务已继续` : ''}`)
+      else toast(res.health && p ? `已保存，通过代理连接 OCI 正常（${res.health.latency_ms}ms）` : '已保存')
       app.reloadAccounts()
       onClose()
     } catch (e) {
@@ -55,6 +67,9 @@ export function EditAccountDrawer({ account, onClose }: { account: AccountSummar
       setBusy(false)
     }
   }
+
+  const parsed = parseIni(ini)
+  const iniOk = Boolean(parsed.user && parsed.fingerprint && parsed.tenancy && parsed.region)
 
   return (
     <Drawer
@@ -74,7 +89,7 @@ export function EditAccountDrawer({ account, onClose }: { account: AccountSummar
         </>
       }
     >
-      <div className="space-y-4">
+      <div className="flex flex-col gap-4">
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="备注名">
             <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
@@ -102,6 +117,39 @@ export function EditAccountDrawer({ account, onClose }: { account: AccountSummar
         <Field label="区间 OCID" hint="留空则使用租户根区间">
           <input className="input mono" value={compartment} onChange={(e) => setCompartment(e.target.value)} placeholder={account?.tenancy} />
         </Field>
+        <div className={`rounded-lg border border-line p-3.5 ${rekey ? 'order-first' : ''}`}>
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <div className="font-medium">API 密钥</div>
+              <div className="mono text-[12px] text-ink-3">{account?.fingerprint}</div>
+            </div>
+            <button type="button" className="btn btn-sm" aria-expanded={keyOpen} onClick={() => setKeyOpen((v) => !v)}>
+              <KeyRound /> {keyOpen ? '不更换' : '更换密钥'}
+            </button>
+          </div>
+          {keyOpen && (
+            <div className="mt-3 space-y-3 border-t border-line pt-3">
+              <p className="text-[12px] text-ink-3">
+                在 Oracle 控制台「用户设置 › API 密钥」添加一把新的，把它给出的配置和私钥放到这里。账号里的机器绑定、任务和自动化都会保留。
+              </p>
+              <DropText
+                label="OCI 配置"
+                value={ini}
+                onChange={setIni}
+                placeholder={'[DEFAULT]\nuser=ocid1.user.oc1..\nfingerprint=aa:bb:..\ntenancy=ocid1.tenancy.oc1..\nregion=ap-tokyo-1'}
+                status={ini.trim() ? { ok: iniOk && parsed.tenancy === account?.tenancy, text: !iniOk ? '配置不完整' : parsed.tenancy !== account?.tenancy ? '这是另一个租户的配置' : '配置正确' } : null}
+              />
+              <DropText
+                label="API 私钥（.pem）"
+                value={pem}
+                onChange={setPem}
+                accept=".pem,.key"
+                placeholder={'-----BEGIN PRIVATE KEY-----\n…'}
+                status={pem.trim() ? { ok: isPem(pem), text: isPem(pem) ? '私钥格式正确' : '没有找到 BEGIN PRIVATE KEY' } : null}
+              />
+            </div>
+          )}
+        </div>
       </div>
     </Drawer>
   )

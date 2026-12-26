@@ -1,13 +1,76 @@
-use crate::config::NotifyConfig;
+use crate::config::{AppConfig, NotifyConfig};
 use anyhow::Result;
 use serde_json::{Value, json};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::RwLock;
+
+static CONFIG: OnceLock<Arc<RwLock<AppConfig>>> = OnceLock::new();
+
+/// Where long-running jobs read the current settings from (channels, account keys, proxies).
+pub fn init(cfg: Arc<RwLock<AppConfig>>) {
+    let _ = CONFIG.set(cfg);
+}
+
+pub fn config() -> Option<&'static Arc<RwLock<AppConfig>>> {
+    CONFIG.get()
+}
+
+/// Something the user should know: kept in the panel's notification centre and pushed to every
+/// channel configured at that moment.
+pub struct Msg {
+    level: &'static str,
+    title: String,
+    body: String,
+    link: Option<String>,
+}
+
+impl Msg {
+    fn new(level: &'static str, title: impl Into<String>, body: impl Into<String>) -> Self {
+        Self { level, title: title.into(), body: body.into(), link: None }
+    }
+    pub fn info(t: impl Into<String>, b: impl Into<String>) -> Self {
+        Self::new("info", t, b)
+    }
+    pub fn good(t: impl Into<String>, b: impl Into<String>) -> Self {
+        Self::new("good", t, b)
+    }
+    pub fn warn(t: impl Into<String>, b: impl Into<String>) -> Self {
+        Self::new("warn", t, b)
+    }
+    pub fn bad(t: impl Into<String>, b: impl Into<String>) -> Self {
+        Self::new("bad", t, b)
+    }
+    /// Panel page that deals with it.
+    pub fn link(mut self, path: impl Into<String>) -> Self {
+        self.link = Some(path.into());
+        self
+    }
+
+    /// Returns one line per channel.
+    pub async fn send(self) -> Vec<String> {
+        let id = crate::inbox::add(self.level, &self.title, &self.body, self.link.as_deref());
+        let Some(src) = CONFIG.get() else { return vec![] };
+        let cfg = src.read().await.notify.clone();
+        if !cfg.any_channel() {
+            return vec!["没有配置推送渠道，已记在面板的通知中心".into()];
+        }
+        let res = deliver(&cfg, &self.title, &self.body).await.unwrap_or_else(|e| vec![format!("推送失败: {:#}", e)]);
+        let failed: Vec<String> = res.iter().filter(|r| !r.ends_with(": OK")).cloned().collect();
+        crate::inbox::delivered(&id, failed.len() < res.len(), failed);
+        res
+    }
+}
 
 async fn post_json(client: &reqwest::Client, name: &str, url: &str, body: Value) -> String {
     match client.post(url).json(&body).send().await {
         Ok(r) => {
             let st = r.status();
             if st.is_success() {
-                format!("{}: OK", name)
+                let body: Value = r.json().await.unwrap_or(Value::Null);
+                match refusal(name, &body) {
+                    Some(why) => format!("{}: {}", name, why),
+                    None => format!("{}: OK", name),
+                }
             } else {
                 let t = r.text().await.unwrap_or_default();
                 format!("{}: HTTP {} {}", name, st, t.chars().take(160).collect::<String>())
@@ -17,8 +80,21 @@ async fn post_json(client: &reqwest::Client, name: &str, url: &str, body: Value)
     }
 }
 
+/// Several services answer 200 and put the refusal in the body.
+fn refusal(name: &str, body: &Value) -> Option<String> {
+    let (field, ok) = match name {
+        "钉钉" | "企业微信" => ("errcode", 0),
+        "飞书" | "Server酱" => ("code", 0),
+        "PushPlus" => ("code", 200),
+        _ => return None,
+    };
+    let code = body.get(field).and_then(Value::as_i64).filter(|c| *c != ok)?;
+    let msg = ["errmsg", "msg", "message"].iter().find_map(|k| body.get(k).and_then(Value::as_str)).unwrap_or("");
+    Some(format!("被拒绝（{}）{}", code, msg.chars().take(160).collect::<String>()))
+}
+
 /// Push to every configured channel. Never fails as a whole: per-channel results are returned.
-pub async fn send_notification(cfg: &NotifyConfig, title: &str, body: &str) -> Result<Vec<String>> {
+pub async fn deliver(cfg: &NotifyConfig, title: &str, body: &str) -> Result<Vec<String>> {
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build()?;
     let mut results = Vec::new();
     let plain_title = format!("[OCI Pilot] {}", title);
@@ -27,15 +103,19 @@ pub async fn send_notification(cfg: &NotifyConfig, title: &str, body: &str) -> R
 
     if !t(&cfg.telegram_bot_token).is_empty() && !t(&cfg.telegram_chat_id).is_empty() {
         let url = format!("https://api.telegram.org/bot{}/sendMessage", t(&cfg.telegram_bot_token));
-        results.push(
-            post_json(
-                &client,
-                "Telegram",
-                &url,
-                json!({ "chat_id": t(&cfg.telegram_chat_id), "text": format!("🚀 *{}*\n{}", plain_title, body), "parse_mode": "Markdown" }),
-            )
-            .await,
-        );
+        let chat = t(&cfg.telegram_chat_id);
+        let mut r = post_json(
+            &client,
+            "Telegram",
+            &url,
+            json!({ "chat_id": chat, "text": format!("🚀 *{}*\n{}", plain_title, body), "parse_mode": "Markdown" }),
+        )
+        .await;
+        // An underscore in an instance name is enough for Telegram to refuse the Markdown.
+        if r.contains("HTTP 400") {
+            r = post_json(&client, "Telegram", &url, json!({ "chat_id": chat, "text": format!("🚀 {}\n{}", plain_title, body.replace('`', "")) })).await;
+        }
+        results.push(r);
     }
     if !t(&cfg.webhook_url).is_empty() {
         results.push(
@@ -129,4 +209,28 @@ async fn send_email(cfg: &NotifyConfig, subject: &str, body: &str) -> Result<()>
     }
     builder.build().send(email).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusals_hidden_in_a_200_are_seen() {
+        assert!(refusal("钉钉", &json!({ "errcode": 310000, "errmsg": "keywords not in content" })).unwrap().contains("keywords"));
+        assert_eq!(refusal("钉钉", &json!({ "errcode": 0, "errmsg": "ok" })), None);
+        assert_eq!(refusal("PushPlus", &json!({ "code": 200 })), None);
+        assert!(refusal("PushPlus", &json!({ "code": 903, "msg": "无效的用户token" })).is_some());
+        assert_eq!(refusal("Webhook", &json!({ "code": 1 })), None);
+    }
+
+    #[test]
+    fn channels_need_all_their_parts() {
+        let mut c = NotifyConfig::default();
+        assert!(!c.any_channel());
+        c.telegram_bot_token = "t".into();
+        assert!(!c.any_channel());
+        c.telegram_chat_id = "1".into();
+        assert!(c.any_channel());
+    }
 }

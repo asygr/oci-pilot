@@ -52,6 +52,31 @@ export interface AgentView {
   last_seen_at?: string | null
   metrics?: AgentMetrics | null
   instance_id?: string | null
+  /** older than the panel */
+  outdated?: boolean
+}
+
+/** One entry of 「需要处理」. */
+export interface Todo {
+  id: string
+  level: 'bad' | 'warn' | 'info'
+  title: string
+  detail: string
+  action: string
+  link: string
+}
+
+/** One entry of the notification centre. */
+export interface Notice {
+  id: string
+  at: string
+  level: 'info' | 'good' | 'warn' | 'bad'
+  title: string
+  body: string
+  link?: string | null
+  read: boolean
+  failed: string[]
+  pushed: boolean
 }
 
 export interface AgentExecResult {
@@ -149,7 +174,7 @@ export interface PublicIpInfo {
 
 export interface TaskView {
   id: string
-  kind: 'IP_HUNT' | 'RESCUE' | 'RESCUE_EXIT' | 'RESCUE_KEY' | 'AGENT_INSTALL' | 'REINSTALL'
+  kind: 'IP_HUNT' | 'RESCUE' | 'RESCUE_EXIT' | 'RESCUE_KEY' | 'AGENT_INSTALL' | 'REINSTALL' | 'REIMAGE' | 'ONBOARD'
   title: string
   account_id: string
   account_name: string
@@ -160,7 +185,7 @@ export interface TaskView {
   finished_at?: string | null
   next_run_at?: string | null
   last_error?: string | null
-  result: { ip?: string; hit?: string | null; boot_volume_id?: string; attachment_id?: string; helper_id?: string; helper_name?: string; done?: boolean } | null
+  result: { ip?: string; hit?: string | null; boot_volume_id?: string; attachment_id?: string; helper_id?: string; helper_name?: string; done?: boolean; restored?: boolean; user?: string | null; old_volume_id?: string; new_volume_id?: string } | null
   params: {
     instance_id: string
     instance_name: string
@@ -176,6 +201,13 @@ export interface TaskView {
     ssh_port?: number
     key_name?: string
     key_generated?: boolean
+    /** REIMAGE */
+    source?: 'image' | 'backup' | 'volume'
+    source_name?: string
+    install_agent?: boolean
+    server_url?: string | null
+    /** ONBOARD: panel address for the agent, when one is wanted */
+    server?: string | null
   }
   logs: string[]
 }
@@ -264,7 +296,7 @@ export interface SystemSettings {
   edition?: 'full' | 'lite'
   has_panel_password: boolean
   password_from_env: boolean
-  watch: { alert_unexpected_stop: boolean; auto_restart: boolean }
+  watch: { alert_unexpected_stop: boolean; auto_restart: boolean; alert_agent_offline: boolean }
   token?: string | null
 }
 
@@ -446,6 +478,12 @@ export interface GrabPayload {
   resize_step?: boolean
   /** wait for this job to SUCCEED before starting */
   depends_on_job_id?: string
+  image_id?: string
+  subnet_id?: string
+  boot_volume_vpus_per_gb?: number
+  assign_public_ip?: boolean
+  install_agent?: boolean
+  server_url?: string
 }
 
 export interface NotifyConfig {
@@ -541,7 +579,10 @@ export async function req<T>(path: string, init?: RequestInit): Promise<T> {
     window.dispatchEvent(new CustomEvent('oci-auth-required'))
   }
   if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}`)
+    const msg = String(data?.error || `HTTP ${res.status}`)
+    // Oracle's own wording says nothing about what to do.
+    if (msg.includes('NotAuthenticated')) throw new Error('这个账号的 API 密钥已失效（HTTP 401），请在账号的「编辑」里更换密钥')
+    throw new Error(msg)
   }
   if (method !== 'GET' && !path.startsWith('/auth/')) {
     // A write changed something: client list caches are stale and the next reads should be fresh.
@@ -575,13 +616,15 @@ export interface CreateInstancePayload {
   ssh_key_id?: string
   cloud_init_script?: string
   assign_public_ip?: boolean
+  install_agent?: boolean
+  server_url?: string
 }
 
 export const api = {
   // accounts
   listAccounts: () => req<AccountSummary[]>('/accounts'),
   addAccount: (payload: { name?: string; ini_config: string; private_key_pem: string; default_ssh_pub_key?: string; proxy?: string }) =>
-    req<AccountSummary>('/accounts', post(payload)),
+    req<AccountSummary & { updated?: boolean }>('/accounts', post(payload)),
   quickImportCreate: (origin: string) => req<{ token: string; expires_in: number; command: string }>('/accounts/quick-import', post({ origin })),
   quickImportStatus: (token: string) =>
     req<{ status: 'pending' | 'importing' | 'done' | 'failed' | 'expired'; error?: string | null; source?: string | null; attempts?: number; account?: AccountSummary | null; expires_in?: number }>(
@@ -590,8 +633,8 @@ export const api = {
   quickImportCancel: (token: string) => req<{ ok: boolean }>(`/accounts/quick-import/${token}`, { method: 'DELETE' }),
   batchAddAccounts: (items: { name?: string; ini_config: string; private_key_pem: string; default_ssh_pub_key?: string; proxy?: string }[]) =>
     req<{ added: AccountSummary[]; failed: { index: number; name: string; error: string }[] }>('/accounts/batch', post({ items })),
-  updateAccount: (id: string, patch: { name?: string; default_ssh_pub_key?: string; proxy?: string; compartment_id?: string; note?: string; group?: string; use_agent_proxy?: boolean }) =>
-    req<{ account: AccountSummary; health?: HealthReport | null }>(`/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  updateAccount: (id: string, patch: { name?: string; default_ssh_pub_key?: string; proxy?: string; compartment_id?: string; note?: string; group?: string; use_agent_proxy?: boolean; ini_config?: string; private_key_pem?: string }) =>
+    req<{ account: AccountSummary; health?: HealthReport | null; rekeyed?: boolean; resumed_jobs?: number }>(`/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
   syncAccount: (id: string) => req<AccountSummary>(`/accounts/${id}/sync`, post()),
   deleteAccount: (id: string) => req(`/accounts/${id}`, { method: 'DELETE' }),
   accountRegions: (id: string) => req<RegionSubscription[]>(`/accounts/${id}/regions`),
@@ -618,7 +661,8 @@ export const api = {
   listAgents: () => req<AgentView[]>('/agents'),
   createAgent: (p: { name: string; account_id?: string; server_url?: string; allow_exec?: boolean; instance_id?: string }) =>
     req<{ id: string; name: string; account_id?: string | null; token: string; run_cmd: string; install_cmd: string; cloud_init: string }>('/agents', post(p)),
-  deleteAgent: (id: string) => req(`/agents/${id}`, { method: 'DELETE' }),
+  deleteAgent: (id: string) => req<{ uninstalled?: boolean }>(`/agents/${id}`, { method: 'DELETE' }),
+  updateAgent: (id: string) => req(`/agents/${id}/update`, post()),
   execAgent: (id: string, command: string, timeout_sec = 30) => req<AgentExecResult>(`/agents/${id}/exec`, post({ command, timeout_sec })),
 
   // governance
@@ -651,12 +695,10 @@ export const api = {
     ),
   enableIpv6: (id: string, instId: string, region?: string) =>
     req<{ ipv6: string; alreadyEnabled: boolean }>(withQ(`/accounts/${id}/instances/${instId}/enable-ipv6`, rq(region)), post()),
-  reinstallOs: (id: string, instId: string, image_id: string, boot_volume_gb = 50, region?: string) =>
-    req<{ status: string; message: string }>(withQ(`/accounts/${id}/instances/${instId}/reinstall`, rq(region)), post({ image_id, boot_volume_gb })),
   createConsole: (id: string, instId: string, ssh_public_key: string, region?: string) =>
     req<{ connectionString?: string; vncConnectionString?: string }>(withQ(`/accounts/${id}/instances/${instId}/console`, rq(region)), post({ ssh_public_key })),
   terminateInstance: (id: string, instId: string, preserveBootVolume = false, region?: string) =>
-    req(withQ(`/accounts/${id}/instances/${instId}`, `preserve_boot_volume=${preserveBootVolume}`, rq(region)), { method: 'DELETE' }),
+    req<{ cleaned?: string[] }>(withQ(`/accounts/${id}/instances/${instId}`, `preserve_boot_volume=${preserveBootVolume}`, rq(region)), { method: 'DELETE' }),
 
   // network
   listSubnets: (id: string, region?: string) =>
@@ -696,6 +738,13 @@ export const api = {
     req<TaskView>('/tasks/ip-hunt', post(payload)),
   stopTask: (id: string) => req(`/tasks/${id}/stop`, post()),
   deleteTask: (id: string) => req(`/tasks/${id}`, { method: 'DELETE' }),
+
+  // what needs attention, and what happened
+  todo: () => req<{ items: Todo[]; last_patrol?: string | null }>('/todo'),
+  patrolNow: () => req('/patrol/run', post()),
+  listNotices: () => req<{ items: Notice[]; unread: number }>('/notices'),
+  readNotices: (ids: string[] = []) => req('/notices/read', post({ ids })),
+  clearNotices: () => req('/notices', { method: 'DELETE' }),
 
   // settings & auth
   authStatus: () => req<{ locked: boolean; totp: boolean; needs_setup?: boolean }>('/auth/status'),

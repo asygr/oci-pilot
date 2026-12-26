@@ -294,6 +294,30 @@ pub async fn boot_attachment_of(client: &OciClient, instance_id: &str, ad: &str)
         .context("实例当前没有挂载引导卷")
 }
 
+/// Oracle's own "replace boot volume": it stops the machine, builds the disk from the image, swaps it
+/// in, brings the machine back and rolls back by itself when that fails. (A boot volume cannot be
+/// created from an image directly.) Linux only, and only within the same distribution.
+pub async fn replace_boot_volume_with_image(client: &OciClient, instance_id: &str, image_id: &str, size_gb: i64) -> Result<Value> {
+    let body = json!({ "sourceDetails": {
+        "sourceType": "image",
+        "imageId": image_id,
+        "bootVolumeSizeInGBs": size_gb,
+        "isPreserveBootVolumeEnabled": true,
+    } });
+    client.put(&client.iaas_host(), &format!("/20160918/instances/{}", instance_id), &body).await
+}
+
+/// (operating system, version) of an image.
+pub async fn image_os(client: &OciClient, image_id: &str) -> Result<(String, String)> {
+    let v = client.get(&client.iaas_host(), &format!("/20160918/images/{}", image_id)).await?;
+    let t = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    Ok((t("operatingSystem"), t("operatingSystemVersion")))
+}
+
+pub async fn get_boot_volume(client: &OciClient, id: &str) -> Result<Value> {
+    client.get(&client.iaas_host(), &format!("/20160918/bootVolumes/{}", id)).await
+}
+
 pub async fn detach_boot_volume(client: &OciClient, attachment_id: &str) -> Result<Value> {
     client.delete(&client.iaas_host(), &format!("/20160918/bootVolumeAttachments/{}", attachment_id)).await
 }

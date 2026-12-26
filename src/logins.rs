@@ -89,6 +89,16 @@ pub fn candidates(cfg: &AppConfig, inst: &InstanceInfo, r: &LoginReq) -> Result<
     Ok(out)
 }
 
+/// Library keys the instance was created with: the only ones a freshly installed system accepts.
+pub fn launched_with(cfg: &AppConfig, inst: &InstanceInfo) -> Vec<Candidate> {
+    let authorized: Vec<String> = inst.ssh_authorized_keys.as_deref().unwrap_or("").lines().map(crate::sshkeys::key_body).collect();
+    cfg.ssh_keys
+        .iter()
+        .filter(|k| !k.private_key.is_empty() && authorized.contains(&crate::sshkeys::key_body(&k.public_key)))
+        .map(|k| Candidate { key_id: Some(k.id.clone()), label: k.name.clone(), private_key: k.private_key.clone(), user: None, port: 22 })
+        .collect()
+}
+
 /// Remember a login that worked, replacing the previous one for that instance.
 pub fn bind(cfg: &mut AppConfig, login: InstanceLogin) {
     cfg.instance_logins.retain(|l| l.instance_id != login.instance_id);

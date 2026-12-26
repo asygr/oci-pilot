@@ -198,6 +198,18 @@ pub struct NotifyConfig {
     pub telegram_commands: bool,
 }
 
+impl NotifyConfig {
+    /// Is there any channel a message could go to?
+    pub fn any_channel(&self) -> bool {
+        let set = |s: &String| !s.trim().is_empty();
+        (set(&self.telegram_bot_token) && set(&self.telegram_chat_id))
+            || (set(&self.smtp_host) && set(&self.smtp_to))
+            || [&self.webhook_url, &self.bark_url, &self.serverchan_key, &self.pushplus_token, &self.dingtalk_webhook, &self.feishu_webhook, &self.wecom_webhook]
+                .into_iter()
+                .any(set)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredToken {
     pub id: String,
@@ -221,7 +233,7 @@ pub struct SecurityConfig {
     pub tokens: Vec<StoredToken>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchConfig {
     /// Alert when an instance leaves RUNNING without a panel action
     #[serde(default = "yes")]
@@ -229,6 +241,15 @@ pub struct WatchConfig {
     /// Try to START such instances automatically
     #[serde(default)]
     pub auto_restart: bool,
+    /// Alert when an agent stops reporting while its machine should be up
+    #[serde(default = "yes")]
+    pub alert_agent_offline: bool,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self { alert_unexpected_stop: true, auto_restart: false, alert_agent_offline: true }
+    }
 }
 
 fn yes() -> bool {
@@ -349,13 +370,16 @@ pub struct EgressGuard {
     /// Stop the offending instance(s) instead of only alerting
     #[serde(default)]
     pub stop_instances: bool,
+    /// Start what the guard stopped again once the new month begins
+    #[serde(default = "yes")]
+    pub restore_next_month: bool,
 }
 fn d_egress() -> f64 {
     9000.0
 }
 impl Default for EgressGuard {
     fn default() -> Self {
-        Self { enabled: false, account_threshold_gb: d_egress(), instance_threshold_gb: 0.0, stop_instances: false }
+        Self { enabled: false, account_threshold_gb: d_egress(), instance_threshold_gb: 0.0, stop_instances: false, restore_next_month: true }
     }
 }
 
@@ -426,6 +450,10 @@ pub enum WfTrigger {
     GrabSucceeded,
     IpChanged,
     AccountFailed,
+    /// An agent stopped reporting
+    AgentOffline,
+    /// A new machine is up and the panel can get into it
+    MachineReady,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

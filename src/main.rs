@@ -19,6 +19,10 @@ mod reinstall;
 mod remote;
 mod logins;
 mod keyinject;
+mod lifecycle;
+mod patrol;
+mod inbox;
+mod todo;
 mod tasks;
 mod grabber;
 mod notify;
@@ -310,6 +314,7 @@ async fn main() -> Result<()> {
         } => {
             let cfg = load_config(&cfg_path)?;
             let acc = find_account(&cfg.accounts, &account)?.clone();
+            notify::init(std::sync::Arc::new(tokio::sync::RwLock::new(cfg.clone())));
             let manager = GrabberManager::default();
             let ssh_public_key = match &resize_instance {
                 Some(_) => None,
@@ -318,7 +323,6 @@ async fn main() -> Result<()> {
             let job = manager
                 .start_job(
                     acc.clone(),
-                    cfg.notify.clone(),
                     GrabRequest {
                         account_id: acc.id.clone(),
                         display_name,
@@ -345,6 +349,11 @@ async fn main() -> Result<()> {
                         resize_instance_id: resize_instance,
                         resize_step: step,
                         depends_on_job_id: None,
+                        boot_volume_vpus_per_gb: None,
+                        assign_public_ip: None,
+                        install_agent: false,
+                        server_url: None,
+                        agent: None,
                     },
                 )
                 .await?;

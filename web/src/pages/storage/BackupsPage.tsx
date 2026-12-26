@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Archive, CalendarClock, Pencil, Play, RefreshCw, RotateCcw, Trash2 } from 'lucide-react'
+import { Archive, CalendarClock, HardDriveUpload, Pencil, Play, RefreshCw, RotateCcw, Trash2 } from 'lucide-react'
 import { api } from '../../api'
 import { api2, BackupInfo, SnapshotPolicy } from '../../api2'
 import { useApp } from '../../app/store'
@@ -10,6 +10,7 @@ import { Badge, EmptyState, ErrorsBanner, Field, LoadProgress, PageHeader, Searc
 import { Column, DataTable } from '../../ui/DataTable'
 import { ConfirmDialog, Dialog } from '../../ui/overlay'
 import { useToast } from '../../ui/toast'
+import { DiskSource, ReimageDialog } from '../instances/ReimageDialog'
 import { SnapshotPolicyDialog } from './SnapshotPolicyDialog'
 import { Select } from '../../ui/Select'
 
@@ -33,6 +34,7 @@ export function BackupsPage({ route }: { route: Route }) {
   const [del, setDel] = useState<Row | null>(null)
   const [editPol, setEditPol] = useState<SnapshotPolicy | null>(null)
   const [delPol, setDelPol] = useState<SnapshotPolicy | null>(null)
+  const [use, setUse] = useState<DiskSource | null>(null)
   const [busy, setBusy] = useState(false)
 
   const rows = b.rows
@@ -163,6 +165,17 @@ export function BackupsPage({ route }: { route: Route }) {
             defaultSort={{ id: 'created', dir: -1 }}
             toolbar={<SearchInput value={q} onChange={(v) => setQuery({ q: v })} placeholder="名称、账号…" width={220} />}
             rowMenu={(r) => [
+              ...(r.kind === 'boot'
+                ? [
+                    {
+                      label: '恢复到机器…',
+                      icon: HardDriveUpload,
+                      disabled: r.lifecycle_state !== 'AVAILABLE',
+                      hint: '用这份备份替换机器的系统盘',
+                      onSelect: () => setUse({ kind: 'backup', id: r.id, name: r.display_name, account_id: r.account_id, region: r.region }),
+                    },
+                  ]
+                : []),
               { label: '恢复为新卷', icon: RotateCcw, disabled: r.lifecycle_state !== 'AVAILABLE', onSelect: () => openRestore(r) },
               'sep',
               { label: '删除', icon: Trash2, danger: true, onSelect: () => setDel(r) },
@@ -251,7 +264,7 @@ export function BackupsPage({ route }: { route: Route }) {
                 restore &&
                 run(
                   () => api2.restoreBackup(restore.account_id, restore.id, restore.region, { kind: restore.kind, availability_domain: ad, display_name: rname.trim() }),
-                  restore.kind === 'boot' ? '正在恢复为新引导卷，可在「引导卷」页面查看，再用「重装系统」或救援模式使用' : '正在恢复为新块存储卷',
+                  restore.kind === 'boot' ? '正在恢复为新引导卷，完成后可在「引导卷」里换到机器上用' : '正在恢复为新块存储卷',
                   () => setRestore(null),
                 )
               }
@@ -303,6 +316,7 @@ export function BackupsPage({ route }: { route: Route }) {
         <p className="text-ink-2">已创建的备份会保留，需要的话请在「备份」里手动删除。</p>
       </ConfirmDialog>
 
+      <ReimageDialog disk={use} onClose={() => setUse(null)} />
       <SnapshotPolicyDialog policy={editPol} onClose={() => setEditPol(null)} onSaved={() => pol.reload(true)} />
     </>
   )

@@ -1,5 +1,5 @@
-use crate::config::{AccountConfig, NotifyConfig};
-use crate::notify;
+use crate::config::AccountConfig;
+use crate::notify::Msg;
 use crate::oci::{OciClient, compute, identity, network};
 use anyhow::{Context, Result};
 use base64::Engine as _;
@@ -91,6 +91,19 @@ pub struct GrabRequest {
     /// Optional predecessor job id: stay QUEUED until that job SUCCEEDS, then start automatically.
     #[serde(default)]
     pub depends_on_job_id: Option<String>,
+    /// None = Oracle's default (10, balanced).
+    #[serde(default)]
+    pub boot_volume_vpus_per_gb: Option<i64>,
+    #[serde(default)]
+    pub assign_public_ip: Option<bool>,
+    /// Put the monitoring agent on the new machine; needs a public panel URL.
+    #[serde(default)]
+    pub install_agent: bool,
+    #[serde(default)]
+    pub server_url: Option<String>,
+    /// Filled in by the panel when the job starts; never sent to the browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<crate::lifecycle::AgentSeed>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -177,6 +190,9 @@ pub struct GrabJobView {
     pub depends_on_job_id: Option<String>,
     #[serde(default)]
     pub depends_on_name: Option<String>,
+    /// Succeeded, but the steps after that (open ports, IPv6, message) are not done yet.
+    #[serde(default)]
+    pub finishing: bool,
 }
 
 struct GrabJobState {
@@ -400,6 +416,9 @@ impl GrabberManager {
     pub async fn list_jobs(&self) -> Vec<GrabJobView> {
         let guard = self.jobs.read().await;
         let mut list: Vec<GrabJobView> = guard.values().map(|j| j.view.clone()).collect();
+        for r in list.iter_mut().filter_map(|v| v.request.as_mut()) {
+            r.agent = None;
+        }
         list.sort_by(|a, b| b.started_at.cmp(&a.started_at));
         list
     }
@@ -459,7 +478,7 @@ impl GrabberManager {
     }
 
     /// Continue RUNNING jobs after a process restart (keeps id, attempts and logs).
-    pub async fn resume_jobs(&self, accounts: &[AccountConfig], notify_cfg: &NotifyConfig) {
+    pub async fn resume_jobs(&self, accounts: &[AccountConfig]) {
         let todo: Vec<(String, String, GrabRequest)> = self
             .jobs
             .read()
@@ -480,21 +499,59 @@ impl GrabberManager {
                 && let Some(pred_id) = req.depends_on_job_id.clone()
             {
                 self.log(&id, "[恢复] 服务重启，继续排队".into()).await;
-                self.spawn_queued_waiter(id, pred_id, acc, notify_cfg.clone(), req).await;
+                self.spawn_queued_waiter(id, pred_id, acc, req).await;
                 continue;
             }
             self.log(&id, "[恢复] 服务重启，自动断点续抢".into()).await;
             let expect = if st == "QUEUED" { "QUEUED" } else { "RUNNING" };
-            self.spawn_prepare_then_loop(id, acc, notify_cfg.clone(), req, expect).await;
+            self.spawn_prepare_then_loop(id, acc, req, expect).await;
+        }
+        // Got the machine, but the panel went down before the last steps were done.
+        let unfinished: Vec<GrabJobView> = self.jobs.read().await.values().filter(|j| j.view.status == "SUCCEEDED" && j.view.finishing).map(|j| j.view.clone()).collect();
+        for v in unfinished {
+            let (Some(acc), Some(req), Some(inst)) = (accounts.iter().find(|a| a.id == v.account_id).cloned(), v.request.clone(), v.created_instance_id.clone()) else { continue };
+            let Ok(c) = OciClient::new(acc.clone()).map(|c| c.with_region(&v.region)) else { continue };
+            self.log(&v.id, "[恢复] 服务重启，继续完成收尾步骤".into()).await;
+            let me = self.clone();
+            tokio::spawn(async move {
+                let spec = GrabSpec { shape: v.shape.clone(), ocpus: v.ocpus, memory_in_gbs: v.memory_in_gbs };
+                me.finish(&v.id, &acc, &req, &c, &inst, &spec, None, v.attempts).await;
+            });
         }
         self.persist().await;
+    }
+
+    /// Jobs that died because the account's key was rejected go on once it has a new one.
+    pub async fn revive_rejected(&self, account: &AccountConfig) -> usize {
+        let mut todo: Vec<(String, GrabRequest)> = Vec::new();
+        for j in self.jobs.write().await.values_mut() {
+            let rejected = j.view.last_error.as_deref().is_some_and(|e| e.contains("HTTP 401"));
+            if j.view.account_id == account.id
+                && j.view.status == "FAILED"
+                && rejected
+                && let Some(req) = j.view.request.clone()
+            {
+                todo.push((j.view.id.clone(), req));
+                j.view.status = "RUNNING".into();
+                j.view.last_error = None;
+                j.push_log("账号换了新的 API 密钥，任务继续".into());
+            }
+        }
+        let n = todo.len();
+        if n > 0 {
+            for (id, req) in todo {
+                self.spawn_prepare_then_loop(id, account.clone(), req, "RUNNING").await;
+            }
+            self.persist().await;
+        }
+        n
     }
 
     /// Prepare (list ADs, images, …) and start the loop. A network blip or an OCI outage while
     /// preparing must not kill a job that may have been waiting for weeks, so only errors that
     /// cannot heal by themselves (bad request, auth, missing resource) fail it; anything else is
     /// retried every minute for as long as the job keeps `expect` status.
-    async fn spawn_prepare_then_loop(&self, id: String, account: AccountConfig, notify_cfg: NotifyConfig, req: GrabRequest, expect: &'static str) {
+    async fn spawn_prepare_then_loop(&self, id: String, account: AccountConfig, req: GrabRequest, expect: &'static str) {
         let me = self.clone();
         let jid = id.clone();
         let handle = tokio::spawn(async move {
@@ -528,11 +585,12 @@ impl GrabberManager {
                         };
                         if started {
                             me.persist().await;
-                            me.spawn_loop(jid, account, notify_cfg, req, p).await;
+                            me.spawn_loop(jid, account, req, p).await;
                         }
                         return;
                     }
                     Err(e) if prepare_error_is_fatal(&e) => {
+                        me.with_job(&jid, |j| j.view.last_error = Some(format!("{:#}", e))).await;
                         me.fail(&jid, format!("启动准备失败：{:#}", e)).await;
                         return;
                     }
@@ -554,7 +612,7 @@ impl GrabberManager {
         }
     }
 
-    pub async fn start_job(&self, account: AccountConfig, notify_cfg: NotifyConfig, req: GrabRequest) -> Result<GrabJobView> {
+    pub async fn start_job(&self, account: AccountConfig, req: GrabRequest) -> Result<GrabJobView> {
         let pred_id = req.depends_on_job_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let pred_info = if let Some(ref pid) = pred_id {
             self.jobs
@@ -601,12 +659,13 @@ impl GrabberManager {
                 target_memory_in_gbs: target.map(|t| t.1),
                 depends_on_job_id: Some(pid.clone()),
                 depends_on_name: Some(pname.clone()),
+                finishing: false,
             };
             let mut state = GrabJobState { view: view.clone(), logs: VecDeque::new(), handle: None };
             state.push_log(format!("排队中：等「{}」成功后自动开始", pname));
             let initial = state.view.clone();
             self.jobs.write().await.insert(job_id.clone(), state);
-            self.spawn_queued_waiter(job_id, pid, account, notify_cfg, req).await;
+            self.spawn_queued_waiter(job_id, pid, account, req).await;
             self.persist().await;
             return Ok(initial);
         }
@@ -644,6 +703,7 @@ impl GrabberManager {
             target_memory_in_gbs: target.map(|t| t.1),
             depends_on_job_id: None,
             depends_on_name: None,
+            finishing: false,
         };
         let mut state = GrabJobState { view: view.clone(), logs: VecDeque::new(), handle: None };
         let step_note = if req.resize_step { "（逐级升配）" } else { "" };
@@ -678,7 +738,7 @@ impl GrabberManager {
         }
         let initial = state.view.clone();
         self.jobs.write().await.insert(job_id.clone(), state);
-        self.spawn_loop(job_id, account, notify_cfg, req, p).await;
+        self.spawn_loop(job_id, account, req, p).await;
         self.persist().await;
         Ok(initial)
     }
@@ -688,7 +748,6 @@ impl GrabberManager {
         job_id: String,
         pred_id: String,
         account: AccountConfig,
-        notify_cfg: NotifyConfig,
         req: GrabRequest,
     ) {
         let me = self.clone();
@@ -709,7 +768,7 @@ impl GrabberManager {
                     Some("RUNNING") | Some("QUEUED") => continue,
                     Some("SUCCEEDED") => {
                         me.log(&id, "前置任务已成功，开始本任务".into()).await;
-                        me.spawn_prepare_then_loop(id, account, notify_cfg, req, "QUEUED").await;
+                        me.spawn_prepare_then_loop(id, account, req, "QUEUED").await;
                         return;
                     }
                     other => {
@@ -743,14 +802,23 @@ impl GrabberManager {
         self.with_job(id, |j| j.push_log(line)).await;
     }
 
+    /// Give up on a job and tell the user why.
     async fn fail(&self, id: &str, line: String) {
+        let mut what = None;
         self.with_job(id, |j| {
             j.view.status = "FAILED".to_string();
             j.view.next_retry_at = None;
-            j.push_log(line);
+            j.push_log(line.clone());
+            what = Some((j.view.display_name.clone(), j.view.account_name.clone(), j.view.region.clone(), j.view.last_error.clone()));
         })
         .await;
         self.persist().await;
+        let Some((name, acc, region, err)) = what else { return };
+        let mut body = format!("账号: {} ({})\n{}", acc, region, line);
+        if let Some(e) = err.filter(|e| !line.contains(e.as_str())) {
+            body.push_str(&format!("\n{}", e));
+        }
+        Msg::bad(format!("抢机任务失败：{}", name), body).link("/compute/grabber").send().await;
     }
 
     /// Record a failed attempt and return how long to wait before the next one.
@@ -791,7 +859,7 @@ impl GrabberManager {
         .await;
     }
 
-    async fn spawn_loop(&self, job_id: String, account: AccountConfig, notify_cfg: NotifyConfig, req: GrabRequest, p: Prepared) {
+    async fn spawn_loop(&self, job_id: String, account: AccountConfig, req: GrabRequest, p: Prepared) {
         let me = self.clone();
         let id = job_id.clone();
         let handle = tokio::spawn(async move {
@@ -800,7 +868,7 @@ impl GrabberManager {
             // Phase 1: launch (the final instance, or the seed for resize mode).
             let (inst_id, spec, ad) = match req.existing_instance() {
                 Some(existing) => (existing.to_string(), p.specs[0].0.clone(), None),
-                None => match me.launch_phase(&id, &account, &notify_cfg, &req, &p, &mut attempt).await {
+                None => match me.launch_phase(&id, &account, &req, &p, &mut attempt).await {
                     Some((inst_id, spec, ad)) => (inst_id, spec, Some(ad)),
                     None => return,
                 },
@@ -813,10 +881,9 @@ impl GrabberManager {
                     if ad.is_some() {
                         // Seed just launched: remember it so restart / rerun resizes it instead of launching another.
                         me.log(&id, format!("🌱 小规格实例已创建，开始升配到 {}C/{}G", target.0, target.1)).await;
-                        let _ = notify::send_notification(
-                            &notify_cfg,
+                        Msg::good(
                             "抢到小规格，开始升配",
-                            &format!(
+                            format!(
                                 "账号: {} ({})\n已创建 {} {}C/{}G\n实例 OCID: `{}`\n继续升配到 {}C/{}G…",
                                 account.label(),
                                 p.client.region,
@@ -828,18 +895,20 @@ impl GrabberManager {
                                 target.1
                             ),
                         )
+                        .link("/compute/grabber")
+                        .send()
                         .await;
                         // A fresh instance is still PROVISIONING; give it a head start.
                         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                     }
-                    match me.resize_phase(&id, &account, &notify_cfg, &req, &p.client, &inst_id, target, &mut attempt).await {
+                    match me.resize_phase(&id, &req, &p.client, &inst_id, target, &mut attempt).await {
                         Some(s) => GrabSpec { shape: spec.shape, ocpus: s.0, memory_in_gbs: s.1 },
                         None => return,
                     }
                 }
             };
 
-            me.finish(&id, &account, &notify_cfg, &req, &p.client, &inst_id, &spec, ad.as_deref(), attempt).await;
+            me.finish(&id, &account, &req, &p.client, &inst_id, &spec, ad.as_deref(), attempt).await;
         });
         if let Some(j) = self.jobs.write().await.get_mut(&job_id) {
             j.handle = Some(handle);
@@ -852,7 +921,6 @@ impl GrabberManager {
         &self,
         id: &str,
         account: &AccountConfig,
-        notify_cfg: &NotifyConfig,
         req: &GrabRequest,
         p: &Prepared,
         attempt: &mut u64,
@@ -863,8 +931,8 @@ impl GrabberManager {
         if !p.ssh_key.trim().is_empty() {
             metadata.insert("ssh_authorized_keys".to_string(), json!(p.ssh_key.trim()));
         }
-        if let Some(script) = req.cloud_init_script.as_deref().filter(|s| !s.trim().is_empty()) {
-            metadata.insert("user_data".to_string(), json!(B64.encode(script.as_bytes())));
+        if let Some(data) = crate::lifecycle::user_data(req.cloud_init_script.as_deref(), req.agent.as_ref()) {
+            metadata.insert("user_data".to_string(), json!(B64.encode(data.as_bytes())));
         }
         loop {
             for (spec, image_id) in &p.specs {
@@ -875,16 +943,19 @@ impl GrabberManager {
                         "compartmentId": p.client.compartment_id(),
                         "displayName": req.display_name,
                         "shape": spec.shape,
-                        "createVnicDetails": { "subnetId": p.subnet_id, "assignPublicIp": true },
+                        "createVnicDetails": { "subnetId": p.subnet_id, "assignPublicIp": req.assign_public_ip.unwrap_or(true) },
                         "sourceDetails": { "sourceType": "image", "imageId": image_id, "bootVolumeSizeInGBs": req.boot_volume_gb },
                         "metadata": metadata
                     });
+                    if let Some(v) = req.boot_volume_vpus_per_gb {
+                        payload["sourceDetails"]["bootVolumeVpusPerGB"] = json!(v);
+                    }
                     if spec.shape.contains("Flex") {
                         payload["shapeConfig"] = json!({ "ocpus": spec.ocpus, "memoryInGBs": spec.memory_in_gbs });
                     }
                     let tag = format!("{} {}C/{}G @{}", spec.shape.trim_start_matches("VM.Standard."), spec.ocpus, spec.memory_in_gbs, crate::oci::short_ad(ad));
 
-                    let wait_sec: u64 = match compute::launch_instance_raw(&p.client, &payload).await {
+                    let wait_sec: u64 = match compute::launch_instance_raw(&crate::lifecycle::fresh(&p.client).await, &payload).await {
                         Ok(resp) if resp.ok => {
                             let inst_id = resp.body.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let n = *attempt;
@@ -899,6 +970,7 @@ impl GrabberManager {
                                 // Persisted right away so a restart never launches a second instance.
                                 if req.target().is_none() {
                                     j.view.status = "SUCCEEDED".to_string();
+                                    j.view.finishing = true;
                                 } else {
                                     j.view.phase = Some("resize".into());
                                     if let Some(r) = j.view.request.as_mut() {
@@ -909,6 +981,7 @@ impl GrabberManager {
                             })
                             .await;
                             self.persist().await;
+                            crate::lifecycle::launched(account, &p.client.region, &inst_id, &req.display_name, req.agent.as_ref()).await;
                             return Some((inst_id, spec.clone(), ad.clone()));
                         }
                         Ok(resp) => {
@@ -920,7 +993,6 @@ impl GrabberManager {
                             let wait = self.note_retry(id, *attempt, &tag, status, &msg, interval_sec, req.jitter_sec, &mut backoff_level).await;
                             if fatal {
                                 self.fail(id, "遇到不可重试的错误，任务停止".to_string()).await;
-                                let _ = notify::send_notification(notify_cfg, "抢机任务失败", &format!("{}：HTTP {} {}", account.label(), status, msg)).await;
                                 return None;
                             }
                             wait
@@ -945,8 +1017,6 @@ impl GrabberManager {
     async fn resize_phase(
         &self,
         id: &str,
-        account: &AccountConfig,
-        notify_cfg: &NotifyConfig,
         req: &GrabRequest,
         client: &OciClient,
         inst_id: &str,
@@ -957,7 +1027,9 @@ impl GrabberManager {
         let mut backoff_level: u32 = 0;
         let mut waiting_logged = false;
         let path = format!("/20160918/instances/{}", inst_id);
+        let base = client;
         loop {
+            let client = &crate::lifecycle::fresh(base).await;
             let inst = match get_instance(client, inst_id).await {
                 Ok(i) => i,
                 Err(e) => {
@@ -974,7 +1046,6 @@ impl GrabberManager {
             .await;
             if matches!(inst.state.as_str(), "TERMINATED" | "TERMINATING") {
                 self.fail(id, "实例已被终止，升配任务停止".to_string()).await;
-                let _ = notify::send_notification(notify_cfg, "升配抢机失败", &format!("{}：实例已被终止", account.label())).await;
                 return None;
             }
             if same(inst.ocpus, target.0) && same(inst.memory_in_gbs, target.1) && matches!(inst.state.as_str(), "RUNNING" | "STOPPED") {
@@ -1004,6 +1075,7 @@ impl GrabberManager {
                         j.push_log(format!("#{} [{}] 已提交，等待生效（实例会重启）", n, tag));
                     })
                     .await;
+                    crate::patrol::mark_manual(inst_id); // applying it restarts the machine
                     match self.wait_resize(client, inst_id, (nc, nm), &inst).await {
                         Ok(()) => {
                             self.with_job(id, |j| {
@@ -1042,7 +1114,6 @@ impl GrabberManager {
                             ""
                         };
                         self.fail(id, format!("遇到不可重试的错误，任务停止{}", hint)).await;
-                        let _ = notify::send_notification(notify_cfg, "升配抢机失败", &format!("{}：HTTP {} {}", account.label(), status, msg)).await;
                         return None;
                     }
                     wait
@@ -1093,11 +1164,12 @@ impl GrabberManager {
 
     /// Success: public IP lookup, post-actions, notifications.
     #[allow(clippy::too_many_arguments)]
-    async fn finish(&self, id: &str, account: &AccountConfig, notify_cfg: &NotifyConfig, req: &GrabRequest, client: &OciClient, inst_id: &str, spec: &GrabSpec, ad: Option<&str>, attempt: u64) {
+    async fn finish(&self, id: &str, account: &AccountConfig, req: &GrabRequest, client: &OciClient, inst_id: &str, spec: &GrabSpec, ad: Option<&str>, attempt: u64) {
         let resized = req.target().is_some();
         self.with_job(id, |j| {
             j.view.attempts = attempt;
             j.view.status = "SUCCEEDED".to_string();
+            j.view.finishing = true;
             j.view.next_retry_at = None;
             j.view.last_error = None;
             j.view.ocpus = spec.ocpus;
@@ -1175,7 +1247,9 @@ impl GrabberManager {
                 .detail(msg.clone()),
         );
         let title = if resized { "升降配抢机成功 🎉" } else { "抢机成功 🎉" };
-        let _ = notify::send_notification(notify_cfg, title, &msg).await;
+        Msg::good(title, msg).link(format!("/compute/instances/{}/{}", account.id, inst_id)).send().await;
+        self.with_job(id, |j| j.view.finishing = false).await;
+        self.persist().await;
     }
 }
 

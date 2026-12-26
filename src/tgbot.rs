@@ -20,7 +20,7 @@ struct Bot {
     cache: Vec<Item>,
 }
 
-const HELP: &str = "OCI Pilot 机器人\n\n/list 实例列表（点按钮操作）\n/status 账号健康\n/jobs 抢机任务\n/traffic 本月出站流量\n/help 帮助";
+const HELP: &str = "OCI Pilot 机器人\n\n/list 实例列表（点按钮操作）\n/status 账号健康\n/todo 需要处理的事\n/jobs 抢机任务\n/tasks 后台任务\n/traffic 本月出站流量\n/help 帮助";
 
 impl Bot {
     async fn call(&self, method: &str, body: Value) -> Result<Value> {
@@ -205,6 +205,41 @@ async fn jobs_text(st: &AppState) -> String {
     lines.join("\n")
 }
 
+async fn todo_text(st: &AppState) -> String {
+    let list = crate::todo::collect(st).await;
+    if list.is_empty() {
+        return "✅ 没有需要处理的事".into();
+    }
+    let mut lines = vec![format!("需要处理 {} 项：", list.len())];
+    for t in list.iter().take(20) {
+        let icon = match t.level {
+            "bad" => "🔴",
+            "warn" => "🟡",
+            _ => "🔵",
+        };
+        lines.push(format!("{} {}\n    {}", icon, t.title, t.detail.chars().take(120).collect::<String>()));
+    }
+    lines.join("\n")
+}
+
+async fn tasks_text(st: &AppState) -> String {
+    let list = st.tasks.list().await;
+    if list.is_empty() {
+        return "没有后台任务".into();
+    }
+    let mut lines = vec![format!("后台任务：运行中 {} / 共 {}", list.iter().filter(|t| t.status == "RUNNING").count(), list.len())];
+    for t in list.iter().take(12) {
+        let icon = match t.status.as_str() {
+            "RUNNING" => "⏳",
+            "SUCCEEDED" => "✅",
+            "FAILED" => "❌",
+            _ => "⏹",
+        };
+        lines.push(format!("{} {}\n    {}", icon, t.title, t.logs.last().map(String::as_str).unwrap_or("").chars().take(120).collect::<String>()));
+    }
+    lines.join("\n")
+}
+
 async fn traffic_text(st: &AppState) -> String {
     let accounts = st.config.read().await.accounts.clone();
     let mut lines = vec!["本月出站流量（UTC 月初起）：".to_string()];
@@ -226,19 +261,16 @@ async fn do_action(st: &AppState, it: &Item, action: &str) -> String {
     if action == "CHANGEIP" {
         return match network::change_public_ip(&c, &it.inst.id).await {
             Ok(r) => {
-                crate::automation::kick_ddns();
-                crate::automation::emit(
-                    crate::automation::Event::new("ip_changed", &it.acc, &it.inst.region)
-                        .instance(&it.inst.id, &it.inst.display_name)
-                        .ip(Some(r.new_ip.clone()))
-                        .detail(format!("Telegram 换 IP：{} → {}", r.old_ip.as_deref().unwrap_or("无"), r.new_ip)),
-                );
+                crate::lifecycle::ip_changed(&c, &it.inst.id, Some(&it.inst.display_name), r.old_ip.as_deref(), Some(&r.new_ip), "Telegram 换 IP", true, false).await;
                 format!("✅ 新 IP: {}", r.new_ip)
             }
             Err(e) => format!("❌ {:#}", e),
         };
     }
-    crate::api::mark_manual(st, &it.inst.id).await;
+    if let Err(e) = crate::lifecycle::ensure_free(st, &it.inst.id).await {
+        return format!("❌ {:#}", e);
+    }
+    crate::patrol::mark_manual(&it.inst.id);
     match compute::instance_action(&c, &it.inst.id, action).await {
         Ok(_) => format!("✅ 已发送 {}", action),
         Err(e) => format!("❌ {:#}", e),
@@ -301,6 +333,8 @@ async fn handle_text(bot: &mut Bot, st: &AppState, text: &str) {
             bot.send(&t, Some(kb)).await;
         }
         "/status" => bot.send(&status_text(st).await, None).await,
+        "/todo" => bot.send(&todo_text(st).await, None).await,
+        "/tasks" => bot.send(&tasks_text(st).await, None).await,
         "/jobs" => bot.send(&jobs_text(st).await, None).await,
         "/traffic" => {
             bot.send("⏳ 查询中…", None).await;
@@ -341,6 +375,8 @@ pub fn spawn(st: AppState) {
                         json!({ "commands": [
                             { "command": "list", "description": "实例列表" },
                             { "command": "status", "description": "账号健康" },
+                            { "command": "todo", "description": "需要处理的事" },
+                            { "command": "tasks", "description": "后台任务" },
                             { "command": "jobs", "description": "抢机任务" },
                             { "command": "traffic", "description": "本月流量" },
                             { "command": "help", "description": "帮助" }

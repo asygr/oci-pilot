@@ -1,80 +1,13 @@
 import { useCallback, useMemo, useState } from 'react'
-import { CheckCircle2, FileUp, Plus, Upload, XCircle } from 'lucide-react'
+import { CheckCircle2, FileUp, Plus, XCircle } from 'lucide-react'
 import { api } from '../../api'
 import { errMsg } from '../../lib/hooks'
 import { Field, Tabs } from '../../ui/bits'
 import { Drawer } from '../../ui/overlay'
 import { AccountKeySelect, useSshKeys } from '../../ui/SshKeySelect'
 import { useToast } from '../../ui/toast'
+import { DropText, isPem, parseIni } from './keyFiles'
 import { QuickImport } from './QuickImport'
-
-function parseIni(text: string) {
-  const out: Record<string, string> = {}
-  for (const line of text.split(/\r?\n/)) {
-    const t = line.trim()
-    if (!t || t.startsWith('#') || t.startsWith('[')) continue
-    const i = t.indexOf('=')
-    if (i > 0) out[t.slice(0, i).trim().toLowerCase()] = t.slice(i + 1).split('#')[0].trim()
-  }
-  return out
-}
-
-const isPem = (s: string) => /BEGIN (RSA )?PRIVATE KEY/.test(s)
-
-function DropText({
-  label,
-  value,
-  onChange,
-  placeholder,
-  accept,
-  status,
-}: {
-  label: string
-  value: string
-  onChange: (v: string) => void
-  placeholder: string
-  accept?: string
-  status?: { ok: boolean; text: string } | null
-}) {
-  const [over, setOver] = useState(false)
-  const read = (f?: File) => f && f.text().then(onChange)
-  return (
-    <div
-      onDragOver={(e) => {
-        e.preventDefault()
-        setOver(true)
-      }}
-      onDragLeave={() => setOver(false)}
-      onDrop={(e) => {
-        e.preventDefault()
-        setOver(false)
-        read(e.dataTransfer.files[0])
-      }}
-    >
-      <div className="mb-1.5 flex items-center justify-between">
-        <span className="field-label mb-0">{label}</span>
-        <label className="link inline-flex cursor-pointer items-center gap-1 text-[12px]">
-          <Upload className="h-3 w-3" /> 选择文件
-          <input type="file" accept={accept} className="hidden" onChange={(e) => read(e.target.files?.[0])} />
-        </label>
-      </div>
-      <textarea
-        rows={7}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder}
-        className={`textarea mono ${over ? 'border-accent' : ''}`}
-        style={{ fontSize: 11.5 }}
-      />
-      {status && (
-        <p className={`mt-1 flex items-center gap-1 text-[12px] ${status.ok ? 'text-good' : 'text-warn'}`}>
-          {status.ok ? <CheckCircle2 className="h-3 w-3" /> : <XCircle className="h-3 w-3" />}
-          {status.text}
-        </p>
-      )}
-    </div>
-  )
-}
 
 export function ImportDrawer({ open, onClose, onImported }: { open: boolean; onClose: () => void; onImported: () => void }) {
   const toast = useToast()
@@ -120,7 +53,7 @@ export function ImportDrawer({ open, onClose, onImported }: { open: boolean; onC
     try {
       if (mode === 'single') {
         const a = await api.addAccount({ name: name.trim() || undefined, ini_config: ini, private_key_pem: pem, default_ssh_pub_key: ssh.trim() || undefined, proxy: proxy.trim() || undefined })
-        toast(`已导入「${a.tenancy_name || a.name}」${a.user_email ? `（${a.user_email}）` : ''}`)
+        toast(`${a.updated ? '这个账号已经在面板里，已换成新密钥：' : '已导入'}「${a.tenancy_name || a.name}」${a.user_email ? `（${a.user_email}）` : ''}`)
       } else {
         const res = await api.batchAddAccounts(ready.map((f) => ({ ini_config: f.ini!, private_key_pem: f.pem!, default_ssh_pub_key: ssh.trim() || undefined, proxy: proxy.trim() || undefined })))
         toast(`成功导入 ${res.added.length} 个账号${res.failed.length ? `，失败 ${res.failed.length} 个：${res.failed.map((f) => `${f.name}（${f.error}）`).join('；')}` : ''}`, {

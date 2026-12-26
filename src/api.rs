@@ -3,7 +3,8 @@ use crate::config::{
 };
 use crate::crypto;
 use crate::grabber::{GrabRequest, GrabberManager};
-use crate::notify;
+use crate::notify::{self, Msg};
+use crate::{lifecycle, patrol};
 use crate::sshkeys;
 use crate::oci::{OciClient, compute, governance, identity, network, publicip, storage};
 use crate::tasks::{HuntParams, TaskManager};
@@ -19,7 +20,6 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 use tower_http::services::{ServeDir, ServeFile};
@@ -30,8 +30,6 @@ pub struct AppState {
     pub config: Arc<RwLock<AppConfig>>,
     pub grabber: GrabberManager,
     pub tasks: TaskManager,
-    /// instance id -> time of the last power action issued from the panel
-    pub manual_ops: Arc<Mutex<HashMap<String, Instant>>>,
     /// TOTP secret awaiting confirmation
     pub pending_totp: Arc<Mutex<Option<String>>>,
     /// Tiered TTL response cache backed by data/cache.json
@@ -118,7 +116,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts/{id}/instances/{inst_id}/resize", put(resize_instance))
         .route("/accounts/{id}/instances/{inst_id}/change-ip", post(change_ip))
         .route("/accounts/{id}/instances/{inst_id}/enable-ipv6", post(enable_ipv6))
-        .route("/accounts/{id}/instances/{inst_id}/reinstall", post(reinstall_os))
         .route("/accounts/{id}/instances/{inst_id}/console", post(create_console))
         .route("/accounts/{id}/instances/{inst_id}", delete(terminate_instance))
         // Network
@@ -173,6 +170,9 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::reinstall::routes())
         .merge(crate::logins::routes())
         .merge(crate::keyinject::routes())
+        .merge(lifecycle::routes())
+        .merge(crate::inbox::routes())
+        .merge(crate::todo::routes())
         .merge(crate::agent::admin_routes())
         .layer(middleware::from_fn_with_state(state.clone(), crate::cache::cache_middleware))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
@@ -303,6 +303,27 @@ struct AddAccountReq {
     proxy: Option<String>,
 }
 
+/// The same Oracle user, whatever API key it signs with.
+fn same_user(a: &AccountConfig, b: &AccountConfig) -> bool {
+    a.tenancy == b.tenancy && a.user == b.user
+}
+
+/// Give a stored account the credentials of `new`, keeping its id and with it every binding,
+/// job and setting.
+fn rekey(slot: &mut AccountConfig, new: &AccountConfig) {
+    slot.user = new.user.clone();
+    slot.fingerprint = new.fingerprint.clone();
+    slot.private_key_pem = new.private_key_pem.clone();
+    slot.user_email = new.user_email.clone().or(slot.user_email.take());
+}
+
+/// After an account got a working key again: what stopped because of the old one goes on.
+async fn after_rekey(state: &AppState, acc: &AccountConfig) -> usize {
+    patrol::update(|m| m.accounts.remove(&acc.id));
+    state.cache.invalidate_dynamic().await;
+    state.grabber.revive_rejected(acc).await
+}
+
 fn same_identity(a: &AccountConfig, b: &AccountConfig) -> bool {
     a.tenancy == b.tenancy && a.user == b.user && a.fingerprint.eq_ignore_ascii_case(&b.fingerprint)
 }
@@ -326,11 +347,15 @@ async fn build_account(req: AddAccountReq) -> anyhow::Result<AccountConfig> {
     Ok(acc)
 }
 
-async fn add_account(State(state): State<AppState>, Json(req): Json<AddAccountReq>) -> ApiResult<AccountSummary> {
-    Ok(Json(store_new_account(&state, req).await?))
+async fn add_account(State(state): State<AppState>, Json(req): Json<AddAccountReq>) -> ApiResult<Value> {
+    let (acc, updated) = store_new_account(&state, req).await?;
+    let mut v = serde_json::to_value(acc)?;
+    v["updated"] = json!(updated);
+    Ok(Json(v))
 }
 
-async fn store_new_account(state: &AppState, mut req: AddAccountReq) -> anyhow::Result<AccountSummary> {
+/// Returns the account and whether it was already there and only got a new key.
+async fn store_new_account(state: &AppState, mut req: AddAccountReq) -> anyhow::Result<(AccountSummary, bool)> {
     // No proxy given: take the least used one from the pool, so even the very first API call
     // (the check below) does not come from the panel's own IP.
     if req.proxy.as_deref().is_none_or(|p| p.trim().is_empty()) {
@@ -341,15 +366,23 @@ async fn store_new_account(state: &AppState, mut req: AddAccountReq) -> anyhow::
     if cfg.accounts.iter().any(|a| same_identity(a, &acc)) {
         anyhow::bail!("这个账号（同一用户与密钥）已经导入过了");
     }
+    if let Some(slot) = cfg.accounts.iter_mut().find(|a| same_user(a, &acc)) {
+        rekey(slot, &acc);
+        let now = slot.clone();
+        save(state, &cfg).await?;
+        drop(cfg);
+        after_rekey(state, &now).await;
+        return Ok((now.redacted(), true));
+    }
     let summary = acc.redacted();
     cfg.accounts.push(acc);
     save(state, &cfg).await?;
-    Ok(summary)
+    Ok((summary, false))
 }
 
 /// Verify and store an account from a config + private key (used by quick import).
 pub(crate) async fn import_account(state: &AppState, ini_config: String, private_key_pem: String, name: Option<String>) -> anyhow::Result<AccountSummary> {
-    store_new_account(state, AddAccountReq { name, ini_config, private_key_pem, default_ssh_pub_key: None, proxy: None }).await
+    store_new_account(state, AddAccountReq { name, ini_config, private_key_pem, default_ssh_pub_key: None, proxy: None }).await.map(|r| r.0)
 }
 
 #[derive(Deserialize)]
@@ -363,6 +396,9 @@ struct UpdateAccountReq {
     /// "" removes the account from its group
     group: Option<String>,
     use_agent_proxy: Option<bool>,
+    /// A new API key for this account: the config snippet Oracle shows, and the private key.
+    ini_config: Option<String>,
+    private_key_pem: Option<String>,
 }
 
 async fn update_account(State(state): State<AppState>, Path(id): Path<String>, Json(req): Json<UpdateAccountReq>) -> ApiResult<Value> {
@@ -399,11 +435,22 @@ async fn update_account(State(state): State<AppState>, Path(id): Path<String>, J
             }
             health = Some(h);
         }
+    let mut rekeyed = false;
+    if let (Some(ini), Some(pem)) = (req.ini_config.filter(|s| !s.trim().is_empty()), req.private_key_pem.filter(|s| !s.trim().is_empty())) {
+        // Verified against Oracle through the same proxy before anything is stored.
+        let new = build_account(AddAccountReq { name: None, ini_config: ini, private_key_pem: pem, default_ssh_pub_key: None, proxy: acc.proxy.clone() }).await?;
+        ensure!(new.tenancy == acc.tenancy, "这把密钥属于另一个租户，不能用来替换；请改为导入新账号");
+        rekey(&mut acc, &new);
+        rekeyed = true;
+        health = Some(identity::health_check(&OciClient::new(acc.clone())?).await);
+    }
     let mut cfg = state.config.write().await;
     let slot = cfg.accounts.iter_mut().find(|a| a.id == id).ok_or_else(|| anyhow::anyhow!("Account not found"))?;
     *slot = acc.clone();
     save(&state, &cfg).await?;
-    Ok(Json(json!({ "account": acc.redacted(), "health": health })))
+    drop(cfg);
+    let resumed = if rekeyed { after_rekey(&state, &acc).await } else { 0 };
+    Ok(Json(json!({ "account": acc.redacted(), "health": health, "rekeyed": rekeyed, "resumed_jobs": resumed })))
 }
 
 async fn sync_account(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<AccountSummary> {
@@ -423,9 +470,13 @@ async fn account_regions(State(state): State<AppState>, Path(id): Path<String>) 
 }
 
 async fn delete_account(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    // Without the account the panel could no longer put these disks back.
+    let mut mid_way: Vec<String> = state.tasks.open_rescues().await.into_iter().filter(|t| t.account_id == id).map(|t| t.title).collect();
+    mid_way.extend(state.tasks.list().await.into_iter().filter(|t| t.account_id == id && t.status == "RUNNING" && (t.kind.starts_with("RESCUE") || t.kind == "REIMAGE")).map(|t| t.title));
+    ensure!(mid_way.is_empty(), "这个账号还有机器的系统盘没有装回去（{}），请先在后台任务里处理完再删除", mid_way.join("、"));
     // Stop background work that targets this account before it disappears.
     for j in state.grabber.list_jobs().await {
-        if j.account_id == id && j.status == "RUNNING" {
+        if j.account_id == id && matches!(j.status.as_str(), "RUNNING" | "QUEUED") {
             let _ = state.grabber.stop_job(&j.id).await;
         }
     }
@@ -437,6 +488,8 @@ async fn delete_account(State(state): State<AppState>, Path(id): Path<String>) -
     let mut cfg = state.config.write().await;
     cfg.accounts.retain(|a| a.id != id);
     cfg.instance_logins.retain(|l| l.account_id != id);
+    // Agents keep running and stay usable for monitoring and commands; they just belong to no account.
+    cfg.agents.iter_mut().filter(|a| a.account_id.as_ref() == Some(&id)).for_each(|a| a.account_id = None);
     // Drop automation bound to the account. A workflow limited to it alone is disabled rather than
     // left with an empty account list, which would mean "all accounts".
     cfg.automation.snapshots.retain(|p| p.account_id != id);
@@ -464,6 +517,11 @@ async fn delete_account(State(state): State<AppState>, Path(id): Path<String>) -
     }
     save(&state, &cfg).await?;
     drop(cfg);
+    patrol::update(|m| {
+        m.accounts.remove(&id);
+        m.machines.retain(|_, r| r.account_id != id);
+        m.guard_stops.retain(|g| g.account_id != id);
+    });
     state.health_history.remove(&id).await;
     state.cache.invalidate_dynamic().await;
     Ok(Json(json!({ "deleted": id })))
@@ -714,21 +772,28 @@ pub(crate) async fn instances_for(acc: &AccountConfig, region: &Option<String>) 
 
 async fn list_instances(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<compute::InstanceInfo>> {
     let acc = find_account(&state, &id).await?;
-    Ok(Json(instances_for(&acc, &q.region).await?))
+    let list = instances_for(&acc, &q.region).await?;
+    patrol::observe(&id, list.iter());
+    Ok(Json(list))
 }
 
 async fn create_instance(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<RegionQ>,
-    Json(req): Json<compute::CreateInstanceReq>,
+    Json(mut req): Json<compute::CreateInstanceReq>,
 ) -> ApiResult<Value> {
+    let seed = if req.install_agent { Some(lifecycle::AgentSeed::new(req.server_url.as_deref())?) } else { None };
+    req.cloud_init_script = lifecycle::user_data(req.cloud_init_script.as_deref(), seed.as_ref());
     let client = client_in(&state, &id, &q.region).await?;
     let choice = sshkeys::Choice { key_id: req.ssh_key_id.clone(), public_key: req.ssh_public_key.clone() };
     let key = sshkeys::resolve(&state, &client.account, &choice, &req.display_name).await?;
     match compute::create_instance(&client, &req, &key.public_key).await {
         Ok(mut v) => {
             v["ssh_key"] = json!(key);
+            if let Some(iid) = v.get("id").and_then(Value::as_str) {
+                lifecycle::launched(&client.account, &client.region, iid, &req.display_name, seed.as_ref()).await;
+            }
             Ok(Json(v))
         }
         Err(e) => {
@@ -770,10 +835,6 @@ struct ActionReq {
     action: String,
 }
 
-pub(crate) async fn mark_manual(state: &AppState, inst_id: &str) {
-    state.manual_ops.lock().await.insert(inst_id.to_string(), Instant::now());
-}
-
 async fn instance_action(
     State(state): State<AppState>,
     Path((id, inst_id)): Path<(String, String)>,
@@ -781,7 +842,8 @@ async fn instance_action(
     Json(req): Json<ActionReq>,
 ) -> ApiResult<Value> {
     let client = client_in(&state, &id, &q.region).await?;
-    mark_manual(&state, &inst_id).await;
+    lifecycle::ensure_free(&state, &inst_id).await?;
+    patrol::mark_manual(&inst_id);
     Ok(Json(compute::instance_action(&client, &inst_id, &req.action).await?))
 }
 
@@ -799,25 +861,15 @@ async fn resize_instance(
     Json(req): Json<ResizeReq>,
 ) -> ApiResult<Value> {
     let client = client_in(&state, &id, &q.region).await?;
-    mark_manual(&state, &inst_id).await;
+    lifecycle::ensure_free(&state, &inst_id).await?;
+    patrol::mark_manual(&inst_id);
     Ok(Json(compute::resize_instance(&client, &inst_id, req.ocpus, req.memory_in_gbs, req.display_name).await?))
 }
 
 async fn change_ip(State(state): State<AppState>, Path((id, inst_id)): Path<(String, String)>, Query(q): Query<RegionQ>) -> ApiResult<network::ChangeIpResult> {
     let client = client_in(&state, &id, &q.region).await?;
     let res = network::change_public_ip(&client, &inst_id).await?;
-    crate::automation::kick_ddns();
-    crate::automation::emit(
-        crate::automation::Event::new("ip_changed", &client.account, &client.region)
-            .instance(&inst_id, &inst_id)
-            .ip(Some(res.new_ip.clone()))
-            .detail(format!("{} → {}", res.old_ip.as_deref().unwrap_or("无"), res.new_ip)),
-    );
-    let notify_cfg = state.config.read().await.notify.clone();
-    let body = format!("实例: `{}`\n旧 IP: `{}`\n新 IP: `{}`", inst_id, res.old_ip.as_deref().unwrap_or("无"), res.new_ip);
-    tokio::spawn(async move {
-        let _ = notify::send_notification(&notify_cfg, "公网 IP 已更换 🌐", &body).await;
-    });
+    lifecycle::ip_changed(&client, &inst_id, None, res.old_ip.as_deref(), Some(&res.new_ip), "更换公网 IP", false, false).await;
     Ok(Json(res))
 }
 
@@ -844,30 +896,13 @@ struct TerminateQuery {
 
 async fn terminate_instance(State(state): State<AppState>, Path((id, inst_id)): Path<(String, String)>, Query(q): Query<TerminateQuery>) -> ApiResult<Value> {
     let client = client_in(&state, &id, &q.region).await?;
-    mark_manual(&state, &inst_id).await;
-    Ok(Json(compute::terminate_instance(&client, &inst_id, q.preserve_boot_volume.unwrap_or(false)).await?))
+    let cleaned = lifecycle::terminate(&state, &client, &inst_id, q.preserve_boot_volume.unwrap_or(false)).await?;
+    Ok(Json(json!({ "terminated": inst_id, "cleaned": cleaned })))
 }
 
 async fn enable_ipv6(State(state): State<AppState>, Path((id, inst_id)): Path<(String, String)>, Query(q): Query<RegionQ>) -> ApiResult<Value> {
     let client = client_in(&state, &id, &q.region).await?;
     Ok(Json(network::enable_ipv6_for_instance(&client, &inst_id).await?))
-}
-
-#[derive(Deserialize)]
-struct ReinstallReq {
-    image_id: String,
-    boot_volume_gb: Option<i64>,
-}
-
-async fn reinstall_os(
-    State(state): State<AppState>,
-    Path((id, inst_id)): Path<(String, String)>,
-    Query(q): Query<RegionQ>,
-    Json(req): Json<ReinstallReq>,
-) -> ApiResult<Value> {
-    let client = client_in(&state, &id, &q.region).await?;
-    mark_manual(&state, &inst_id).await;
-    Ok(Json(compute::reinstall_instance_os(client, inst_id, req.image_id, req.boot_volume_gb.unwrap_or(50)).await?))
 }
 
 // ============================================================
@@ -1028,6 +1063,7 @@ async fn create_public_ip(State(state): State<AppState>, Path(id): Path<String>,
     if let (Some(inst), Some(ip_id)) = (req.instance_id.filter(|s| !s.is_empty()), ip.get("id").and_then(Value::as_str)) {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         publicip::assign_reserved(&client, ip_id, &inst).await?;
+        lifecycle::ip_changed(&client, &inst, None, None, ip.get("ipAddress").and_then(Value::as_str), "绑定保留 IP", false, false).await;
     }
     Ok(Json(ip))
 }
@@ -1049,7 +1085,14 @@ async fn assign_public_ip(
     Json(req): Json<AssignIpReq>,
 ) -> ApiResult<Value> {
     let client = client_in(&state, &id, &q.region).await?;
-    Ok(Json(publicip::assign_reserved(&client, &ip_id, &req.instance_id).await?))
+    // The machine it is taken from, if any, loses its address too.
+    let from = publicip::list_reserved(&client).await.ok().and_then(|l| l.into_iter().find(|i| i.id == ip_id)).and_then(|i| Some((i.assigned_instance_id.filter(|x| !x.is_empty())?, i.assigned_instance_name)));
+    let ip = publicip::assign_reserved(&client, &ip_id, &req.instance_id).await?;
+    if let Some((iid, name)) = from.filter(|(iid, _)| iid != &req.instance_id) {
+        lifecycle::ip_changed(&client, &iid, name.as_deref(), ip.get("ipAddress").and_then(Value::as_str), None, "保留 IP 换绑走", false, false).await;
+    }
+    lifecycle::ip_changed(&client, &req.instance_id, None, None, ip.get("ipAddress").and_then(Value::as_str), "绑定保留 IP", false, false).await;
+    Ok(Json(ip))
 }
 
 #[derive(Deserialize, Default)]
@@ -1066,7 +1109,13 @@ async fn unassign_public_ip(
 ) -> ApiResult<Value> {
     let client = client_in(&state, &id, &q.region).await?;
     let give = body.map(|b| b.0.give_ephemeral).unwrap_or(false);
-    Ok(Json(publicip::unassign_reserved(&client, &ip_id, give).await?))
+    let had = publicip::list_reserved(&client).await.ok().and_then(|l| l.into_iter().find(|i| i.id == ip_id));
+    let res = publicip::unassign_reserved(&client, &ip_id, give).await?;
+    if let Some((i, iid)) = had.and_then(|i| i.assigned_instance_id.clone().filter(|x| !x.is_empty()).map(|x| (i, x))) {
+        let now = compute::list_instances_enriched(&client).await.ok().and_then(|l| l.into_iter().find(|x| x.id == iid)).and_then(|x| x.public_ip);
+        lifecycle::ip_changed(&client, &iid, i.assigned_instance_name.as_deref(), Some(&i.ip_address), now.as_deref(), "解绑保留 IP", false, false).await;
+    }
+    Ok(Json(res))
 }
 
 // ============================================================
@@ -1147,12 +1196,25 @@ async fn list_grab_jobs(State(state): State<AppState>) -> ApiResult<Vec<crate::g
     Ok(Json(state.grabber.list_jobs().await))
 }
 
+/// A fresh agent identity per job: one machine, one node.
+fn seed_agent(req: &mut GrabRequest) -> anyhow::Result<()> {
+    req.agent = if req.install_agent && req.existing_instance().is_none() { Some(lifecycle::AgentSeed::new(req.server_url.as_deref())?) } else { None };
+    Ok(())
+}
+
+fn hide_token(mut j: crate::grabber::GrabJobView) -> crate::grabber::GrabJobView {
+    if let Some(r) = j.request.as_mut() {
+        r.agent = None;
+    }
+    j
+}
+
 /// Start a job with its SSH key settled first; a key generated for a job that never started is dropped.
 async fn start_grab(state: &AppState, mut req: GrabRequest) -> anyhow::Result<crate::grabber::GrabJobView> {
     let acc = find_account(state, &req.account_id).await?;
-    let notify_cfg = state.config.read().await.notify.clone();
+    seed_agent(&mut req)?;
     let key = sshkeys::resolve_for_grab(state, &acc, &mut req).await?;
-    let res = state.grabber.start_job(acc, notify_cfg, req).await;
+    let res = state.grabber.start_job(acc, req).await.map(hide_token);
     if let (Err(_), Some(k)) = (&res, &key) {
         sshkeys::discard(state, k).await;
     }
@@ -1200,8 +1262,8 @@ struct IpHuntReq {
 async fn start_ip_hunt(State(state): State<AppState>, Json(req): Json<IpHuntReq>) -> ApiResult<crate::tasks::TaskView> {
     let acc = find_account(&state, &req.account_id).await?;
     let region = req.region.filter(|r| !r.is_empty()).unwrap_or_else(|| acc.region.clone());
-    let notify_cfg = state.config.read().await.notify.clone();
-    Ok(Json(state.tasks.start_hunt(acc, region, notify_cfg, req.params).await?))
+    lifecycle::ensure_free(&state, &req.params.instance_id).await?;
+    Ok(Json(state.tasks.start_hunt(acc, region, req.params).await?))
 }
 
 async fn stop_task(State(state): State<AppState>, Path(task_id): Path<String>) -> ApiResult<Value> {
@@ -1231,7 +1293,7 @@ async fn update_notify(State(state): State<AppState>, Json(req): Json<NotifyConf
 
 async fn test_notify(State(state): State<AppState>) -> ApiResult<Value> {
     let cfg = state.config.read().await.notify.clone();
-    let results = notify::send_notification(&cfg, "测试通知 ✅", "OCI Pilot 通知通道配置成功！").await?;
+    let results = notify::deliver(&cfg, "测试通知 ✅", "OCI Pilot 通知通道配置成功！").await?;
     Ok(Json(json!({ "results": results })))
 }
 
@@ -1250,6 +1312,7 @@ fn system_settings_json(cfg: &AppConfig) -> Value {
         "watch": {
             "alert_unexpected_stop": cfg.watch.alert_unexpected_stop,
             "auto_restart": cfg.watch.auto_restart,
+            "alert_agent_offline": cfg.watch.alert_agent_offline,
         }
     })
 }
@@ -1262,6 +1325,7 @@ async fn get_system_settings(State(state): State<AppState>) -> ApiResult<Value> 
 struct WatchReq {
     alert_unexpected_stop: bool,
     auto_restart: bool,
+    alert_agent_offline: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1284,6 +1348,7 @@ async fn update_system_settings(State(state): State<AppState>, Json(req): Json<U
     if let Some(w) = req.watch {
         cfg.watch.alert_unexpected_stop = w.alert_unexpected_stop;
         cfg.watch.auto_restart = w.auto_restart;
+        cfg.watch.alert_agent_offline = w.alert_agent_offline.unwrap_or(cfg.watch.alert_agent_offline);
     }
     let mut new_token = None;
     if let Some(pw) = req.panel_password {
@@ -1477,6 +1542,8 @@ async fn backup_import(State(state): State<AppState>, Json(req): Json<ImportReq>
         cfg.notify = incoming.notify;
         cfg.watch = incoming.watch;
         cfg.monitor_interval_min = incoming.monitor_interval_min;
+        cfg.agents = incoming.agents;
+        cfg.automation = incoming.automation;
     } else {
         for a in incoming.accounts {
             if cfg.accounts.iter().any(|x| x.id == a.id || same_identity(x, &a)) {
@@ -1486,8 +1553,46 @@ async fn backup_import(State(state): State<AppState>, Json(req): Json<ImportReq>
                 added += 1;
             }
         }
+        // What was built on those accounts comes along, unless it is here already.
+        let here: Vec<String> = cfg.accounts.iter().map(|a| a.id.clone()).collect();
+        let known = |id: &String| here.contains(id);
+        for a in incoming.agents {
+            if !cfg.agents.iter().any(|x| x.id == a.id) && a.account_id.as_ref().is_none_or(known) {
+                cfg.agents.push(a);
+            }
+        }
+        let (mine, theirs) = (&mut cfg.automation, incoming.automation);
+        for p in theirs.dns_providers {
+            if !mine.dns_providers.iter().any(|x| x.id == p.id) {
+                mine.dns_providers.push(p);
+            }
+        }
+        for r in theirs.ddns_records {
+            if !mine.ddns_records.iter().any(|x| x.id == r.id || x.fqdn == r.fqdn && x.record_type == r.record_type) && known(&r.account_id) {
+                mine.ddns_records.push(r);
+            }
+        }
+        for p in theirs.snapshots {
+            if !mine.snapshots.iter().any(|x| x.id == p.id || x.volume_id == p.volume_id) && known(&p.account_id) {
+                mine.snapshots.push(p);
+            }
+        }
+        for w in theirs.workflows {
+            if !mine.workflows.iter().any(|x| x.id == w.id) {
+                mine.workflows.push(w);
+            }
+        }
     }
     save(&state, &cfg).await?;
+    let ids: Vec<String> = cfg.accounts.iter().map(|a| a.id.clone()).collect();
+    drop(cfg);
+    // Jobs of accounts that a "replace" removed have nothing left to work with.
+    for j in state.grabber.list_jobs().await {
+        if !ids.contains(&j.account_id) && matches!(j.status.as_str(), "RUNNING" | "QUEUED") {
+            let _ = state.grabber.stop_job(&j.id).await;
+        }
+    }
+    state.cache.invalidate_dynamic().await;
     Ok(Json(json!({ "added": added, "skipped": skipped, "ssh_keys_added": ssh_keys_added, "mode": if replace { "replace" } else { "merge" } })))
 }
 
@@ -1602,6 +1707,7 @@ async fn fleet_instances(State(state): State<AppState>, Query(q): Query<FleetIns
     for acc in accounts {
         set.spawn(async move {
             let (insts, errs) = instances_for_report(&acc, &None).await;
+            patrol::observe(&acc.id, insts.iter());
             let mapped = insts
                 .into_iter()
                 .map(|instance| FleetInstance {
@@ -1735,22 +1841,18 @@ struct GrabTemplate {
 }
 
 async fn fleet_batch_grab(State(state): State<AppState>, Json(req): Json<FleetBatchGrabReq>) -> ApiResult<Value> {
-    let (accounts, notify_cfg) = {
-        let cfg = state.config.read().await;
-        let accs: Vec<AccountConfig> = cfg.accounts.iter().filter(|a| req.account_ids.contains(&a.id)).cloned().collect();
-        (accs, cfg.notify.clone())
-    };
+    let accounts: Vec<AccountConfig> = state.config.read().await.accounts.iter().filter(|a| req.account_ids.contains(&a.id)).cloned().collect();
     let mut set = JoinSet::new();
     // One generated pair is shared by every account of the batch that has no key of its own.
     let mut generated: Option<sshkeys::Resolved> = None;
     let mut failed = Vec::new();
     for acc in accounts {
         let grabber = state.grabber.clone();
-        let notify = notify_cfg.clone();
         let mut m = req.template.rest.clone();
         m.insert("account_id".into(), json!(acc.id));
         let mut parsed: Result<GrabRequest, _> = serde_json::from_value(Value::Object(m));
         if let Ok(r) = parsed.as_mut() {
+            seed_agent(r)?;
             match sshkeys::resolve_for_batch(&state, &acc, r, &mut generated).await {
                 Ok(()) => {}
                 Err(e) => {
@@ -1762,7 +1864,7 @@ async fn fleet_batch_grab(State(state): State<AppState>, Json(req): Json<FleetBa
         set.spawn(async move {
             let label = acc.label();
             let job_req = parsed.map_err(|e| (label.clone(), e.to_string()))?;
-            grabber.start_job(acc, notify, job_req).await.map_err(|e| (label, format!("{:#}", e)))
+            grabber.start_job(acc, job_req).await.map(hide_token).map_err(|e| (label, format!("{:#}", e)))
         });
     }
     let mut started = Vec::new();
@@ -1845,9 +1947,14 @@ async fn batch_add_accounts(State(state): State<AppState>, Json(req): Json<Batch
     }
     let mut cfg = state.config.write().await;
     let mut added = Vec::new();
+    let mut rekeyed = Vec::new();
     for acc in built {
         if cfg.accounts.iter().any(|a| same_identity(a, &acc)) {
             failed.push(json!({ "index": -1, "name": acc.label(), "error": "已导入过" }));
+        } else if let Some(slot) = cfg.accounts.iter_mut().find(|a| same_user(a, &acc)) {
+            rekey(slot, &acc);
+            added.push(slot.redacted());
+            rekeyed.push(slot.clone());
         } else {
             added.push(acc.redacted());
             cfg.accounts.push(acc);
@@ -1855,6 +1962,10 @@ async fn batch_add_accounts(State(state): State<AppState>, Json(req): Json<Batch
     }
     if !added.is_empty() {
         save(&state, &cfg).await?;
+    }
+    drop(cfg);
+    for a in &rekeyed {
+        after_rekey(&state, a).await;
     }
     Ok(Json(json!({ "added": added, "failed": failed })))
 }
@@ -1867,12 +1978,13 @@ pub async fn run_server(host: &str, port: u16) -> anyhow::Result<()> {
     let config_path = crate::config::default_config_path();
     let data_dir = config_path.parent().unwrap_or_else(|| std::path::Path::new("data")).to_path_buf();
     let cfg = load_config(&config_path)?;
+    crate::inbox::init(&data_dir);
+    patrol::init(&data_dir);
     let state = AppState {
         config_path,
         config: Arc::new(RwLock::new(cfg)),
         grabber: GrabberManager::default(),
         tasks: TaskManager::default(),
-        manual_ops: Arc::new(Mutex::new(HashMap::new())),
         pending_totp: Arc::new(Mutex::new(None)),
         cache: {
             let c = crate::cache::ApiCache::load(data_dir.join("cache.json"));
@@ -1886,11 +1998,10 @@ pub async fn run_server(host: &str, port: u16) -> anyhow::Result<()> {
     let addr = format!("{}:{}", host, port);
     let listener = anyhow::Context::with_context(tokio::net::TcpListener::bind(&addr).await, || format!("无法监听 {}", addr))?;
     tracing::info!("OCI Pilot Web + API listening on http://{}", addr);
+    notify::init(state.config.clone());
+    lifecycle::init(state.clone());
     {
-        let (accounts, notify_cfg) = {
-            let c = state.config.read().await;
-            (c.accounts.clone(), c.notify.clone())
-        };
+        let accounts = state.config.read().await.accounts.clone();
         let s2 = state.clone();
         tokio::spawn(async move {
             for (id, mut req) in s2.grabber.jobs_without_key().await {
@@ -1901,24 +2012,17 @@ pub async fn run_server(host: &str, port: u16) -> anyhow::Result<()> {
                     Err(e) => tracing::warn!("为抢机任务 {} 准备 SSH 密钥失败：{:#}", id, e),
                 }
             }
-            s2.grabber.resume_jobs(&accounts, &notify_cfg).await;
-            s2.tasks.resume_all(&accounts, &notify_cfg).await;
+            s2.grabber.resume_jobs(&accounts).await;
+            s2.tasks.resume_all(&s2).await;
         });
     }
     apply_pending_reset(&state).await;
     crate::backup::spawn(data_dir.clone());
     crate::selfupdate::spawn_auto(data_dir.clone());
-    {
-        let s3 = state.clone();
-        crate::updater::spawn(data_dir.clone(), move |title, body| {
-            let s = s3.clone();
-            tokio::spawn(async move {
-                let ncfg = s.config.read().await.notify.clone();
-                let _ = notify::send_notification(&ncfg, &title, &body).await;
-            });
-        });
-    }
-    spawn_monitor(state.clone());
+    crate::updater::spawn(data_dir.clone(), move |title, body| {
+        tokio::spawn(Msg::info(title, body).link("/settings/system").send());
+    });
+    patrol::spawn(state.clone());
     crate::automation::spawn(state.clone());
     crate::tgbot::spawn(state.clone());
     let app = build_router(state);
@@ -2009,7 +2113,7 @@ fn too_many(secs: u64) -> Response {
 }
 
 /// Count a failed attempt; tell the user how many are left and alert when the IP gets locked.
-async fn login_failed(state: &AppState, ip: &str, msg: &str, need_totp: bool) -> Response {
+async fn login_failed(ip: &str, msg: &str, need_totp: bool) -> Response {
     // A small fixed delay makes scripted guessing slower without hurting a human.
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     match crate::auth_guard::fail(ip) {
@@ -2021,11 +2125,8 @@ async fn login_failed(state: &AppState, ip: &str, msg: &str, need_totp: bool) ->
         Some(_) => (StatusCode::UNAUTHORIZED, Json(json!({ "error": msg, "need_totp": need_totp }))).into_response(),
         None => {
             tracing::warn!("面板登录：{} 连续 {} 次失败，已锁定 {} 分钟", ip, crate::auth_guard::MAX_FAILS, crate::auth_guard::lock_minutes());
-            let ncfg = state.config.read().await.notify.clone();
             let body = format!("IP {} 连续 {} 次输错面板密码或验证码，已被锁定 {} 分钟。如果不是你本人，请检查面板是否暴露在公网。", ip, crate::auth_guard::MAX_FAILS, crate::auth_guard::lock_minutes());
-            tokio::spawn(async move {
-                let _ = notify::send_notification(&ncfg, "面板登录被锁定", &body).await;
-            });
+            tokio::spawn(Msg::bad("面板登录被锁定", body).link("/settings/security").send());
             too_many(crate::auth_guard::lock_minutes() * 60)
         }
     }
@@ -2070,13 +2171,13 @@ async fn auth_login(State(state): State<AppState>, ConnectInfo(peer): ConnectInf
         return (StatusCode::CONFLICT, Json(json!({ "error": "面板还没有设置登录密码", "needs_setup": true }))).into_response();
     }
     if !check_password(&state, &req.password).await {
-        return login_failed(&state, &ip, "密码错误", false).await;
+        return login_failed(&ip, "密码错误", false).await;
     }
     let totp = state.config.read().await.security.totp_secret.clone();
     if !totp.is_empty() {
         match req.code.as_deref().filter(|c| !c.trim().is_empty()) {
             None => return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "请输入两步验证码", "need_totp": true }))).into_response(),
-            Some(c) if !crypto::totp_verify(&totp, c) => return login_failed(&state, &ip, "验证码错误", true).await,
+            Some(c) if !crypto::totp_verify(&totp, c) => return login_failed(&ip, "验证码错误", true).await,
             _ => {}
         }
     }
@@ -2111,6 +2212,11 @@ async fn auth_setup(State(state): State<AppState>, ConnectInfo(peer): ConnectInf
         return (StatusCode::CONFLICT, Json(json!({ "error": "面板已经设置过密码，请直接登录" }))).into_response();
     }
     cfg.panel_password = crypto::hash_password(&pw);
+    // A brand-new panel watches from the start.
+    if cfg.accounts.is_empty() && cfg.monitor_interval_min == 0 {
+        cfg.monitor_interval_min = 10;
+        cfg.watch = Default::default();
+    }
     cfg.security.tokens.retain(|t| t.kind != "session");
     let raw = new_session(&mut cfg);
     if let Err(e) = save(&state, &cfg).await {
@@ -2132,7 +2238,7 @@ async fn auth_logout(State(state): State<AppState>, req: Request) -> ApiResult<V
 
 /// Apply a `oci-pilot reset-password` request: clear the password (and 2FA unless kept) and sign
 /// out every browser. The panel then shows the first-run setup page.
-async fn apply_pending_reset(state: &AppState) {
+pub(crate) async fn apply_pending_reset(state: &AppState) {
     let Some(r) = crate::auth_guard::take_reset() else { return };
     let mut cfg = state.config.write().await;
     cfg.panel_password.clear();
@@ -2214,111 +2320,6 @@ async fn run_backup_now(State(state): State<AppState>) -> ApiResult<crate::backu
     Ok(Json(tokio::task::spawn_blocking(move || crate::backup::run(&dir)).await??))
 }
 
-/// Periodic health probe + instance watch (unexpected stop alert / auto restart).
-fn spawn_monitor(state: AppState) {
-    tokio::spawn(async move {
-        let mut last_status: HashMap<String, String> = HashMap::new();
-        let mut last_inst: HashMap<String, String> = HashMap::new();
-        let mut trial_alerted_day: HashMap<String, String> = HashMap::new();
-        let mut elapsed_min: u64 = 0;
-        let mut ticks: u64 = 0;
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            ticks += 1;
-            apply_pending_reset(&state).await;
-            // Persist token last-used stamps every 10 minutes.
-            if ticks.is_multiple_of(10) {
-                let cfg = state.config.read().await;
-                let _ = save(&state, &cfg).await;
-            }
-            let (interval_min, accounts, notify_cfg, watch) = {
-                let cfg = state.config.read().await;
-                (cfg.monitor_interval_min, cfg.accounts.clone(), cfg.notify.clone(), cfg.watch.clone())
-            };
-            if interval_min == 0 || accounts.is_empty() {
-                elapsed_min = 0;
-                continue;
-            }
-            elapsed_min += 1;
-            if elapsed_min < interval_min {
-                continue;
-            }
-            elapsed_min = 0;
-
-            let mut alerts = Vec::new();
-            let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-            for acc in accounts {
-                // Once-per-day alert for Trial accounts expiring within 3 days
-                if let Some(left) = acc.trial_days_left()
-                    && left <= 3 && trial_alerted_day.get(&acc.id).map(|s| s.as_str()) != Some(today.as_str()) {
-                        trial_alerted_day.insert(acc.id.clone(), today.clone());
-                        alerts.push(format!(
-                            "• ⏰ {} ({}) 30 天试用期剩余 {} 天，请及时清理非免费规格实例",
-                            acc.label(),
-                            acc.region,
-                            left
-                        ));
-                    }
-                // Space out accounts instead of probing them back to back.
-                tokio::time::sleep(std::time::Duration::from_millis(rand::random_range(1000..3000))).await;
-                let Ok(client) = OciClient::new(acc.clone()) else { continue };
-                let report = identity::health_check(&client).await;
-                state.health_history.record(&report).await;
-                let prev = last_status.insert(acc.id.clone(), report.status.clone());
-                if report.status != "ALIVE" {
-                    if prev.as_deref() != Some(report.status.as_str()) {
-                        crate::automation::emit(
-                            crate::automation::Event::new("account_failed", &acc, &acc.region).detail(format!("{} — {}", report.status, report.message)),
-                        );
-                        alerts.push(format!("• {} ({}): {} — {}", acc.label(), acc.region, report.status, report.message));
-                    }
-                    continue;
-                }
-                if !(watch.alert_unexpected_stop || watch.auto_restart) {
-                    continue;
-                }
-                let Ok(insts) = instances_for(&acc, &None).await else { continue };
-                for i in insts {
-                    let before = last_inst.insert(i.id.clone(), i.lifecycle_state.clone());
-                    let stopped_now = matches!(i.lifecycle_state.as_str(), "STOPPED" | "STOPPING");
-                    if before.as_deref() != Some("RUNNING") || !stopped_now {
-                        continue;
-                    }
-                    let manual = state
-                        .manual_ops
-                        .lock()
-                        .await
-                        .get(&i.id)
-                        .map(|t| t.elapsed() < std::time::Duration::from_secs(30 * 60))
-                        .unwrap_or(false);
-                    if manual {
-                        continue;
-                    }
-                    crate::automation::emit(
-                        crate::automation::Event::new("instance_stopped", &acc, &i.region)
-                            .instance(&i.id, &i.display_name)
-                            .ip(i.public_ip.clone())
-                            .detail(format!("状态 {}", i.lifecycle_state)),
-                    );
-                    let mut line = format!("• {} / {} ({}) 意外停止", acc.label(), i.display_name, i.region);
-                    if watch.auto_restart && i.lifecycle_state == "STOPPED" {
-                        let c = client.with_region(&i.region);
-                        match compute::instance_action(&c, &i.id, "START").await {
-                            Ok(_) => line.push_str("，已自动开机"),
-                            Err(e) => line.push_str(&format!("，自动开机失败：{:#}", e)),
-                        }
-                    }
-                    alerts.push(line);
-                }
-            }
-            if !alerts.is_empty() {
-                let _ = notify::send_notification(&notify_cfg, "巡检告警 ⚠️", &alerts.join("\n")).await;
-            }
-        }
-    });
-}
-
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2329,7 +2330,6 @@ pub(crate) mod tests {
             config: Arc::new(RwLock::new(AppConfig::default())),
             grabber: GrabberManager::default(),
             tasks: TaskManager::default(),
-            manual_ops: Arc::new(Mutex::new(HashMap::new())),
             pending_totp: Arc::new(Mutex::new(None)),
             cache: crate::cache::ApiCache::load(dir.join("cache.json")),
             health_history: crate::health_history::HealthHistoryStore::load(dir.join("health_history.json")),

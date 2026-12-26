@@ -30,7 +30,11 @@ export function InstancesPage({ route }: { route: Route }) {
   const [regions, setRegions] = useState<string[]>([])
   const [accs, setAccs] = useState<string[]>([])
   const [shapes, setShapes] = useState<string[]>([])
+  const wanted = route.query.get('access')
   const [reach, setReach] = useState<string[]>([])
+  useEffect(() => {
+    if (wanted) setReach([wanted])
+  }, [wanted])
   const [selected, setSelected] = useState<string[]>([])
 
   const { rows, errors, loading, progress, reload } = useFanout<FleetInstance>(

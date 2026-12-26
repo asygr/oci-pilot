@@ -146,6 +146,12 @@ export function TrafficPage() {
                   <span className="block text-[12px] text-ink-3">账号超限时关闭该账号下有出站流量的实例；实例超限时只关闭该实例。关机会被标记为手动操作，保活不会再把它拉起。</span>
                 </span>
               </label>
+              {guard.stop_instances && (
+                <label className="flex items-center gap-2 text-[13px]">
+                  <input type="checkbox" checked={guard.restore_next_month} onChange={(e) => setGuard({ ...guard, restore_next_month: e.target.checked })} />
+                  下个月额度重置后自动开机
+                </label>
+              )}
               <p className="text-[12px] text-ink-3">告警走「设置 › 通知」中的渠道，每个账号 / 实例每月只提醒一次；也可在「自动化 › 工作流」里用「流量超限」触发器做更多动作。</p>
               <button
                 className="btn btn-primary"

@@ -1,11 +1,12 @@
 //! Panel-side automation: event bus, workflows, scheduled snapshots, DDNS sync, egress guard.
 use crate::api::AppState;
 use crate::config::{AccountConfig, InstanceRef, WfAction, WfTrigger, Workflow};
+use crate::notify::Msg;
 use crate::oci::{OciClient, blockstore, compute, monitoring, network};
-use crate::{ddns, notify};
+use crate::patrol::{self, GuardStop};
+use crate::{ddns, lifecycle};
 use chrono::{DateTime, Duration, FixedOffset, Timelike, Utc};
 use serde::Serialize;
-use std::collections::HashSet;
 use std::sync::OnceLock;
 use tokio::sync::{Notify, mpsc};
 
@@ -13,7 +14,8 @@ use tokio::sync::{Notify, mpsc};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Event {
-    /// instance_stopped | egress_exceeded | grab_succeeded | ip_changed | account_failed | schedule
+    /// instance_stopped | egress_exceeded | grab_succeeded | ip_changed | account_failed |
+    /// agent_offline | machine_ready | schedule
     pub kind: String,
     pub account_id: String,
     pub account_name: String,
@@ -66,7 +68,7 @@ pub fn kick_ddns() {
     DDNS_KICK.get_or_init(Notify::new).notify_one();
 }
 
-fn bj() -> FixedOffset {
+pub fn bj() -> FixedOffset {
     FixedOffset::east_opt(8 * 3600).unwrap()
 }
 
@@ -118,10 +120,10 @@ pub fn spawn(state: AppState) {
     // Egress guard: hourly
     let st = state;
     tokio::spawn(async move {
-        let mut alerted: HashSet<String> = HashSet::new();
         tokio::time::sleep(std::time::Duration::from_secs(90)).await;
         loop {
-            run_egress_guard(&st, &mut alerted).await;
+            restore_guarded(&st).await;
+            run_egress_guard(&st).await;
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     });
@@ -137,6 +139,8 @@ fn trigger_kind(t: &WfTrigger) -> &'static str {
         WfTrigger::GrabSucceeded => "grab_succeeded",
         WfTrigger::IpChanged => "ip_changed",
         WfTrigger::AccountFailed => "account_failed",
+        WfTrigger::AgentOffline => "agent_offline",
+        WfTrigger::MachineReady => "machine_ready",
     }
 }
 
@@ -168,6 +172,8 @@ fn event_title(kind: &str) -> &'static str {
         "grab_succeeded" => "抢机成功",
         "ip_changed" => "公网 IP 变化",
         "account_failed" => "账号异常",
+        "agent_offline" => "Agent 离线",
+        "machine_ready" => "新机器可以使用了",
         _ => "定时任务",
     }
 }
@@ -192,20 +198,20 @@ async fn run_action(st: &AppState, a: &WfAction, ev: &Event) -> anyhow::Result<S
             let t = if title.trim().is_empty() { event_title(&ev.kind).to_string() } else { render(title, ev) };
             let default_msg = "账号: {account} ({region})\n实例: {instance}\nIP: {ip}\n{detail}";
             let m = render(if message.trim().is_empty() { default_msg } else { message }, ev);
-            let cfg = st.config.read().await.notify.clone();
-            let r = notify::send_notification(&cfg, &t, &m).await?;
+            let r = Msg::info(t, m).link("/automation/workflows").send().await;
             Ok(format!("通知 {}", r.join("；")))
         }
         WfAction::Power { action, target } => {
             let (c, inst, name) = resolve_target(st, target, ev).await?;
-            crate::api::mark_manual(st, &inst).await;
+            lifecycle::ensure_free(st, &inst).await?;
+            patrol::mark_manual(&inst);
             compute::instance_action(&c, &inst, action).await?;
             Ok(format!("{} {}", action, name))
         }
         WfAction::ChangeIp { target } => {
             let (c, inst, name) = resolve_target(st, target, ev).await?;
             let r = network::change_public_ip(&c, &inst).await?;
-            kick_ddns();
+            lifecycle::ip_changed(&c, &inst, Some(&name), r.old_ip.as_deref(), Some(&r.new_ip), "工作流换 IP", false, ev.kind == "ip_changed").await;
             Ok(format!("{} 换 IP → {}", name, r.new_ip))
         }
         WfAction::DdnsSync => {
@@ -239,12 +245,20 @@ pub async fn run_workflow(st: &AppState, wf: &Workflow, ev: &Event) -> String {
         }
     }
     let summary = out.join("\n");
+    let failed = summary.contains('✗');
+    let mut news = false;
     let mut cfg = st.config.write().await;
     if let Some(w) = cfg.automation.workflows.iter_mut().find(|w| w.id == wf.id) {
+        // A schedule that keeps failing is reported when it starts to, not every time.
+        news = failed && !w.last_result.as_deref().is_some_and(|r| r.contains('✗'));
         w.last_run_at = Some(Utc::now().to_rfc3339());
         w.last_result = Some(summary.clone());
     }
     let _ = crate::api::save(st, &cfg).await;
+    drop(cfg);
+    if news && ev.kind != "test" {
+        Msg::warn(format!("工作流「{}」执行失败", wf.name), summary.clone()).link("/automation/workflows").send().await;
+    }
     summary
 }
 
@@ -303,19 +317,22 @@ async fn run_snapshots(st: &AppState) {
         }
         let Some(acc) = accounts.iter().find(|a| a.id == p.account_id).cloned() else { continue };
         let res = run_snapshot_policy(&acc, &p).await;
+        let gone = matches!(&res, Err(e) if format!("{:#}", e).contains("HTTP 404"));
         let mut cfg = st.config.write().await;
         if let Some(x) = cfg.automation.snapshots.iter_mut().find(|x| x.id == p.id) {
             x.last_run_at = Some(Utc::now().to_rfc3339());
             x.last_result = Some(match &res {
                 Ok(m) => m.clone(),
+                Err(_) if gone => "失败：卷已不存在，策略已暂停".into(),
                 Err(e) => format!("失败：{:#}", e),
             });
+            x.enabled = !gone;
         }
         let _ = crate::api::save(st, &cfg).await;
+        drop(cfg);
         if let Err(e) = res {
-            let ncfg = cfg.notify.clone();
-            drop(cfg);
-            let _ = notify::send_notification(&ncfg, "定时快照失败", &format!("{} / {}：{:#}", acc.label(), p.volume_name, e)).await;
+            let tail = if gone { "\n这个卷已不存在，策略已暂停；已有的备份仍然保留。" } else { "" };
+            Msg::bad("定时快照失败", format!("{} / {}：{:#}{}", acc.label(), p.volume_name, e, tail)).link("/storage/backups?tab=policies").send().await;
         }
     }
 }
@@ -368,6 +385,7 @@ pub async fn sync_ddns(st: &AppState, only_record: Option<&str>, force: bool) ->
         if matches!(&res, Ok((m, _)) if m.is_empty()) {
             continue;
         }
+        report_ddns(&r, res.as_ref().err()).await;
         let mut cfg = st.config.write().await;
         if let Some(x) = cfg.automation.ddns_records.iter_mut().find(|x| x.id == r.id) {
             x.last_sync_at = Some(Utc::now().to_rfc3339());
@@ -384,17 +402,85 @@ pub async fn sync_ddns(st: &AppState, only_record: Option<&str>, force: bool) ->
     Ok(n)
 }
 
+/// Three failures in a row (about 15 minutes) are a problem; one is usually an IP change in progress.
+async fn report_ddns(r: &crate::config::DdnsRecord, err: Option<&anyhow::Error>) {
+    let n = patrol::update(|m| {
+        let n = m.ddns_fails.entry(r.id.clone()).or_default();
+        let before = *n;
+        *n = if err.is_some() { before + 1 } else { 0 };
+        (before, *n)
+    });
+    match (n, err) {
+        ((_, 3), Some(e)) => {
+            Msg::bad(format!("动态域名 {} 更新失败", r.fqdn), format!("连续 3 次失败：{:#}\n域名可能还指向旧 IP。", e)).link("/automation/ddns").send().await;
+        }
+        ((3.., _), None) => {
+            Msg::good(format!("动态域名 {} 已恢复", r.fqdn), "解析已更新到当前 IP。").link("/automation/ddns").send().await;
+        }
+        _ => {}
+    }
+}
+
 // ---------------------------------------------------------------- egress guard
 
-async fn run_egress_guard(st: &AppState, alerted: &mut HashSet<String>) {
-    let (guard, accounts, ncfg) = {
+/// The free allowance starts over each month: switch on again what the guard switched off.
+async fn restore_guarded(st: &AppState) {
+    if !st.config.read().await.automation.egress.restore_next_month {
+        return;
+    }
+    let month = Utc::now().format("%Y-%m").to_string();
+    let due: Vec<GuardStop> = patrol::read(|m| m.guard_stops.iter().filter(|g| g.month != month).cloned().collect());
+    let mut back = Vec::new();
+    for g in due {
+        let Ok(acc) = crate::api::find_account(st, &g.account_id).await else {
+            patrol::update(|m| m.guard_stops.retain(|x| x.instance_id != g.instance_id));
+            continue;
+        };
+        let Ok(c) = OciClient::new(acc.clone()).map(|c| c.with_region(&g.region)) else { continue };
+        let Ok(v) = blockstore::get_instance(&c, &g.instance_id).await else { continue };
+        if v.get("lifecycleState").and_then(|s| s.as_str()) == Some("STOPPED") {
+            if lifecycle::ensure_free(st, &g.instance_id).await.is_err() {
+                continue;
+            }
+            patrol::mark_manual(&g.instance_id);
+            if compute::instance_action(&c, &g.instance_id, "START").await.is_err() {
+                continue; // next hour
+            }
+            back.push(format!("• {} / {}", acc.label(), g.name));
+        }
+        patrol::update(|m| m.guard_stops.retain(|x| x.instance_id != g.instance_id));
+    }
+    if !back.is_empty() {
+        Msg::good("新的一个月，已重新开机", format!("上个月因流量超限关停的机器：\n{}", back.join("\n"))).link("/monitoring/traffic").send().await;
+    }
+}
+
+/// Stop a machine for its traffic and remember to bring it back.
+async fn guard_stop(st: &AppState, c: &OciClient, iid: &str, name: &str) -> anyhow::Result<()> {
+    lifecycle::ensure_free(st, iid).await?;
+    patrol::mark_manual(iid);
+    compute::instance_action(c, iid, "SOFTSTOP").await?;
+    let g = GuardStop { month: Utc::now().format("%Y-%m").to_string(), account_id: c.account.id.clone(), region: c.region.clone(), instance_id: iid.into(), name: name.into() };
+    patrol::update(|m| {
+        m.guard_stops.retain(|x| x.instance_id != g.instance_id);
+        m.guard_stops.push(g);
+    });
+    Ok(())
+}
+
+async fn run_egress_guard(st: &AppState) {
+    let (guard, accounts) = {
         let c = st.config.read().await;
-        (c.automation.egress.clone(), c.accounts.clone(), c.notify.clone())
+        (c.automation.egress.clone(), c.accounts.clone())
     };
     if !guard.enabled {
         return;
     }
     let month = Utc::now().format("%Y-%m").to_string();
+    patrol::update(|m| m.egress_alerted.retain(|k| k.starts_with(&month)));
+    // True only the first time this month, also across panel restarts.
+    let first = |what: &str| patrol::update(|m| m.egress_alerted.insert(format!("{}:{}", month, what)));
+    let restore = if guard.restore_next_month { "，下个月会自动开机" } else { "" };
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     for acc in accounts {
         let Ok(base) = OciClient::new(acc.clone()) else { continue };
@@ -413,38 +499,35 @@ async fn run_egress_guard(st: &AppState, alerted: &mut HashSet<String>) {
                 if it.bytes / GB < guard.instance_threshold_gb {
                     continue;
                 }
-                let key = format!("{}:{}", month, iid);
-                if !alerted.insert(key) {
+                if !first(iid) {
                     continue;
                 }
                 let mut detail = format!("实例 {} 本月出站 {:.1} GB，超过阈值 {} GB", name, it.bytes / GB, guard.instance_threshold_gb);
                 if guard.stop_instances {
-                    crate::api::mark_manual(st, iid).await;
-                    match compute::instance_action(&base.with_region(region), iid, "SOFTSTOP").await {
-                        Ok(_) => detail.push_str("，已自动关机"),
+                    match guard_stop(st, &base.with_region(region), iid, name).await {
+                        Ok(_) => detail.push_str(&format!("，已自动关机{}", restore)),
                         Err(e) => detail.push_str(&format!("，自动关机失败：{:#}", e)),
                     }
                 }
-                let _ = notify::send_notification(&ncfg, "出站流量超限 ⛔", &format!("{} ({})\n{}", acc.label(), region, detail)).await;
+                Msg::bad("出站流量超限 ⛔", format!("{} ({})\n{}", acc.label(), region, detail)).link("/monitoring/traffic").send().await;
                 emit(Event::new("egress_exceeded", &acc, region).instance(iid, name).detail(detail));
             }
         }
         // Per-account threshold
-        if total / GB >= guard.account_threshold_gb && alerted.insert(format!("{}:{}", month, acc.id)) {
+        if total / GB >= guard.account_threshold_gb && first(&acc.id) {
             let mut detail = format!("账号本月出站 {:.1} GB，超过阈值 {} GB", total / GB, guard.account_threshold_gb);
             if guard.stop_instances {
                 let mut stopped = 0;
                 for (region, it) in &items {
-                    if let Some(iid) = &it.instance_id {
-                        crate::api::mark_manual(st, iid).await;
-                        if compute::instance_action(&base.with_region(region), iid, "SOFTSTOP").await.is_ok() {
-                            stopped += 1;
-                        }
+                    if let Some(iid) = &it.instance_id
+                        && guard_stop(st, &base.with_region(region), iid, it.instance_name.as_deref().unwrap_or("")).await.is_ok()
+                    {
+                        stopped += 1;
                     }
                 }
-                detail.push_str(&format!("，已关停 {} 台实例", stopped));
+                detail.push_str(&format!("，已关停 {} 台实例{}", stopped, restore));
             }
-            let _ = notify::send_notification(&ncfg, "出站流量超限 ⛔", &format!("{}\n{}", acc.label(), detail)).await;
+            Msg::bad("出站流量超限 ⛔", format!("{}\n{}", acc.label(), detail)).link("/monitoring/traffic").send().await;
             emit(Event::new("egress_exceeded", &acc, &acc.region).detail(detail));
         }
     }

@@ -13,7 +13,7 @@ use axum::extract::{Path, Query, State};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 pub fn routes() -> Router<AppState> {
@@ -186,11 +186,10 @@ async fn start_agent_install(st: &AppState, id: &str, iid: &str, region: &Option
     ensure!(crate::agent::hub().online_for(&m.instance_id, &m.ip).await.is_none(), "这台机器的 Agent 已经在线了");
     let cands = logins::candidates(&*st.config.read().await, &inst, &r.login)?;
     ensure!(!cands.is_empty(), "密钥库里没有可用的私钥：请粘贴或上传这台机器的私钥，或者复制安装命令到机器上执行");
-    let notify = st.config.read().await.notify.clone();
     let params = json!({ "instance_id": m.instance_id, "instance_name": m.name, "ip": m.ip });
     let st2 = st.clone();
     st.tasks
-        .start_job("AGENT_INSTALL", format!("安装 Agent · {}", m.name), &acc, c.region.clone(), params, notify, move |ctx| async move {
+        .start_job("AGENT_INSTALL", format!("安装 Agent · {}", m.name), &acc, c.region.clone(), params, move |ctx| async move {
             ctx.log(format!("SSH 登录 {}…", m.ip)).await;
             let (ssh, l) = logins::connect(&st2, &m, cands).await?;
             ctx.log(format!("登录成功（用户 {}），这把密钥已绑定到这台机器", l.user)).await;
@@ -310,6 +309,7 @@ async fn reinstall(State(st): State<AppState>, Path((id, iid)): Path<(String, St
 
 async fn start_reinstall(st: &AppState, id: &str, iid: &str, region: &Option<String>, r: ReinstallReq) -> Result<TaskView> {
     let target = Target::parse(&r)?;
+    crate::lifecycle::ensure_free(st, iid).await?;
     let windows = matches!(target, Target::Windows { .. });
     let acc = find_account(st, id).await?;
     let c = client_in(st, id, region).await?;
@@ -334,7 +334,6 @@ async fn start_reinstall(st: &AppState, id: &str, iid: &str, region: &Option<Str
         _ => None,
     };
     let label = target.label();
-    let notify = st.config.read().await.notify.clone();
     let mut params = json!({ "instance_id": iid.to_string(), "instance_name": inst.display_name, "ip": ip, "os": label, "ssh_port": port, "windows": windows });
     if let Some((k, generated)) = &key {
         params["key_id"] = json!(k.id);
@@ -342,9 +341,10 @@ async fn start_reinstall(st: &AppState, id: &str, iid: &str, region: &Option<Str
         params["key_generated"] = json!(generated);
     }
     let st2 = st.clone();
+    let params2 = params.clone();
     let view = st
         .tasks
-        .start_job("REINSTALL", format!("重装 {} · {}", label, inst.display_name), &acc, c.region.clone(), params, notify, move |ctx| async move {
+        .start_job("REINSTALL", format!("重装 {} · {}", label, inst.display_name), &acc, c.region.clone(), params, move |ctx| async move {
             let hide = |s: &str| match &secret {
                 Some(p) => s.replace(p.as_str(), "******"),
                 None => s.to_string(),
@@ -357,6 +357,7 @@ async fn start_reinstall(st: &AppState, id: &str, iid: &str, region: &Option<Str
             })
             .await;
             let via = logins::reach(&ctx, &st2, &m, cands).await?;
+            crate::patrol::mark_manual(&m.instance_id);
             let started = std::time::Instant::now();
             let mut old_boot = None;
             match remote::run_via(&via, &script, Duration::from_secs(900)).await {
@@ -385,54 +386,79 @@ async fn start_reinstall(st: &AppState, id: &str, iid: &str, region: &Option<Str
                 ctx.log("镜像写入后用镜像自带的账号登录；镜像支持 cloud-init 时，所选密钥也可以登录。面板不再等待。").await;
                 return Ok(json!({ "ip": ip }));
             }
-            let ssh = key.as_ref().map(|(k, _)| Ssh { host: ip.clone(), port, user: Some("root".into()), private_key: k.private_key.clone() });
             let probe = match &target {
                 Target::Linux { distro, .. } => probe_script(&distro.ids, old_boot.as_deref()),
                 _ => String::new(),
             };
+            // From here on a panel restart can pick the task up again (resume_job).
+            let left = json!({ "installing": true, "probe": probe, "server": server });
+            ctx.set_result(left.clone()).await;
             tokio::time::sleep(Duration::from_secs(90)).await;
-            let rounds = if windows { 180 } else { 120 };
-            let mut up = false;
-            for i in 0..rounds {
-                up = match &ssh {
-                    Some(ssh) => new_system_up(ssh, &probe).await,
-                    None => port_open(&ip, port).await,
-                };
-                if up {
-                    break;
-                }
-                if i > 0 && i % 10 == 0 {
-                    ctx.log(format!("还在安装，已等待约 {} 分钟", (90 + i * 30) / 60)).await;
-                }
-                tokio::time::sleep(Duration::from_secs(30)).await;
-            }
-            ensure!(
-                up,
-                "等了 {} 分钟还连不上新系统（{}:{}）。可以用串口控制台查看进度；如果改了端口，请确认安全列表已放通",
-                rounds / 2,
-                ip,
-                port
-            );
-            if windows {
-                ctx.log(format!("Windows 已就绪：远程桌面连接 {}:{}，用户 Administrator", ip, port)).await;
-                return Ok(json!({ "ip": ip, "rdp_port": port, "user": "Administrator" }));
-            }
-            ctx.log(format!("新系统已就绪：ssh -p {} root@{}", port, ip)).await;
-            if let Some((k, _)) = &key {
-                let mut cfg = st2.config.write().await;
-                logins::bind(
-                    &mut cfg,
-                    InstanceLogin { instance_id: m.instance_id.clone(), account_id: m.account_id.clone(), key_id: k.id.clone(), user: "root".into(), port, verified_at: chrono::Utc::now().to_rfc3339() },
-                );
-                save(&st2, &cfg).await?;
-            }
-            if let (Some(server), Some(ssh)) = (server, &ssh) {
-                install_agent(&ctx, &st2, ssh, &server, &m).await?;
-            }
-            Ok(json!({ "ip": ip, "ssh_port": port, "user": "root", "key_id": key.map(|k| k.0.id) }))
+            await_new_system(&ctx, &st2, &m.account_id, &params2, &left).await
         })
         .await?;
     Ok(view)
+}
+
+/// After the reinstall script has run: wait for the new system, bind its login, install the agent.
+/// Works from the task's params and what was recorded in its result.
+async fn await_new_system(ctx: &TaskCtx, st: &AppState, account_id: &str, params: &Value, left: &Value) -> Result<Value> {
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let ip = text(params, "ip");
+    let port = params.get("ssh_port").and_then(Value::as_u64).unwrap_or(22) as u16;
+    let windows = params.get("windows").and_then(Value::as_bool).unwrap_or(false);
+    let (probe, server) = (text(left, "probe"), text(left, "server"));
+    let m = Machine { account_id: account_id.into(), instance_id: text(params, "instance_id"), name: text(params, "instance_name"), ip: ip.clone() };
+    let key = {
+        let id = text(params, "key_id");
+        st.config.read().await.ssh_keys.iter().find(|k| k.id == id).cloned()
+    };
+    ensure!(windows || key.is_some(), "密钥库里已经没有新系统的登录密钥了");
+    let ssh = key.as_ref().filter(|_| !windows).map(|k| Ssh { host: ip.clone(), port, user: Some("root".into()), private_key: k.private_key.clone() });
+    let rounds = if windows { 180 } else { 120 };
+    let mut up = false;
+    for i in 0..rounds {
+        up = match &ssh {
+            Some(ssh) => new_system_up(ssh, &probe).await,
+            None => port_open(&ip, port).await,
+        };
+        if up {
+            break;
+        }
+        if i > 0 && i % 10 == 0 {
+            ctx.log(format!("还在安装，已等待约 {} 分钟", (90 + i * 30) / 60)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+    ensure!(
+        up,
+        "等了 {} 分钟还连不上新系统（{}:{}）。可以用串口控制台查看进度；如果改了端口，请确认安全列表已放通",
+        rounds / 2,
+        ip,
+        port
+    );
+    let (Some(k), Some(ssh)) = (key, ssh) else {
+        ctx.log(format!("Windows 已就绪：远程桌面连接 {}:{}，用户 Administrator", ip, port)).await;
+        return Ok(json!({ "ip": ip, "rdp_port": port, "user": "Administrator" }));
+    };
+    {
+        let mut cfg = st.config.write().await;
+        logins::bind(
+            &mut cfg,
+            InstanceLogin { instance_id: m.instance_id.clone(), account_id: m.account_id.clone(), key_id: k.id.clone(), user: "root".into(), port, verified_at: chrono::Utc::now().to_rfc3339() },
+        );
+        save(st, &cfg).await?;
+    }
+    if !server.is_empty() {
+        install_agent(ctx, st, &ssh, &server, &m).await?;
+    }
+    ctx.log(format!("新系统已就绪：ssh -p {} root@{}", port, ip)).await;
+    Ok(json!({ "ip": ip, "ssh_port": port, "user": "root", "key_id": k.id }))
+}
+
+/// Continue a reinstall that was waiting for the new system when the panel went down.
+pub fn resume_job(st: AppState, acc: crate::config::AccountConfig, params: Value, left: Value) -> impl FnOnce(TaskCtx) -> crate::lifecycle::futures_boxed::BoxFut + Send + 'static {
+    move |ctx| Box::pin(async move { await_new_system(&ctx, &st, &acc.id, &params, &left).await })
 }
 
 #[cfg(test)]

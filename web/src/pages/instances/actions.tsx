@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Copy, Crosshair, ExternalLink, Globe, Link2, Play, Power, RotateCcw, RotateCw, Sliders, Square, Terminal, Trash2, Zap, ZapOff } from 'lucide-react'
-import { api, FleetInstance, ImageInfo, PublicIpInfo } from '../../api'
+import { api, FleetInstance, PublicIpInfo } from '../../api'
 import { copyText, errMsg } from '../../lib/hooks'
 import { navigate } from '../../lib/router'
 import { MenuItem } from '../../ui/Menu'
@@ -8,9 +8,9 @@ import { ConfirmDialog, Dialog } from '../../ui/overlay'
 import { Field } from '../../ui/bits'
 import { useToast } from '../../ui/toast'
 import { useExtraActions } from './actions2'
+import { ReimageDialog } from './ReimageDialog'
 import { useRemoteActions } from './RemoteActions'
 import { useApp } from '../../app/store'
-import { Select } from '../../ui/Select'
 
 export const instPath = (i: { account_id: string; id: string }) =>
   `/compute/instances/${encodeURIComponent(i.account_id)}/${encodeURIComponent(i.id)}`
@@ -34,10 +34,6 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
   const [mem, setMem] = useState(12)
 
   const [reinstall, setReinstall] = useState<FleetInstance | null>(null)
-  const [images, setImages] = useState<ImageInfo[]>([])
-  const [imageId, setImageId] = useState('')
-  const [disk, setDisk] = useState(50)
-  const [loadingImgs, setLoadingImgs] = useState(false)
 
   const [consoleFor, setConsoleFor] = useState<FleetInstance | null>(null)
   const [consoleKey, setConsoleKey] = useState('')
@@ -114,22 +110,7 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
     setResize(inst)
   }
 
-  const openReinstall = async (inst: FleetInstance) => {
-    setReinstall(inst)
-    setImages([])
-    setImageId('')
-    setDisk(50)
-    setLoadingImgs(true)
-    try {
-      const list = await api.listImages(inst.account_id, inst.shape, inst.region)
-      setImages(list)
-      if (list[0]) setImageId(list[0].id)
-    } catch (e) {
-      toast(errMsg(e), { isErr: true })
-    } finally {
-      setLoadingImgs(false)
-    }
-  }
+  const openReinstall = (inst: FleetInstance) => setReinstall(inst)
 
   const openConsole = (inst: FleetInstance) => {
     setConsoleCmd(null)
@@ -234,17 +215,6 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
     })
   }
 
-  const doReinstall = () => {
-    if (!reinstall || !imageId) return
-    const inst = reinstall
-    guard(inst, async () => {
-      const res = await api.reinstallOs(inst.account_id, inst.id, imageId, disk, inst.region)
-      toast(res.message || '重装任务已提交')
-      setReinstall(null)
-      window.setTimeout(() => onChanged(true), 2000)
-    })
-  }
-
   const doConsole = () => {
     if (!consoleFor) return
     if (!consoleKey.trim()) return toast('请先粘贴 SSH 公钥', { isErr: true })
@@ -259,8 +229,9 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
     if (!terminate) return
     const inst = terminate
     guard(inst, async () => {
-      await api.terminateInstance(inst.account_id, inst.id, preserve, inst.region)
-      toast(`已提交终止「${inst.display_name}」`)
+      const r = await api.terminateInstance(inst.account_id, inst.id, preserve, inst.region)
+      const cleaned = (r.cleaned ?? []).map((c) => c.replace(/^• /, ''))
+      toast(`已提交终止「${inst.display_name}」${cleaned.length ? `，并清理：${cleaned.join('；')}` : ''}`)
       setTerminate(null)
       window.setTimeout(() => onChanged(true), 1500)
     })
@@ -379,48 +350,7 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
         </div>
       </Dialog>
 
-      <Dialog
-        open={Boolean(reinstall)}
-        title="重装系统（保留公网 IP）"
-        description={reinstall?.display_name}
-        width={520}
-        onClose={() => setReinstall(null)}
-        footer={
-          <>
-            <button className="btn" onClick={() => setReinstall(null)}>
-              取消
-            </button>
-            <button className="btn btn-danger" onClick={doReinstall} disabled={!imageId || (reinstall ? isBusy(reinstall.id) : false)}>
-              重装系统
-            </button>
-          </>
-        }
-      >
-        <div className="space-y-4">
-          <Field label="目标镜像">
-            {loadingImgs ? (
-              <div className="h-8 animate-pulse rounded-md bg-surface-3" />
-            ) : (
-              <Select value={imageId} onChange={(e) => setImageId(e.target.value)} className="select">
-                {images.map((im) => (
-                  <option key={im.id} value={im.id}>
-                    {im.display_name}
-                  </option>
-                ))}
-              </Select>
-            )}
-          </Field>
-          <Field label="新引导卷大小 (GB)" hint="账号内全部引导卷合计 200 GB 以内免费">
-            <input type="number" min={50} max={200} value={disk} onChange={(e) => setDisk(Number(e.target.value))} className="input" />
-          </Field>
-          <ol className="list-decimal space-y-1 rounded-md bg-surface-2 py-2.5 pr-3 pl-8 text-[12px] text-ink-2">
-            <li>用新镜像创建引导卷</li>
-            <li>停止实例并替换引导卷</li>
-            <li>启动实例，公网 IP 保持不变</li>
-          </ol>
-          <p className="text-[12px] text-ink-3">旧引导卷会变成孤立卷，可在「存储 › 引导卷」清理以释放额度。</p>
-        </div>
-      </Dialog>
+      <ReimageDialog inst={reinstall} onClose={() => setReinstall(null)} />
 
       <Dialog
         open={Boolean(consoleFor)}
@@ -546,7 +476,7 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
         onClose={() => setTerminate(null)}
         onConfirm={doTerminate}
       >
-        <p className="text-ink-2">实例会被永久删除，无法恢复。</p>
+        <p className="text-ink-2">实例会被永久删除，无法恢复。面板里指向它的登录绑定、Agent 节点和任务一并清理，动态域名和工作流会暂停并提醒你改绑。</p>
         <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-md border border-line p-3">
           <input type="checkbox" checked={preserve} onChange={(e) => setPreserve(e.target.checked)} className="mt-0.5" />
           <span>

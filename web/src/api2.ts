@@ -1,4 +1,4 @@
-import { AgentMetrics, enc, post, put, req, rq, TaskView, withQ } from './api'
+import { AgentMetrics, enc, ImageInfo, post, put, req, rq, TaskView, withQ } from './api'
 
 const del = (): RequestInit => ({ method: 'DELETE' })
 const patch = (body: unknown): RequestInit => ({ method: 'PATCH', body: JSON.stringify(body) })
@@ -126,6 +126,7 @@ export interface EgressGuard {
   account_threshold_gb: number
   instance_threshold_gb: number
   stop_instances: boolean
+  restore_next_month: boolean
 }
 
 export interface BucketInfo {
@@ -259,7 +260,7 @@ export interface InstanceRef {
 }
 export type WfTrigger =
   | { type: 'schedule'; every_min: number; daily_at: string }
-  | { type: 'instance_stopped' | 'egress_exceeded' | 'grab_succeeded' | 'ip_changed' | 'account_failed' }
+  | { type: 'instance_stopped' | 'egress_exceeded' | 'grab_succeeded' | 'ip_changed' | 'account_failed' | 'agent_offline' | 'machine_ready' }
 export type WfAction =
   | { type: 'notify'; title: string; message: string }
   | { type: 'power'; action: string; target?: InstanceRef | null }
@@ -378,6 +379,18 @@ export const api2 = {
   unbindLogin: (id: string, iid: string) => req(`/accounts/${id}/instances/${iid}/login`, del()),
   injectKey: (id: string, iid: string, region: string, p: { helper_id: string; login?: LoginReq; install_agent: boolean; server_url: string; confirm: string }) =>
     req<TaskView>(withQ(`/accounts/${id}/instances/${iid}/key-inject`, rq(region)), post(p)),
+
+  // follow a machine until it can be used; swap its system disk
+  onboard: (id: string, iid: string, region: string, p: { install_agent: boolean; server_url?: string }) =>
+    req<TaskView>(withQ(`/accounts/${id}/instances/${iid}/onboard`, rq(region)), post(p)),
+  reimageOptions: (id: string, iid: string, region: string) =>
+    req<{ os: string; version: string; images: ImageInfo[]; custom?: CustomImageInfo[] }>(withQ(`/accounts/${id}/instances/${iid}/reimage`, rq(region))),
+  reimage: (
+    id: string,
+    iid: string,
+    region: string,
+    p: { source: 'image' | 'backup' | 'volume'; source_id: string; source_name: string; boot_volume_gb?: number; drop_old: boolean; install_agent: boolean; server_url: string },
+  ) => req<TaskView>(withQ(`/accounts/${id}/instances/${iid}/reimage`, rq(region)), post(p)),
 
   // install agent / reinstall OS on an existing instance (background tasks)
   installAgentOn: (id: string, iid: string, region: string, p: { server_url: string } & LoginReq) =>

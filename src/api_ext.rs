@@ -1,6 +1,6 @@
 //! Phase-2 endpoints: block storage, backups, images, monitoring, object storage,
 //! VNIC / secondary IP / IPv6 / NSG, rescue, DDNS, workflows, snapshot policies.
-use crate::api::{ApiError, ApiResult, AppState, RegionQ, client_in, find_account, mark_manual, save};
+use crate::api::{ApiError, ApiResult, AppState, RegionQ, client_in, find_account, save};
 use crate::automation;
 use crate::config::{DdnsRecord, DnsProvider, EgressGuard, SnapshotPolicy, Workflow};
 use crate::oci::{OciClient, blockstore, monitoring, objectstore, vnic};
@@ -229,6 +229,8 @@ struct CreateImageReq {
 
 async fn create_image(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>, Json(r): Json<CreateImageReq>) -> ApiResult<Value> {
     let c = client_in(&st, &id, &q.region).await?;
+    crate::lifecycle::ensure_free(&st, &r.instance_id).await?;
+    crate::patrol::mark_manual(&r.instance_id); // Oracle stops the machine for a while
     Ok(Json(blockstore::create_image_from_instance(&c, &r.instance_id, r.display_name.trim()).await?))
 }
 
@@ -663,9 +665,7 @@ struct RescueReq {
 
 async fn start_rescue(State(st): State<AppState>, Json(r): Json<RescueReq>) -> ApiResult<TaskView> {
     let acc = find_account(&st, &r.account_id).await?;
-    mark_manual(&st, &r.params.instance_id).await;
-    let notify_cfg = st.config.read().await.notify.clone();
-    Ok(Json(st.tasks.start_rescue(acc, r.region, notify_cfg, r.params).await?))
+    Ok(Json(st.tasks.start_rescue(acc, r.region, r.params).await?))
 }
 
 // ============================================================ snapshot policies

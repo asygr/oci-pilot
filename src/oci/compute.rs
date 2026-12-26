@@ -273,123 +273,6 @@ pub async fn create_console_connection(
         .await
 }
 
-/// Reinstall OS while preserving the instance OCID and its public IP:
-/// Creates a new boot volume from image -> stops instance -> swaps boot volume -> starts instance.
-pub async fn reinstall_instance_os(
-    client: OciClient,
-    instance_id: String,
-    image_id: String,
-    boot_volume_gb: i64,
-) -> Result<Value> {
-    let host = client.iaas_host();
-    let comp = client.compartment_id().to_string();
-
-    let inst = client
-        .get(&host, &format!("/20160918/instances/{}", instance_id))
-        .await?;
-    let ad = inst
-        .get("availabilityDomain")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("Missing availabilityDomain"))?
-        .to_string();
-    let disp = inst
-        .get("displayName")
-        .and_then(Value::as_str)
-        .unwrap_or("instance")
-        .to_string();
-
-    // Create replacement boot volume from image
-    let new_bv = client
-        .post(
-            &host,
-            "/20160918/bootVolumes",
-            Some(&json!({
-                "availabilityDomain": ad,
-                "compartmentId": comp,
-                "displayName": format!("{}-reinstall", disp),
-                "sizeInGBs": boot_volume_gb.max(50),
-                "sourceDetails": {
-                    "type": "image",
-                    "id": image_id
-                }
-            })),
-        )
-        .await?;
-    let new_bv_id = new_bv["id"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing new bootVolume id"))?
-        .to_string();
-
-    // Run stop -> detach -> attach -> start in background so HTTP request returns immediately
-    let new_bv_clone = new_bv_id.clone();
-    tokio::spawn(async move {
-        let _ = instance_action(&client, &instance_id, "STOP").await;
-        // Wait up to 3 minutes for STOPPED + new boot volume AVAILABLE
-        for _ in 0..36 {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            let state = client
-                .get(&host, &format!("/20160918/instances/{}", instance_id))
-                .await
-                .ok()
-                .and_then(|v| v.get("lifecycleState").and_then(Value::as_str).map(String::from))
-                .unwrap_or_default();
-            let bv_state = client
-                .get(&host, &format!("/20160918/bootVolumes/{}", new_bv_clone))
-                .await
-                .ok()
-                .and_then(|v| v.get("lifecycleState").and_then(Value::as_str).map(String::from))
-                .unwrap_or_default();
-            if state == "STOPPED" && bv_state == "AVAILABLE" {
-                break;
-            }
-        }
-
-        // Detach existing boot volume attachment
-        if let Ok(atts) = client
-            .get(
-                &host,
-                &format!(
-                    "/20160918/bootVolumeAttachments?availabilityDomain={}&compartmentId={}&instanceId={}",
-                    ad, comp, instance_id
-                ),
-            )
-            .await
-            && let Some(att_id) = atts
-                .as_array()
-                .and_then(|a| {
-                    a.iter()
-                        .find(|x| x.get("lifecycleState").and_then(Value::as_str) == Some("ATTACHED"))
-                })
-                .and_then(|x| x.get("id").and_then(Value::as_str))
-            {
-                let _ = client
-                    .delete(&host, &format!("/20160918/bootVolumeAttachments/{}", att_id))
-                    .await;
-                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
-            }
-
-        // Attach new boot volume & start
-        let _ = client
-            .post(
-                &host,
-                "/20160918/bootVolumeAttachments",
-                Some(&json!({
-                    "bootVolumeId": new_bv_clone,
-                    "instanceId": instance_id
-                })),
-            )
-            .await;
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        let _ = instance_action(&client, &instance_id, "START").await;
-    });
-
-    Ok(json!({
-        "status": "REINSTALLING",
-        "newBootVolumeId": new_bv_id,
-        "message": "已创建新系统引导卷，后台正在执行关机 → 更换引导卷 → 开机（保留原公网 IP）"
-    }))
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateInstanceReq {
     pub display_name: String,
@@ -415,6 +298,11 @@ pub struct CreateInstanceReq {
     pub cloud_init_script: Option<String>,
     #[serde(default = "d_true")]
     pub assign_public_ip: bool,
+    /// Install the monitoring agent on first boot; needs a public panel URL.
+    #[serde(default)]
+    pub install_agent: bool,
+    #[serde(default)]
+    pub server_url: Option<String>,
 }
 fn d_bv() -> i64 {
     50

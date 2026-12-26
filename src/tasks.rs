@@ -1,6 +1,6 @@
-//! Generic persisted background tasks (currently: CIDR-targeted public IP hunting).
-use crate::config::{AccountConfig, NotifyConfig};
-use crate::notify;
+//! Generic persisted background tasks: IP hunting, rescue mode, and one-off jobs with a log.
+use crate::config::AccountConfig;
+use crate::notify::Msg;
 use crate::oci::{OciClient, blockstore, compute, network, publicip};
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -17,7 +17,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskView {
     pub id: String,
-    pub kind: String, // "IP_HUNT"
+    /// IP_HUNT | RESCUE | RESCUE_EXIT | RESCUE_KEY | AGENT_INSTALL | REINSTALL | REIMAGE | ONBOARD
+    pub kind: String,
     pub title: String,
     pub account_id: String,
     pub account_name: String,
@@ -146,36 +147,55 @@ impl TaskManager {
         Ok(())
     }
 
-    /// Restart every task that was RUNNING when the process stopped.
-    pub async fn resume_all(&self, accounts: &[AccountConfig], notify_cfg: &NotifyConfig) {
-        let running: Vec<TaskView> = self
-            .tasks
-            .read()
-            .await
-            .values()
-            .filter(|e| e.view.status == "RUNNING")
-            .map(|e| e.view.clone())
-            .collect();
+    /// Pick up every task that was RUNNING when the process stopped. Those that cannot be continued
+    /// are closed, and the user hears about it: a machine may be waiting half-way.
+    pub async fn resume_all(&self, st: &crate::api::AppState) {
+        let accounts = st.config.read().await.accounts.clone();
+        let running: Vec<TaskView> = self.tasks.read().await.values().filter(|e| e.view.status == "RUNNING").map(|e| e.view.clone()).collect();
         for v in running {
             let acc = accounts.iter().find(|a| a.id == v.account_id).cloned();
+            let note = "服务重启，任务自动恢复";
             match (v.kind.as_str(), acc) {
                 ("IP_HUNT", Some(acc)) => {
-                    self.update(&v.id, |t| push_log(t, "服务重启，任务自动恢复")).await;
-                    self.spawn_hunt_loop(v.id.clone(), acc, v.region.clone(), notify_cfg.clone());
+                    self.update(&v.id, |t| push_log(t, note)).await;
+                    self.spawn_hunt_loop(v.id.clone(), acc, v.region.clone());
+                }
+                ("ONBOARD", Some(acc)) if serde_json::from_value::<crate::lifecycle::Onboard>(v.params.clone()).is_ok() => {
+                    let Ok(p) = serde_json::from_value(v.params.clone()) else { continue };
+                    self.update(&v.id, |t| push_log(t, note)).await;
+                    self.run_job(&v.id, crate::lifecycle::onboard_job(st.clone(), acc, v.region.clone(), p)).await;
+                }
+                ("REIMAGE", Some(acc)) if serde_json::from_value::<crate::lifecycle::Reimage>(v.params.clone()).is_ok() => {
+                    let Ok(p) = serde_json::from_value(v.params.clone()) else { continue };
+                    self.update(&v.id, |t| push_log(t, note)).await;
+                    self.run_job(&v.id, crate::lifecycle::reimage_job(st.clone(), acc, v.region.clone(), p)).await;
+                }
+                ("REINSTALL", Some(acc)) if v.result.get("installing").is_some() => {
+                    self.update(&v.id, |t| push_log(t, note)).await;
+                    self.run_job(&v.id, crate::reinstall::resume_job(st.clone(), acc, v.params.clone(), v.result.clone())).await;
                 }
                 _ => {
+                    let disk_out = v.kind.starts_with("RESCUE") && v.result.get("boot_volume_id").is_some();
+                    let why = if disk_out {
+                        "面板重启打断了任务，系统盘可能还挂在救援机上：请点「结束救援」装回去"
+                    } else {
+                        "面板重启打断了任务，请重新发起"
+                    };
                     self.update(&v.id, |t| {
                         t.status = "FAILED".into();
-                        push_log(t, "服务重启后无法恢复（账号已删除或任务类型未知）");
+                        t.last_error = Some(why.into());
+                        t.finished_at = Some(Utc::now().to_rfc3339());
+                        push_log(t, why);
                     })
                     .await;
+                    Msg::bad(format!("{} 被中断", v.title), why).link(task_link(&v.id)).send().await;
                 }
             }
         }
         self.persist().await;
     }
 
-    pub async fn start_hunt(&self, acc: AccountConfig, region: String, notify_cfg: NotifyConfig, p: HuntParams) -> Result<TaskView> {
+    pub async fn start_hunt(&self, acc: AccountConfig, region: String, p: HuntParams) -> Result<TaskView> {
         anyhow::ensure!(!p.cidrs.is_empty(), "至少填写一个目标网段");
         for c in &p.cidrs {
             let net = c.split('/').next().unwrap_or("");
@@ -206,18 +226,18 @@ impl TaskManager {
         };
         push_log(&mut view, format!("目标网段：{}；最多 {} 次，间隔 {} 秒", p.cidrs.join(", "), p.max_attempts, p.interval_sec));
         self.tasks.write().await.insert(id.clone(), Entry { view: view.clone(), handle: None });
-        self.spawn_hunt_loop(id, acc, region, notify_cfg);
+        self.spawn_hunt_loop(id, acc, region);
         self.persist().await;
         Ok(view)
     }
 
-    fn spawn_hunt_loop(&self, id: String, acc: AccountConfig, region: String, notify_cfg: NotifyConfig) {
+    fn spawn_hunt_loop(&self, id: String, acc: AccountConfig, region: String) {
         let me = self.clone();
         let id2 = id.clone();
         let handle = tokio::spawn(async move {
             let Some(view) = me.get(&id2).await else { return };
             let Ok(p) = serde_json::from_value::<HuntParams>(view.params.clone()) else { return };
-            let client = match OciClient::new(acc.clone()) {
+            let base = match OciClient::new(acc.clone()) {
                 Ok(c) => c.with_region(&region),
                 Err(e) => {
                     me.update(&id2, |t| {
@@ -226,6 +246,7 @@ impl TaskManager {
                     })
                     .await;
                     me.persist().await;
+                    Msg::bad(format!("刷 IP 任务没能启动：{}", p.instance_name), format!("{:#}", e)).link(task_link(&id2)).send().await;
                     return;
                 }
             };
@@ -236,6 +257,7 @@ impl TaskManager {
                     return;
                 }
                 attempts += 1;
+                let client = crate::lifecycle::fresh(&base).await;
                 match network::change_public_ip(&client, &p.instance_id).await {
                     Ok(r) => {
                         consecutive_err = 0;
@@ -255,18 +277,13 @@ impl TaskManager {
                             })
                             .await;
                             me.persist().await;
-                            crate::automation::kick_ddns();
-                            crate::automation::emit(
-                                crate::automation::Event::new("ip_changed", &acc, &region)
-                                    .instance(&p.instance_id, &p.instance_name)
-                                    .ip(Some(r.new_ip.clone()))
-                                    .detail(format!("刷 IP 命中 {}", c)),
-                            );
-                            let _ = notify::send_notification(
-                                &notify_cfg,
+                            crate::lifecycle::ip_changed(&client, &p.instance_id, Some(&p.instance_name), r.old_ip.as_deref(), Some(&r.new_ip), &format!("刷 IP 命中 {}", c), true, false).await;
+                            Msg::good(
                                 "刷 IP 命中 🎯",
-                                &format!("账号: {} ({})\n实例: {}\n新 IP: `{}`\n命中网段: {}\n尝试次数: {}", acc.label(), region, p.instance_name, r.new_ip, c, attempts),
+                                format!("账号: {} ({})\n实例: {}\n新 IP: `{}`\n命中网段: {}\n尝试次数: {}", acc.label(), region, p.instance_name, r.new_ip, c, attempts),
                             )
+                            .link(task_link(&id2))
+                            .send()
                             .await;
                             return;
                         }
@@ -289,6 +306,8 @@ impl TaskManager {
                             })
                             .await;
                             me.persist().await;
+                            crate::automation::kick_ddns();
+                            Msg::bad(format!("刷 IP 失败：{}", p.instance_name), format!("连续 5 次出错，任务已停止。最后的错误：{}", msg)).link(task_link(&id2)).send().await;
                             return;
                         }
                     }
@@ -306,7 +325,16 @@ impl TaskManager {
             })
             .await;
             me.persist().await;
-            let _ = notify::send_notification(&notify_cfg, "刷 IP 未命中", &format!("实例 {} 已尝试 {} 次仍未命中目标网段", p.instance_name, p.max_attempts)).await;
+            // The address did change on the way: DNS has to follow the one it ended up with.
+            let last = me.get(&id2).await.and_then(|t| t.result.get("ip").and_then(Value::as_str).map(String::from));
+            crate::lifecycle::ip_changed(&base, &p.instance_id, Some(&p.instance_name), None, last.as_deref(), "刷 IP 结束（未命中）", true, false).await;
+            Msg::warn(
+                "刷 IP 未命中",
+                format!("实例 {} 已尝试 {} 次仍未命中目标网段，当前 IP：{}", p.instance_name, p.max_attempts, last.as_deref().unwrap_or("无")),
+            )
+            .link(task_link(&id2))
+            .send()
+            .await;
         });
         let me = self.clone();
         tokio::spawn(async move {
@@ -318,14 +346,17 @@ impl TaskManager {
 
     /// Rescue mode: move the boot volume of a (broken) instance onto a helper instance
     /// as a data disk ("enter"), or put it back and boot the instance ("exit").
-    pub async fn start_rescue(&self, acc: AccountConfig, region: String, notify_cfg: NotifyConfig, p: RescueParams) -> Result<TaskView> {
+    pub async fn start_rescue(&self, acc: AccountConfig, region: String, p: RescueParams) -> Result<TaskView> {
         anyhow::ensure!(p.mode == "enter" || p.mode == "exit", "mode 只能是 enter / exit");
         if p.mode == "enter" {
             anyhow::ensure!(p.helper_id != p.instance_id, "救援机不能是故障实例本身");
         } else {
             anyhow::ensure!(p.boot_volume_id.is_some() && p.attachment_id.is_some(), "缺少救援记录（引导卷 / 挂载 ID）");
         }
-        anyhow::ensure!(!self.rescue_running(&p.instance_id).await, "这台实例已有正在进行的救援任务");
+        match self.machine_task(&p.instance_id).await {
+            Some(t) if p.mode == "enter" || t != RESCUE_OPEN => anyhow::bail!("这台机器正在进行「{}」，请等它结束再操作", t),
+            _ => {}
+        }
         let id = Uuid::new_v4().to_string();
         let view = TaskView {
             id: id.clone(),
@@ -349,6 +380,7 @@ impl TaskManager {
         let me = self.clone();
         let id2 = id.clone();
         let handle = tokio::spawn(async move {
+            crate::patrol::mark_manual(&p.instance_id);
             let res = async {
                 let c = OciClient::new(acc.clone())?.with_region(&region);
                 if p.mode == "enter" {
@@ -358,31 +390,11 @@ impl TaskManager {
                 }
             }
             .await;
-            let ok = res.is_ok();
-            me.update(&id2, |t| {
-                t.finished_at = Some(Utc::now().to_rfc3339());
-                match res {
-                    Ok(v) => {
-                        t.status = "SUCCEEDED".into();
-                        t.result = v;
-                    }
-                    Err(e) => {
-                        t.status = "FAILED".into();
-                        t.last_error = Some(format!("{:#}", e));
-                        push_log(t, format!("❌ {:#}", e));
-                    }
-                }
-            })
-            .await;
-            me.persist().await;
-            if let Some(v) = me.get(&id2).await {
-                let _ = notify::send_notification(
-                    &notify_cfg,
-                    if ok { "救援任务完成" } else { "救援任务失败" },
-                    &format!("{}\n{}", v.title, v.logs.last().cloned().unwrap_or_default()),
-                )
-                .await;
+            if res.is_ok() && p.mode == "exit" {
+                crate::patrol::mark_manual(&p.instance_id);
+                me.mark_restored(&p.instance_id).await;
             }
+            me.finish(&id2, res).await;
         });
         if let Some(e) = self.tasks.write().await.get_mut(&id) {
             e.handle = Some(handle);
@@ -390,10 +402,9 @@ impl TaskManager {
         Ok(view)
     }
 
-    /// Run a one-off job (no resume after a restart) as a task with logs, e.g. installing an
-    /// agent or reinstalling an OS. Refuses a second RUNNING job of the same kind on the same instance.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn start_job<F, Fut>(&self, kind: &str, title: String, acc: &AccountConfig, region: String, params: Value, notify_cfg: NotifyConfig, f: F) -> Result<TaskView>
+    /// Run a one-off job as a task with logs, e.g. installing an agent or reinstalling an OS.
+    /// Refuses a second RUNNING job of the same kind on the same instance.
+    pub async fn start_job<F, Fut>(&self, kind: &str, title: String, acc: &AccountConfig, region: String, params: Value, f: F) -> Result<TaskView>
     where
         F: FnOnce(TaskCtx) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<Value>> + Send + 'static,
@@ -423,40 +434,51 @@ impl TaskManager {
         };
         self.tasks.write().await.insert(id.clone(), Entry { view: view.clone(), handle: None });
         self.persist().await;
+        self.run_job(&id, f).await;
+        Ok(view)
+    }
+
+    /// The working part of a job whose task already exists (new, or resumed after a restart).
+    async fn run_job<F, Fut>(&self, id: &str, f: F)
+    where
+        F: FnOnce(TaskCtx) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Value>> + Send + 'static,
+    {
         let me = self.clone();
-        let id2 = id.clone();
+        let id2 = id.to_string();
         let handle = tokio::spawn(async move {
             let res = f(TaskCtx { mgr: me.clone(), id: id2.clone() }).await;
-            let ok = res.is_ok();
-            me.update(&id2, |t| {
-                t.finished_at = Some(Utc::now().to_rfc3339());
-                match res {
-                    Ok(v) => {
-                        t.status = "SUCCEEDED".into();
-                        t.result = v;
-                    }
-                    Err(e) => {
-                        t.status = "FAILED".into();
-                        t.last_error = Some(format!("{:#}", e));
-                        push_log(t, format!("❌ {:#}", e));
-                    }
-                }
-            })
-            .await;
-            me.persist().await;
-            if let Some(v) = me.get(&id2).await {
-                let _ = notify::send_notification(
-                    &notify_cfg,
-                    &format!("{}{}", v.title, if ok { " 完成" } else { " 失败" }),
-                    &v.logs.last().cloned().unwrap_or_default(),
-                )
-                .await;
-            }
+            me.finish(&id2, res).await;
         });
-        if let Some(e) = self.tasks.write().await.get_mut(&id) {
+        if let Some(e) = self.tasks.write().await.get_mut(id) {
             e.handle = Some(handle);
         }
-        Ok(view)
+    }
+
+    /// Close a job and say how it went. What it recorded so far survives a failure.
+    async fn finish(&self, id: &str, res: Result<Value>) {
+        let ok = res.is_ok();
+        self.update(id, |t| {
+            t.finished_at = Some(Utc::now().to_rfc3339());
+            match res {
+                Ok(v) => {
+                    t.status = "SUCCEEDED".into();
+                    t.result = v;
+                }
+                Err(e) => {
+                    t.status = "FAILED".into();
+                    t.last_error = Some(format!("{:#}", e));
+                    push_log(t, format!("❌ {:#}", e));
+                }
+            }
+        })
+        .await;
+        self.persist().await;
+        let Some(v) = self.get(id).await else { return };
+        // "[12-26 08:00:00] text" -> "text"
+        let last = v.logs.last().map(|l| l.split_once("] ").map(|x| x.1).unwrap_or(l).to_string()).unwrap_or_default();
+        let msg = if ok { Msg::good(format!("{} 完成", v.title), last) } else { Msg::bad(format!("{} 失败", v.title), last) };
+        msg.link(task_link(id)).send().await;
     }
 
     async fn log(&self, id: &str, msg: impl Into<String>) {
@@ -472,12 +494,49 @@ pub struct TaskCtx {
     id: String,
 }
 
+pub fn task_link(id: &str) -> String {
+    format!("/compute/tasks?view={}", id)
+}
+
+/// What `machine_task` answers for a machine whose boot volume is out for repair.
+pub const RESCUE_OPEN: &str = "救援模式";
+
+fn on(t: &TaskView, instance_id: &str) -> bool {
+    t.params.get("instance_id").and_then(Value::as_str) == Some(instance_id)
+}
+
+/// Did this task leave the boot volume off its instance?
+fn left_open(all: &[TaskView], t: &TaskView) -> bool {
+    matches!(t.kind.as_str(), "RESCUE" | "RESCUE_KEY")
+        && t.status != "RUNNING"
+        && t.result.get("boot_volume_id").and_then(Value::as_str).is_some_and(|v| !v.is_empty())
+        && t.result.get("restored").is_none()
+        && !all.iter().any(|x| x.kind == "RESCUE_EXIT" && x.status == "SUCCEEDED" && x.started_at > t.started_at && x.params.get("instance_id") == t.params.get("instance_id"))
+}
+
 impl TaskManager {
-    /// Is the boot volume of this instance being moved around right now?
-    pub async fn rescue_running(&self, instance_id: &str) -> bool {
-        self.tasks.read().await.values().any(|e| {
-            e.view.status == "RUNNING" && e.view.kind.starts_with("RESCUE") && e.view.params.get("instance_id").and_then(Value::as_str) == Some(instance_id)
-        })
+    /// The task that has this machine down or its disk apart right now, if any.
+    pub async fn machine_task(&self, instance_id: &str) -> Option<String> {
+        let all = self.list().await;
+        let busy = |t: &&TaskView| t.status == "RUNNING" && on(t, instance_id) && (t.kind.starts_with("RESCUE") || matches!(t.kind.as_str(), "REIMAGE" | "REINSTALL"));
+        if let Some(t) = all.iter().find(busy) {
+            return Some(t.title.clone());
+        }
+        all.iter().any(|t| on(t, instance_id) && left_open(&all, t)).then(|| RESCUE_OPEN.into())
+    }
+
+    /// Rescues nobody has ended yet.
+    pub async fn open_rescues(&self) -> Vec<TaskView> {
+        let all = self.list().await;
+        all.iter().filter(|t| left_open(&all, t)).cloned().collect()
+    }
+
+    /// The boot volume is back: whatever took it off is settled.
+    pub(crate) async fn mark_restored(&self, instance_id: &str) {
+        for e in self.tasks.write().await.values_mut().filter(|e| on(&e.view, instance_id) && e.view.result.get("boot_volume_id").is_some()) {
+            e.view.result["restored"] = json!(true);
+        }
+        self.persist().await;
     }
 
     /// Recorded as soon as it is known, so 「结束救援」 can put the disk back even if the task
@@ -515,6 +574,19 @@ impl TaskCtx {
     pub async fn log(&self, msg: impl Into<String>) {
         self.mgr.log(&self.id, msg).await;
     }
+
+    /// Progress the task can be resumed from.
+    pub async fn result(&self) -> Value {
+        self.mgr.get(&self.id).await.map(|t| t.result).unwrap_or_default()
+    }
+
+    pub async fn set_result(&self, v: Value) {
+        self.mgr.set_result(&self.id, v).await;
+    }
+
+    pub async fn stop_machine(&self, c: &OciClient, instance_id: &str, name: &str) -> Result<()> {
+        stop_and_wait(&self.mgr, &self.id, c, instance_id, name).await
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -535,7 +607,7 @@ pub struct RescueParams {
     pub attachment_id: Option<String>,
 }
 
-async fn wait_for<F, Fut>(what: &str, timeout_s: u64, mut check: F) -> Result<()>
+pub(crate) async fn wait_for<F, Fut>(what: &str, timeout_s: u64, mut check: F) -> Result<()>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<bool>>,
@@ -638,4 +710,33 @@ async fn rescue_exit(me: &TaskManager, id: &str, c: &OciClient, p: &RescueParams
     compute::instance_action(c, &p.instance_id, "START").await?;
     me.log(id, "✅ 已发送开机指令，救援结束").await;
     Ok(serde_json::json!({ "done": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(kind: &str, status: &str, at: &str, result: Value) -> TaskView {
+        serde_json::from_value(json!({
+            "id": at, "kind": kind, "title": kind, "account_id": "a", "account_name": "a", "region": "r", "status": status, "attempts": 0,
+            "started_at": at, "params": { "instance_id": "i" }, "result": result
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_rescue_stays_open_until_the_disk_is_back() {
+        let enter = t("RESCUE", "SUCCEEDED", "1", json!({ "boot_volume_id": "v" }));
+        assert!(left_open(std::slice::from_ref(&enter), &enter));
+        // an attempt to end it that failed changes nothing
+        let failed = [enter.clone(), t("RESCUE_EXIT", "FAILED", "2", Value::Null)];
+        assert!(left_open(&failed, &enter));
+        let done = [enter.clone(), t("RESCUE_EXIT", "SUCCEEDED", "3", json!({ "done": true }))];
+        assert!(!left_open(&done, &enter));
+        // stopped before the disk was touched / put back by the task itself
+        let early = t("RESCUE", "FAILED", "1", Value::Null);
+        assert!(!left_open(std::slice::from_ref(&early), &early));
+        let own = t("RESCUE_KEY", "FAILED", "1", json!({ "boot_volume_id": "v", "restored": true }));
+        assert!(!left_open(std::slice::from_ref(&own), &own));
+    }
 }

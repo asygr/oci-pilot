@@ -5,7 +5,7 @@ import { useCrumb } from '../../app/Shell'
 import { useApp } from '../../app/store'
 import { fmtTime, shortAd } from '../../lib/format'
 import { errMsg, useAsync } from '../../lib/hooks'
-import { href, navigate } from '../../lib/router'
+import { href, navigate, setQuery, useRoute } from '../../lib/router'
 import { Badge, Copyable, EmptyState, ErrorBanner, KV, Meter, Section, StateBadge, Tabs } from '../../ui/bits'
 import { Menu } from '../../ui/Menu'
 import { ConfirmDialog } from '../../ui/overlay'
@@ -22,6 +22,7 @@ export function AccountDetail({ accountId }: { accountId: string }) {
   const [tab, setTab] = useState<Tab>('overview')
   const [grab, setGrab] = useState(false)
   const [editing, setEditing] = useState(false)
+  const rekey = useRoute().query.get('edit') === 'key'
   const [remove, setRemove] = useState(false)
   const [delKey, setDelKey] = useState<ApiKeyInfo | null>(null)
   const [probing, setProbing] = useState(false)
@@ -471,7 +472,7 @@ export function AccountDetail({ accountId }: { accountId: string }) {
         </div>
       )}
 
-      <EditAccountDrawer account={editing ? acc : null} onClose={() => setEditing(false)} />
+      <EditAccountDrawer account={editing || rekey ? acc : null} rekey={rekey} onClose={() => (setEditing(false), rekey && setQuery({ edit: null }))} />
       <CreateGrabDrawer open={grab} initialIds={[accountId]} onClose={() => setGrab(false)} onCreated={() => navigate('/compute/grabber')} />
       <ConfirmDialog
         open={remove}

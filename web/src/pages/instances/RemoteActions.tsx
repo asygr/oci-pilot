@@ -4,6 +4,7 @@ import { api, FleetInstance, SshKeyInfo } from '../../api'
 import { api2 } from '../../api2'
 import { shortAd } from '../../lib/format'
 import { asArray, errMsg } from '../../lib/hooks'
+import { LOCAL_ORIGIN, PANEL_URL } from '../../lib/panel'
 import { href, navigate } from '../../lib/router'
 import { MenuItem } from '../../ui/Menu'
 import { Field } from '../../ui/bits'
@@ -14,8 +15,6 @@ import { useAccountInstances } from '../network/ReservedIpsPage'
 import { ACCESS_LABEL, InstallCommand, LoginFields, loginIncomplete, loginPayload, LoginValue, NO_LOGIN, useAccess } from './access'
 // Same file the backend validates against (src/reinstall.rs).
 import catalog from '../../../../src/reinstall_systems.json'
-
-export const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(window.location.origin)
 
 type Distro = { key: string; name: string; versions: string[]; default: string; agent: boolean }
 const LINUX: Distro[] = catalog.linux
@@ -107,7 +106,7 @@ export function useRemoteActions() {
     ]
   }
 
-  const server_url = window.location.origin + window.location.pathname.replace(/\/$/, '')
+  const server_url = PANEL_URL
   const distro = LINUX.find((d) => d.key === os)
   const windows = os === 'windows'
   const agentOk = Boolean(distro?.agent)

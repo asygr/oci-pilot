@@ -3,13 +3,13 @@ import { CheckCircle2, ChevronDown, ChevronRight, Rocket, Sparkles } from 'lucid
 import { api, GrabJobView, GrabMode, GrabSpec } from '../../api'
 import { useApp } from '../../app/store'
 import { errMsg } from '../../lib/hooks'
+import { LOCAL_ORIGIN, PANEL_URL } from '../../lib/panel'
+import { AgentCheckbox } from '../../ui/AgentCheckbox'
 import { Field, SearchInput } from '../../ui/bits'
 import { Drawer } from '../../ui/overlay'
 import { useToast } from '../../ui/toast'
 import { Select } from '../../ui/Select'
 import { choiceIncomplete, choicePayload, NO_CHOICE, SshKeySelect, useKeyExport, useSshKeys } from '../../ui/SshKeySelect'
-
-const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(window.location.origin)
 
 const PRESETS = [
   { id: 'a1-1', label: 'ARM 1C / 6G', shape: 'VM.Standard.A1.Flex', ocpus: 1, mem: 6 },
@@ -140,6 +140,7 @@ export function CreateGrabDrawer({
     setBusy(true)
     try {
       const keysBefore = new Set((await api.listSshKeys()).map((k) => k.id))
+      const agentReq = { install_agent: autoAgent && !LOCAL_ORIGIN, server_url: PANEL_URL }
       const base = {
         display_name: name,
         shape,
@@ -158,31 +159,9 @@ export function CreateGrabDrawer({
         mode,
         ...(resize ? { target_ocpus: tOcpus, target_memory_in_gbs: tMem, resize_step: step } : {}),
         depends_on_job_id: ids.length === 1 && dependsOn ? dependsOn : undefined,
+        ...agentReq,
       }
-      let started: GrabJobView[] = []
-      let failed: { account: string; error: string }[] = []
-
-      if (autoAgent) {
-        // Each instance needs its own agent token baked into cloud-init, so jobs are created one by one.
-        for (const accId of ids) {
-          const acc = accounts.find((a) => a.id === accId)
-          const label = acc?.tenancy_name || acc?.name || accId
-          let agentId: string | undefined
-          try {
-            const ag = await api.createAgent({ name: `${label}-${name}`, account_id: accId, server_url: window.location.origin })
-            agentId = ag.id
-            const init = cloudInit.trim() ? `${ag.cloud_init}\n${cloudInit.trim()}` : ag.cloud_init
-            started.push(await api.startGrabJob({ ...base, account_id: accId, cloud_init_script: init }))
-          } catch (e) {
-            if (agentId) await api.deleteAgent(agentId).catch(() => {})
-            failed.push({ account: label, error: errMsg(e) })
-          }
-        }
-      } else {
-        const res = await api.fleetBatchGrab({ ...base, account_ids: ids, cloud_init_script: cloudInit.trim() || undefined })
-        started = res.started
-        failed = res.failed
-      }
+      const { started, failed } = await api.fleetBatchGrab({ ...base, account_ids: ids, cloud_init_script: cloudInit.trim() || undefined })
 
       let queued = 0
       let queueFailed = 0
@@ -207,6 +186,7 @@ export function CreateGrabDrawer({
               post_open_ports: postOpenPorts,
               post_enable_ipv6: postEnableIpv6,
               depends_on_job_id: prev,
+              ...agentReq,
             })
             prev = next.id
             queued++
@@ -443,15 +423,9 @@ export function CreateGrabDrawer({
               <input type="checkbox" checked={postEnableIpv6} onChange={(e) => setPostEnableIpv6(e.target.checked)} />
               开启 IPv6
             </label>
-            <label className="flex cursor-pointer items-center gap-1.5">
-              <input type="checkbox" checked={autoAgent} onChange={(e) => setAutoAgent(e.target.checked)} />
-              安装 Agent
-              {LOCAL_ORIGIN && !autoAgent && <span className="text-[12px] text-ink-3">（需用公网地址打开面板）</span>}
-            </label>
+            <AgentCheckbox checked={autoAgent} onChange={setAutoAgent} />
           </div>
-          {autoAgent && LOCAL_ORIGIN && (
-            <p className="field-hint text-warn">当前是内网地址（{window.location.origin}），新机器连不上。请用公网地址打开面板后再创建。</p>
-          )}
+          <p className="field-hint">抢到后自动登录验证、绑定密钥，能用了再通知你。</p>
 
           <button type="button" className="mt-5 inline-flex items-center gap-1 text-[13px] font-medium text-ink-2 hover:text-ink" onClick={() => setAdvanced((v) => !v)}>
             {advanced ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}

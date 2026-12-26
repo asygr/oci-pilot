@@ -1,9 +1,10 @@
 import { useState } from 'react'
-import { Copy, Cpu, KeyRound, Play, Plus, RefreshCw, Terminal, Trash2 } from 'lucide-react'
+import { CircleArrowUp, Copy, Cpu, KeyRound, Play, Plus, RefreshCw, Terminal, Trash2 } from 'lucide-react'
 import { AgentExecResult, AgentView, api } from '../../api'
 import { useApp } from '../../app/store'
 import { fmtAgo } from '../../lib/format'
 import { copyText, errMsg, useAsync, useInterval, useNow } from '../../lib/hooks'
+import { LOCAL_ORIGIN, PANEL_URL } from '../../lib/panel'
 import { Badge, Bar, BulkBar, EmptyState, ErrorBanner, Field, PageHeader } from '../../ui/bits'
 import { ConfirmDialog, Dialog, Drawer } from '../../ui/overlay'
 import { Select } from '../../ui/Select'
@@ -73,7 +74,7 @@ export function AgentsPage() {
       const res = await api.createAgent({
         name: name.trim(),
         account_id: accountId || undefined,
-        server_url: window.location.origin,
+        server_url: PANEL_URL,
         allow_exec: allowExec,
       })
       setCreated(res)
@@ -89,12 +90,24 @@ export function AgentsPage() {
     }
   }
 
+  const [updating, setUpdating] = useState<string[]>([])
+  const doUpdate = async (list: AgentView[]) => {
+    setUpdating(list.map((a) => a.id))
+    const res = await Promise.allSettled(list.map((a) => api.updateAgent(a.id)))
+    const failed = res.flatMap((r, i) => (r.status === 'rejected' ? [`${list[i].name}：${errMsg(r.reason)}`] : []))
+    const ok = list.length - failed.length
+    if (ok) toast(`${ok} 个 Agent 已更新，几秒后重新上线`)
+    if (failed.length) toast(failed.join('；'), { isErr: true })
+    setUpdating([])
+    reload(true)
+  }
+
   const doDelete = async () => {
     if (!del) return
     setBusy(true)
     try {
-      await api.deleteAgent(del.id)
-      toast(`已移除节点「${del.name}」`)
+      const r = await api.deleteAgent(del.id)
+      toast(`已移除节点「${del.name}」${r.uninstalled ? '，机器上的 Agent 已卸载' : ''}`)
       setDel(null)
       setSelected((s) => s.filter((x) => x !== del.id))
       reload(true)
@@ -133,6 +146,7 @@ export function AgentsPage() {
   }
 
   const onlineAgents = agents.filter((a) => a.online)
+  const old = agents.filter((a) => a.online && a.outdated && !a.metrics?.exec_off)
   const selectedOnline = agents.filter((a) => selected.includes(a.id) && a.online)
 
   return (
@@ -146,6 +160,11 @@ export function AgentsPage() {
             <button className="btn" onClick={() => reload()} disabled={loading}>
               <RefreshCw className={loading ? 'animate-spin' : ''} /> 刷新
             </button>
+            {old.length > 0 && (
+              <button className="btn" disabled={updating.length > 0} onClick={() => doUpdate(old)}>
+                <CircleArrowUp /> {updating.length ? '更新中…' : `更新 ${old.length} 个旧版 Agent`}
+              </button>
+            )}
             <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
               <Plus /> 添加节点
             </button>
@@ -207,6 +226,7 @@ export function AgentsPage() {
                         <Badge tone={a.online ? 'good' : 'neutral'} dot pulse={a.online}>
                           {a.online ? '在线' : '离线'}
                         </Badge>
+                        {a.outdated && <Badge tone="warn">有新版本</Badge>}
                         {a.account_name && <Badge tone="info">{a.account_name}</Badge>}
                       </div>
                       <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[12px] text-ink-3">
@@ -228,7 +248,12 @@ export function AgentsPage() {
                     >
                       <Terminal /> 远程命令
                     </button>
-                    <button className="btn btn-sm btn-danger-ghost" onClick={() => setDel(a)}>
+                    {a.outdated && a.online && !a.metrics?.exec_off && (
+                      <button className="btn btn-sm" disabled={updating.includes(a.id)} onClick={() => doUpdate([a])}>
+                        <CircleArrowUp /> {updating.includes(a.id) ? '更新中…' : '更新'}
+                      </button>
+                    )}
+                    <button className="btn btn-sm btn-danger-ghost" aria-label={`移除节点 ${a.name}`} onClick={() => setDel(a)}>
                       <Trash2 />
                     </button>
                   </div>
@@ -276,7 +301,7 @@ export function AgentsPage() {
         }
       >
         <div className="space-y-3">
-          {/^https?:\/\/(localhost|127\.|10\.|192\.168\.)/.test(window.location.origin) && (
+          {LOCAL_ORIGIN && (
             <p className="rounded-md bg-warn-soft px-3 py-2 text-[12px] text-warn">
               当前用内网地址（{window.location.origin}）打开面板，其他服务器连不上。请用公网地址打开后再添加。
             </p>
@@ -437,7 +462,7 @@ export function AgentsPage() {
         onClose={() => setDel(null)}
         onConfirm={doDelete}
       >
-        <p className="text-ink-2">移除后这台机器上的 Agent 立即失效。</p>
+        <p className="text-ink-2">在线的节点会先卸载机器上的 Agent；离线的只从面板移除，它的令牌立即失效。</p>
       </ConfirmDialog>
     </>
   )

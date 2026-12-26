@@ -20,6 +20,8 @@ const TRIGGERS: Record<TType, string> = {
   grab_succeeded: '抢机成功',
   ip_changed: '公网 IP 变化',
   account_failed: '账号连接失败',
+  agent_offline: 'Agent 离线',
+  machine_ready: '新机器可以使用了',
 }
 const ACTIONS: Record<AType, string> = {
   notify: '发送通知',
