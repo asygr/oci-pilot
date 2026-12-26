@@ -281,7 +281,7 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
         max_attempts: huntMax,
         interval_sec: huntInterval,
       })
-      toast(`已开始为「${inst.display_name}」刷 IP，命中后会推送通知`, { actionLabel: '查看任务', onAction: () => navigate('/network/ip-hunt') })
+      toast(`已开始为「${inst.display_name}」刷 IP，命中后会推送通知`, { actionLabel: '查看任务', onAction: () => navigate('/compute/tasks?kind=IP_HUNT') })
       setHunt(null)
     })
   }

@@ -356,5 +356,5 @@ export function useRemoteActions() {
     </Dialog>
   )
 
-  return { items, dialogs }
+  return { items, dialogs, open }
 }

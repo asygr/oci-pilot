@@ -180,5 +180,6 @@ export function useExtraActions(onChanged: (silent?: boolean) => void) {
     </>
   )
 
-  return { items, dialogs }
+  const openRescue = (i: FleetInstance) => (setRescue(i), setHelper(''))
+  return { items, dialogs, openRescue }
 }

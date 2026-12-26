@@ -53,7 +53,7 @@ function Page({ route }: { route: Route }) {
     case 'network':
       if (s[1] === 'security-lists') return <SecurityListsPage route={route} />
       if (s[1] === 'reserved-ips') return <ReservedIpsPage route={route} />
-      if (s[1] === 'ip-hunt') return <IpHuntPage route={route} />
+      if (s[1] === 'ip-hunt') return <IpHuntPage key="IP_HUNT" route={route} />
       if (s[1] === 'nsgs') return <NsgPage route={route} />
       break
     case 'governance':

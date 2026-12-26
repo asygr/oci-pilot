@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react'
-import { CheckCircle2, Copy, Crosshair, LifeBuoy, ListChecks, Plus, RefreshCw, Square, Trash2, Undo2 } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { CheckCircle2, ChevronDown, Copy, Cpu, Crosshair, HardDriveDownload, LifeBuoy, ListChecks, Plus, RefreshCw, Square, Trash2, Undo2 } from 'lucide-react'
 import { api2 } from '../../api2'
-import { api, TaskView } from '../../api'
+import { api, FleetInstance, TaskView } from '../../api'
 import { useApp } from '../../app/store'
 import { fmtAgo, fmtTime } from '../../lib/format'
 import { copyText, errMsg, useAsync, useInterval, useNow } from '../../lib/hooks'
@@ -11,6 +11,9 @@ import { Column, DataTable } from '../../ui/DataTable'
 import { ConfirmDialog, Dialog, Drawer } from '../../ui/overlay'
 import { useToast } from '../../ui/toast'
 import { instPath } from '../instances/actions'
+import { useExtraActions } from '../instances/actions2'
+import { useRemoteActions } from '../instances/RemoteActions'
+import { Menu, MenuItem } from '../../ui/Menu'
 import { useAccountInstances } from './ReservedIpsPage'
 import { Select } from '../../ui/Select'
 
@@ -38,6 +41,31 @@ export function IpHuntPage({ route }: { route: Route }) {
   const kind = route.query.get('kind') ?? (route.path.startsWith('/network/ip-hunt') ? 'IP_HUNT' : '')
   const [view, setView] = useState<string | null>(route.query.get('view'))
   const [create, setCreate] = useState(false)
+  const [pick, setPick] = useState<PickKind | null>(null)
+  const remote = useRemoteActions()
+  const extra = useExtraActions(() => reload(true))
+  // A task started from a dialog on this page navigates to ?view=<id>: follow it.
+  const viewParam = route.query.get('view')
+  useEffect(() => {
+    if (viewParam) setView(viewParam)
+  }, [viewParam])
+  const newItems: MenuItem[] = [
+    { label: '定向刷 IP', icon: Crosshair, hint: '反复换临时公网 IP，直到落入指定网段', onSelect: () => setCreate(true) },
+    { label: '安装 Agent', icon: Cpu, hint: '给已有实例装上监控 Agent', onSelect: () => setPick('agent') },
+    { label: 'DD 重装系统', icon: HardDriveDownload, hint: '用 DD 脚本重装成其他系统', onSelect: () => setPick('dd') },
+    { label: '救援模式', icon: LifeBuoy, hint: '把引导卷挂到另一台机器修复', onSelect: () => setPick('rescue') },
+  ]
+  const newButton = (primary: boolean) => (
+    <Menu
+      items={newItems}
+      width={260}
+      trigger={(p) => (
+        <button className={primary ? 'btn btn-primary' : 'btn'} {...p}>
+          <Plus /> 新建任务 <ChevronDown />
+        </button>
+      )}
+    />
+  )
   const [del, setDel] = useState<TaskView | null>(null)
 
   const { data, loading, error, reload } = useAsync(() => api.listTasks(), [])
@@ -156,30 +184,24 @@ export function IpHuntPage({ route }: { route: Route }) {
       <PageHeader
         icon={ListChecks}
         title="后台任务"
-        description="定向刷 IP（反复更换临时公网 IP 直到落入指定网段）与救援模式等长时间运行的操作。刷 IP 任务在服务重启后自动续跑，完成时推送通知。"
+        description="定向刷 IP、DD 重装、安装 Agent、救援模式等长时间运行的操作，在这里看进度和日志。刷 IP 任务在服务重启后自动续跑，完成时推送通知。"
         actions={
           <>
             <button className="btn" onClick={() => reload()} disabled={loading}>
               <RefreshCw className={loading ? 'animate-spin' : ''} /> 刷新
             </button>
-            <button className="btn btn-primary" onClick={() => setCreate(true)}>
-              <Plus /> 新建刷 IP 任务
-            </button>
+            {newButton(true)}
           </>
         }
       />
       {error && <ErrorBanner error={error} onRetry={() => reload()} />}
       {!loading && rows.length === 0 ? (
         <EmptyState
-          icon={Crosshair}
+          icon={ListChecks}
           title="还没有后台任务"
-          action={
-            <button className="btn btn-primary" onClick={() => setCreate(true)}>
-              <Plus /> 新建任务
-            </button>
-          }
+          action={newButton(true)}
         >
-          在实例的「…」菜单里选择「定向刷 IP」或「救援模式」也会在这里出现。
+          从实例的「更多操作」菜单发起的刷 IP、DD 重装、安装 Agent、救援，也都会出现在这里。
         </EmptyState>
       ) : (
         <DataTable
@@ -272,6 +294,18 @@ export function IpHuntPage({ route }: { route: Route }) {
 
       <NewHuntDialog open={create} onClose={() => setCreate(false)} onDone={() => reload(true)} />
 
+      <PickInstanceDialog
+        kind={pick}
+        onClose={() => setPick(null)}
+        onPick={(inst) => {
+          const k = pick
+          setPick(null)
+          if (k === 'rescue') extra.openRescue(inst)
+          else if (k) remote.open(k, inst)
+        }}
+      />
+      {remote.dialogs}
+      {extra.dialogs}
       <ConfirmDialog
         open={Boolean(del)}
         tone="danger"
@@ -380,6 +414,77 @@ function NewHuntDialog({ open, onClose, onDone }: { open: boolean; onClose: () =
         </Field>
         <Field label="间隔（秒）">
           <input type="number" className="input" min={10} value={interval} onChange={(e) => setIntervalSec(Number(e.target.value))} />
+        </Field>
+      </div>
+    </Dialog>
+  )
+}
+
+type PickKind = 'agent' | 'dd' | 'rescue'
+const PICK_TITLE: Record<PickKind, string> = { agent: '安装 Agent', dd: 'DD 重装系统', rescue: '救援模式' }
+
+/** Step one of a task started from this page: choose the instance, then the usual dialog opens. */
+function PickInstanceDialog({ kind, onClose, onPick }: { kind: PickKind | null; onClose: () => void; onPick: (i: FleetInstance) => void }) {
+  const app = useApp()
+  const [acc, setAcc] = useState('')
+  const [region, setRegion] = useState('')
+  const [inst, setInst] = useState('')
+  const accountId = acc || ((app.scope !== 'ALL' && app.scopedIds[0]) || app.accounts[0]?.id || '')
+  const account = app.accounts.find((a) => a.id === accountId)
+  const regionOpts = account?.subscribed_regions?.length ? account.subscribed_regions : account ? [account.region] : []
+  const reg = regionOpts.includes(region) ? region : regionOpts[0] ?? ''
+  const instances = useAccountInstances(kind ? accountId : '', reg)
+  const usable = (instances ?? []).filter((i) => i.lifecycle_state !== 'TERMINATED' && i.lifecycle_state !== 'TERMINATING')
+  const chosen = usable.find((i) => i.id === inst)
+  const next = () => {
+    if (!chosen || !account) return
+    onPick({ ...chosen, account_id: account.id, account_name: account.name, tenancy_name: account.tenancy_name, user_email: account.user_email })
+    setInst('')
+  }
+
+  return (
+    <Dialog
+      open={kind !== null}
+      title={kind ? `${PICK_TITLE[kind]} · 选择实例` : ''}
+      width={500}
+      onClose={onClose}
+      footer={
+        <>
+          <button className="btn" onClick={onClose}>
+            取消
+          </button>
+          <button className="btn btn-primary" onClick={next} disabled={!chosen}>
+            下一步
+          </button>
+        </>
+      }
+    >
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="账号">
+          <Select className="select" value={accountId} onChange={(e) => (setAcc(e.target.value), setInst(''))}>
+            {app.accounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.tenancy_name || a.name}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        <Field label="区域">
+          <Select className="select" value={reg} onChange={(e) => (setRegion(e.target.value), setInst(''))}>
+            {regionOpts.map((r) => (
+              <option key={r}>{r}</option>
+            ))}
+          </Select>
+        </Field>
+        <Field label="实例" className="sm:col-span-2" hint={instances && !usable.length ? '这个区域没有实例' : undefined}>
+          <Select className="select" value={inst} onChange={(e) => setInst(e.target.value)} disabled={!instances}>
+            <option value="">{instances ? '选择实例…' : '加载中…'}</option>
+            {usable.map((i) => (
+              <option key={i.id} value={i.id}>
+                {i.display_name} {i.public_ip ? `· ${i.public_ip}` : ''} {i.lifecycle_state !== 'RUNNING' ? `（${i.lifecycle_state}）` : ''}
+              </option>
+            ))}
+          </Select>
         </Field>
       </div>
     </Dialog>
