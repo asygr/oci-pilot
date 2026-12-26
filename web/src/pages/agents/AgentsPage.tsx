@@ -10,6 +10,9 @@ import { Select } from '../../ui/Select'
 import { useSshKeys } from '../../ui/SshKeySelect'
 import { useToast } from '../../ui/toast'
 
+/** MB -> GB with one decimal, without a trailing .0 */
+const gb = (mb: number) => String(Math.round((mb / 1024) * 10) / 10)
+
 function fmtUptime(sec: number) {
   if (!sec) return '—'
   const d = Math.floor(sec / 86400)
@@ -242,8 +245,8 @@ export function AgentsPage() {
                 {m ? (
                   <div className="mt-4 grid grid-cols-3 gap-3 border-t border-line pt-3">
                     <Bar pct={m.cpu_pct} label={`CPU`} />
-                    <Bar pct={memPct} label={`内存 ${m.mem_used_mb}/${m.mem_total_mb}M`} />
-                    <Bar pct={diskPct} label={`磁盘 ${m.disk_used_gb}/${m.disk_total_gb}G`} />
+                    <Bar pct={memPct} label={`内存 ${gb(m.mem_used_mb)}/${gb(m.mem_total_mb)} GB`} />
+                    <Bar pct={diskPct} label={`磁盘 ${m.disk_used_gb}/${m.disk_total_gb} GB`} />
                   </div>
                 ) : (
                   <div className="mt-3 border-t border-line pt-2.5 text-[12px] text-ink-3">
