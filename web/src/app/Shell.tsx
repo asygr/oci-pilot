@@ -34,6 +34,7 @@ import {
   Sun,
   Terminal,
   Users,
+  Wallet,
   X,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
@@ -53,9 +54,16 @@ export interface NavItem {
 }
 
 export const NAV: { group: string | null; items: NavItem[] }[] = [
-  { group: null, items: [{ label: '概览', lite: true, path: '/', icon: LayoutDashboard, desc: '全部账号的健康、额度与任务一览' }] },
   {
-    group: '计算',
+    group: null,
+    items: [
+      { label: '概览', lite: true, path: '/', icon: LayoutDashboard, desc: '全部账号的健康、账单、额度与任务一览' },
+      { label: '租户账号', lite: true, path: '/identity/accounts', icon: Users, desc: '导入账号、分组、代理/Agent 出口、探活与 API 密钥' },
+      { label: '账单与费用', lite: true, path: '/monitoring/billing', icon: Wallet, desc: '本月各账号消费汇总、分服务账单与 30 天试用倒计时' },
+    ],
+  },
+  {
+    group: '计算与节点',
     items: [
       { label: '实例', lite: true, path: '/compute/instances', icon: Server, desc: '跨账号、跨区域实例列表，创建、电源、换 IP、重装' },
       { label: '抢机任务', lite: true, path: '/compute/grabber', icon: Rocket, desc: '多可用域轮询、规格降级、串行排队与限流退避' },
@@ -66,39 +74,28 @@ export const NAV: { group: string | null; items: NavItem[] }[] = [
     ],
   },
   {
-    group: '网络',
+    group: '网络与存储',
     items: [
       { label: '安全列表', lite: true, path: '/network/security-lists', icon: ShieldCheck, desc: '入站/出站规则编辑、端口模板、VCN 初始化' },
       { label: '网络安全组', path: '/network/nsgs', icon: ShieldHalf, desc: '按网卡生效的防火墙规则' },
       { label: '保留公网 IP', lite: true, path: '/network/reserved-ips', icon: Globe, desc: '静态 IP 池，在实例之间随时换绑' },
       { label: '定向刷 IP', path: '/network/ip-hunt', icon: Crosshair, desc: '循环更换公网 IP 直到命中目标网段' },
-    ],
-  },
-  {
-    group: '存储',
-    items: [
-      { label: '引导卷', lite: true, path: '/storage/boot-volumes', icon: HardDrive, desc: '扩容、快照备份、清理孤立卷' },
+      { label: '引导卷', lite: true, path: '/storage/boot-volumes', icon: HardDrive, desc: '多账号 200GB 免费额度、扩容、快照与清理孤立卷' },
       { label: '块存储卷', path: '/storage/block-volumes', icon: Database, desc: '数据盘创建、挂载、扩容' },
       { label: '备份', path: '/storage/backups', icon: Archive, desc: '卷备份、恢复与定时快照' },
       { label: '对象存储', path: '/storage/buckets', icon: Package, desc: '存储桶、文件管理、分享链接、生命周期' },
     ],
   },
   {
-    group: '监控与自动化',
+    group: '监控与治理',
     items: [
-      { label: '流量', lite: true, path: '/monitoring/traffic', icon: Activity, desc: '本月出站流量与超限熔断' },
+      { label: '出站流量', lite: true, path: '/monitoring/traffic', icon: Activity, desc: '本月出站流量（10TB 免费额度）与超限熔断' },
       { label: '动态域名', path: '/automation/ddns', icon: Globe2, desc: 'IP 变化后自动更新 Cloudflare / 阿里云 / DNSPod / Namecheap' },
       { label: '工作流', path: '/automation/workflows', icon: Workflow, desc: '触发条件 + 动作的自动化规则' },
-    ],
-  },
-  {
-    group: '治理',
-    items: [
       { label: '服务限额', path: '/governance/limits', icon: Gauge, desc: '各区域 ARM/AMD/存储/IP 配额与用量' },
       { label: '审计日志', path: '/governance/audit', icon: ScrollText, desc: '租户内的写操作记录，排查非授权访问' },
     ],
   },
-  { group: '身份与安全', items: [{ label: '租户账号', lite: true, path: '/identity/accounts', icon: Users, desc: '导入账号、代理、探活、API 密钥审计' }] },
   {
     group: '系统',
     items: [

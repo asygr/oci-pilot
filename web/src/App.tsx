@@ -30,6 +30,7 @@ import { BucketsPage } from './pages/objectstorage/BucketsPage'
 import { BucketDetail } from './pages/objectstorage/BucketDetail'
 import { NsgPage } from './pages/network/NsgPage'
 import { TrafficPage } from './pages/monitoring/TrafficPage'
+import { BillingPage } from './pages/monitoring/BillingPage'
 import { DdnsPage } from './pages/automation/DdnsPage'
 import { WorkflowsPage } from './pages/automation/WorkflowsPage'
 import { EmptyState } from './ui/bits'
@@ -69,6 +70,7 @@ function Page({ route }: { route: Route }) {
       break
     case 'monitoring':
       if (s[1] === 'traffic') return <TrafficPage />
+      if (s[1] === 'billing') return <BillingPage />
       break
     case 'automation':
       if (s[1] === 'ddns') return <DdnsPage />

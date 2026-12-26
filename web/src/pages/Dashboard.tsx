@@ -1,5 +1,5 @@
 import { useEffect, useMemo } from 'react'
-import { AlertTriangle, ArrowRight, CheckCircle2, HardDrive, LayoutDashboard, Plus, RefreshCw, Rocket, Server, ShieldAlert, Users } from 'lucide-react'
+import { AlertTriangle, ArrowRight, CheckCircle2, HardDrive, LayoutDashboard, Plus, RefreshCw, Rocket, Server, ShieldAlert, Terminal, Users, Wallet } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { api } from '../api'
 import { useApp } from '../app/store'
@@ -35,6 +35,8 @@ export function Dashboard() {
   }, [app.accounts.length])
 
   const jobs = useAsync(() => api.listGrabJobs(), [])
+  const usage = useAsync(() => (app.accounts.length ? api.fleetUsage() : Promise.resolve([])), [app.accounts.length])
+  const agents = useAsync(() => api.listAgents(), [])
   useInterval(() => jobs.reload(true), 5000)
 
   const goScoped = (path: string) => {
@@ -51,6 +53,27 @@ export function Dashboard() {
       const to = `/identity/accounts/${encodeURIComponent(a.id)}`
       if (h.status !== 'ALIVE')
         out.push({ key: `h${a.id}`, tone: h.status === 'RATE_LIMITED' ? 'warn' : 'bad', icon: ShieldAlert, title: `${name}：${h.status}`, sub: h.message, action: '查看', run: () => navigate(to) })
+      if (a.account_type === 'TRIAL' && a.trial_days_left != null && a.trial_days_left <= 5)
+        out.push({
+          key: `t${a.id}`,
+          tone: a.trial_days_left <= 2 ? 'bad' : 'warn',
+          icon: AlertTriangle,
+          title: `${name} 30 天试用期剩余 ${a.trial_days_left} 天`,
+          sub: '到期前请确认已清理非 Always Free 收费规格实例',
+          action: '查看账单',
+          run: () => navigate('/monitoring/billing'),
+        })
+      const costRow = (usage.data ?? []).find((u) => u.account_id === a.id && !u.error && u.total_cost > 0)
+      if (costRow)
+        out.push({
+          key: `c${a.id}`,
+          tone: 'warn',
+          icon: Wallet,
+          title: `${name} 本月已产生费用 ${costRow.total_cost.toFixed(2)} ${costRow.currency}`,
+          sub: costRow.items.map((i) => `${i.service} ${i.cost.toFixed(2)}`).join(' · ') || '点击查看分服务明细',
+          action: '看账单',
+          run: () => navigate('/monitoring/billing'),
+        })
       if (!audit) continue
       if (audit.orphaned_volumes_count > 0)
         out.push({
@@ -81,7 +104,7 @@ export function Dashboard() {
     }
     const rank = { bad: 0, warn: 1, info: 2 }
     return out.sort((x, y) => rank[x.tone] - rank[y.tone])
-  }, [fleet, jobs.data, app])
+  }, [fleet, jobs.data, usage.data, app])
 
   const regions = useMemo(() => {
     if (!fleet) return []
@@ -116,6 +139,11 @@ export function Dashboard() {
 
   const s = fleet?.summary
   const bad = fleet ? fleet.accounts.filter((a) => a.health.status !== 'ALIVE').length : 0
+  const okUsage = (usage.data ?? []).filter((u) => !u.error)
+  const monthCost = okUsage.reduce((acc, u) => acc + u.total_cost, 0)
+  const monthCurrency = okUsage.find((u) => u.currency)?.currency || 'USD'
+  const onlineAgents = (agents.data ?? []).filter((a) => a.online).length
+  const totalAgents = (agents.data ?? []).length
   const maxRegion = Math.max(1, ...regions.map(([, r]) => r.accounts))
   const recentJobs = [...(jobs.data ?? [])].sort((a, b) => (a.status === 'RUNNING' ? -1 : 0) - (b.status === 'RUNNING' ? -1 : 0) || b.started_at.localeCompare(a.started_at)).slice(0, 6)
 
@@ -146,12 +174,12 @@ export function Dashboard() {
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         {s ? (
           <>
-            <Tile icon={Users} label="账号" value={`${s.alive_accounts} / ${s.total_accounts}`} sub="正常 / 全部" onClick={() => navigate('/identity/accounts')} />
-            <Tile icon={ShieldAlert} label="异常账号" value={String(bad)} tone={bad ? 'bad' : 'good'} sub={bad ? '认证失败、限流或报错' : '全部正常'} onClick={() => navigate('/identity/accounts?status=issue')} />
+            <Tile icon={Users} label="账号" value={`${s.alive_accounts} / ${s.total_accounts}`} tone={bad ? 'bad' : 'good'} sub={bad ? `${bad} 个异常` : '全部正常'} onClick={() => navigate(bad ? '/identity/accounts?status=issue' : '/identity/accounts')} />
             <Tile icon={Server} label="运行中实例" value={`${s.running_instances}`} sub={`共 ${s.total_instances} 台`} onClick={() => goScoped('/compute/instances')} />
+            <Tile icon={Wallet} label="本月账单" value={usage.data ? `${monthCost.toFixed(2)}` : '—'} tone={monthCost > 0 ? 'warn' : 'good'} sub={usage.data ? `${monthCurrency} · 点击看明细` : '加载中…'} onClick={() => navigate('/monitoring/billing')} />
             <Tile icon={Rocket} label="ARM 可用额度" value={`${s.arm_ocpus_free}C / ${s.arm_memory_gb_free}G`} tone={s.arm_ocpus_free ? 'good' : undefined} sub="全部账号合计" onClick={() => navigate('/identity/accounts?quota=arm')} />
             <Tile icon={HardDrive} label="孤立引导卷" value={String(s.orphaned_volumes)} tone={s.orphaned_volumes ? 'warn' : undefined} sub="占用免费存储" onClick={() => goScoped('/storage/boot-volumes?orphaned=1')} />
-            <Tile icon={Rocket} label="抢机中" value={String(s.active_grab_jobs)} sub="后台任务" onClick={() => navigate('/compute/grabber')} />
+            <Tile icon={Terminal} label="受控节点" value={`${onlineAgents} / ${totalAgents}`} tone={onlineAgents > 0 ? 'good' : undefined} sub={`抢机中 ${s.active_grab_jobs} 个`} onClick={() => navigate('/compute/agents')} />
           </>
         ) : (
           Array.from({ length: 6 }, (_, i) => <div key={i} className="card h-[92px] animate-pulse" />)

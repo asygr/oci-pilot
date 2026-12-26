@@ -53,6 +53,7 @@ export function AgentsPage() {
   const [createOpen, setCreateOpen] = useState(false)
   const [name, setName] = useState('')
   const [accountId, setAccountId] = useState('')
+  const [enableProxy, setEnableProxy] = useState(true)
   const [created, setCreated] = useState<{ name: string; run_cmd: string; install_cmd: string; cloud_init: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const [del, setDel] = useState<AgentView | null>(null)
@@ -74,12 +75,16 @@ export function AgentsPage() {
         account_id: accountId || undefined,
         server_url: window.location.origin,
       })
+      if (accountId && enableProxy) {
+        await api.updateAccount(accountId, { use_agent_proxy: true }).catch(() => {})
+        app.reloadAccounts()
+      }
       setCreated(res)
       setCreateOpen(false)
       setName('')
       setAccountId('')
       reload(true)
-      toast('已创建 Agent 节点，请在目标机器上运行安装命令')
+      toast(accountId && enableProxy ? '已创建节点并自动开启该账号的 Agent 出口转发' : '已创建 Agent 节点，请在目标机器上运行安装命令')
     } catch (e) {
       toast(errMsg(e), { isErr: true })
     } finally {
@@ -287,6 +292,12 @@ export function AgentsPage() {
                 </option>
               ))}
             </Select>
+            {accountId && (
+              <label className="mt-2 flex cursor-pointer items-center gap-2 text-[13px]">
+                <input type="checkbox" checked={enableProxy} onChange={(e) => setEnableProxy(e.target.checked)} />
+                同时自动开启该账号的「优先通过在线 Agent 转发 API」
+              </label>
+            )}
           </Field>
         </div>
       </Dialog>
