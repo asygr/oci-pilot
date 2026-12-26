@@ -225,8 +225,8 @@ impl OciClient {
 
         let url = format!("https://{}{}", host, path_and_query);
 
-        // Route through this account's online Agent when enabled (falls back to direct if offline).
-        if self.account.use_agent_proxy {
+        // Go out through this account's online Agent, if it has one (else the proxy, else direct).
+        if !self.account.agent_proxy_off {
             let mut hdrs = vec![
                 ("date".to_string(), date.clone()),
                 ("host".to_string(), host.to_string()),

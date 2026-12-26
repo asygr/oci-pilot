@@ -1,17 +1,18 @@
 import { useState } from 'react'
-import { Download, KeyRound, Pencil, Plus, RefreshCw, Star, Trash2, Upload } from 'lucide-react'
+import { Download, KeyRound, Pencil, Plus, Star, Trash2, Upload } from 'lucide-react'
 import { api, SshKeyInfo } from '../../api'
 import { useApp } from '../../app/store'
 import { fmtTime } from '../../lib/format'
 import { errMsg } from '../../lib/hooks'
-import { Badge, Copyable, CopyButton, EmptyState, ErrorBanner, Field, PageHeader, Section } from '../../ui/bits'
+import { Badge, Copyable, CopyButton, ErrorBanner, Field, Section } from '../../ui/bits'
 import { ConfirmDialog, Dialog } from '../../ui/overlay'
 import { useKeyExport, useSshKeys } from '../../ui/SshKeySelect'
 import { useToast } from '../../ui/toast'
 
 type Form = { kind: 'generate' | 'import' | 'rename'; id?: string; name: string; privateKey: string; publicKey: string; setDefault: boolean }
 
-export function SshKeysPage() {
+/** SSH key library, shown on the 安全与备份 page. */
+export function SshKeysSection() {
   const app = useApp()
   const toast = useToast()
   const keys = useSshKeys()
@@ -63,29 +64,20 @@ export function SshKeysPage() {
 
   return (
     <>
-      <PageHeader
-        icon={KeyRound}
-        title="SSH 密钥"
-        description="登录实例用的密钥，私钥加密保存。没选密钥时依次用账号默认、项目默认，都没有就自动生成。"
-        actions={
-          <>
-            <button className="btn" onClick={() => keys.reload()} disabled={keys.loading}>
-              <RefreshCw className={keys.loading ? 'animate-spin' : ''} /> 刷新
-            </button>
-            {list.length > 0 && actions}
-          </>
+      <Section
+        title={
+          <span className="flex items-center gap-2">
+            <KeyRound className="h-4 w-4 text-ink-3" /> SSH 密钥
+          </span>
         }
-      />
-      {keys.error && <ErrorBanner error={keys.error} onRetry={() => keys.reload()} />}
-
-      {keys.data && list.length === 0 && (
-        <EmptyState icon={KeyRound} title="还没有 SSH 密钥" action={<div className="flex gap-2">{actions}</div>}>
-          生成或导入一个并设为项目默认，之后创建的机器都会用它。不设置也可以，创建机器时会自动生成。
-        </EmptyState>
-      )}
-
-      {list.length > 0 && (
-        <Section pad={false}>
+        actions={actions}
+        pad={list.length === 0}
+      >
+        {keys.error && <ErrorBanner error={keys.error} onRetry={() => keys.reload()} />}
+        {keys.data && list.length === 0 && (
+          <p className="text-[13px] text-ink-2">还没有密钥。不设置也可以，创建机器时会自动生成一对并下载私钥。</p>
+        )}
+        {list.length > 0 && (
           <div className="overflow-x-auto">
             <table className="tbl">
               <thead>
@@ -143,11 +135,13 @@ export function SshKeysPage() {
               </tbody>
             </table>
           </div>
-        </Section>
-      )}
-      <p className="mt-3 text-[12px] text-ink-3">
-        使用导出的私钥：先执行 <code className="mono">chmod 600 密钥文件</code>，再执行 <code className="mono">ssh -i 密钥文件 ubuntu@公网IP</code>（Oracle Linux 用户名为 opc）。更换默认密钥不影响已经创建的机器。
-      </p>
+        )}
+        {list.length > 0 && (
+          <p className="border-t border-line px-5 py-2.5 text-[12px] text-ink-3">
+            登录：<code className="mono">chmod 600 密钥文件 && ssh -i 密钥文件 ubuntu@公网IP</code>（Oracle Linux 用户名是 opc）
+          </p>
+        )}
+      </Section>
 
       <Dialog
         open={Boolean(form)}

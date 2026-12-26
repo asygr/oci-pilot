@@ -227,7 +227,7 @@ export function InstanceDetail({ accountId, instanceId }: { accountId: string; i
             <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-3">
               <span className="text-ink-2">
                 创建时的密钥：
-                {sshKey ? sshKey.name : inst.ssh_authorized_keys ? '不在「SSH 密钥」库里' : '没有设置'}
+                {sshKey ? sshKey.name : inst.ssh_authorized_keys ? '不在密钥库里' : '没有设置'}
               </span>
               {sshKey?.has_private_key && (
                 <button className="btn btn-sm" onClick={() => exportKey(sshKey.id)}>

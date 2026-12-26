@@ -13,6 +13,7 @@ mod tgbot;
 mod updater;
 mod selfupdate;
 mod sshkeys;
+mod proxypool;
 mod tasks;
 mod grabber;
 mod notify;

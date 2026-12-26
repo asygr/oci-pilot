@@ -9,6 +9,8 @@ import { useToast } from '../../ui/toast'
 import { Select } from '../../ui/Select'
 import { choiceIncomplete, choicePayload, NO_CHOICE, SshKeySelect, useKeyExport, useSshKeys } from '../../ui/SshKeySelect'
 
+const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(window.location.origin)
+
 const PRESETS = [
   { id: 'a1-1', label: 'ARM 1C / 6G', shape: 'VM.Standard.A1.Flex', ocpus: 1, mem: 6 },
   { id: 'a1-2', label: 'ARM 2C / 12G', shape: 'VM.Standard.A1.Flex', ocpus: 2, mem: 12 },
@@ -42,9 +44,10 @@ export function CreateGrabDrawer({
   const [region, setRegion] = useState('')
   const [ads, setAds] = useState<string[]>([])
   const [fallback, setFallback] = useState<GrabSpec[]>([])
-  const [postOpenPorts, setPostOpenPorts] = useState(false)
+  const [postOpenPorts, setPostOpenPorts] = useState(true)
   const [postEnableIpv6, setPostEnableIpv6] = useState(false)
-  const [autoAgent, setAutoAgent] = useState(false)
+  // An agent can only phone home when the panel is reachable from the internet.
+  const [autoAgent, setAutoAgent] = useState(!LOCAL_ORIGIN)
   const [queueAmd, setQueueAmd] = useState<0 | 1 | 2>(0)
   const [dependsOn, setDependsOn] = useState('')
   const [activeJobs, setActiveJobs] = useState<GrabJobView[]>([])
@@ -240,7 +243,6 @@ export function CreateGrabDrawer({
   }
 
   const sameAccountJobs = ids.length === 1 ? activeJobs.filter((j) => j.account_id === ids[0]) : []
-  const localOrigin = /^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(window.location.origin)
 
   return (
     <Drawer
@@ -443,9 +445,10 @@ export function CreateGrabDrawer({
             <label className="flex cursor-pointer items-center gap-1.5">
               <input type="checkbox" checked={autoAgent} onChange={(e) => setAutoAgent(e.target.checked)} />
               安装 Agent
+              {LOCAL_ORIGIN && !autoAgent && <span className="text-[12px] text-ink-3">（需用公网地址打开面板）</span>}
             </label>
           </div>
-          {autoAgent && localOrigin && (
+          {autoAgent && LOCAL_ORIGIN && (
             <p className="field-hint text-warn">当前是内网地址（{window.location.origin}），新机器连不上。请用公网地址打开面板后再创建。</p>
           )}
 

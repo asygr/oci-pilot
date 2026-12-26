@@ -169,6 +169,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::api_ext::routes())
         .merge(crate::quick_import::routes())
         .merge(crate::sshkeys::routes())
+        .merge(crate::proxypool::routes())
         .merge(crate::agent::admin_routes())
         .layer(middleware::from_fn_with_state(state.clone(), crate::cache::cache_middleware))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
@@ -325,7 +326,12 @@ async fn add_account(State(state): State<AppState>, Json(req): Json<AddAccountRe
     Ok(Json(store_new_account(&state, req).await?))
 }
 
-async fn store_new_account(state: &AppState, req: AddAccountReq) -> anyhow::Result<AccountSummary> {
+async fn store_new_account(state: &AppState, mut req: AddAccountReq) -> anyhow::Result<AccountSummary> {
+    // No proxy given: take the least used one from the pool, so even the very first API call
+    // (the check below) does not come from the panel's own IP.
+    if req.proxy.as_deref().is_none_or(|p| p.trim().is_empty()) {
+        req.proxy = crate::proxypool::pick(&*state.config.read().await);
+    }
     let acc = build_account(req).await?;
     let mut cfg = state.config.write().await;
     if cfg.accounts.iter().any(|a| same_identity(a, &acc)) {
@@ -373,8 +379,8 @@ async fn update_account(State(state): State<AppState>, Path(id): Path<String>, J
     if let Some(g) = req.group {
         acc.group = Some(g.trim().to_string()).filter(|s| !s.is_empty());
     }
-    if let Some(uap) = req.use_agent_proxy {
-        acc.use_agent_proxy = uap;
+    if let Some(on) = req.use_agent_proxy {
+        acc.agent_proxy_off = !on;
     }
     let mut health = None;
     if let Some(p) = req.proxy
@@ -1444,6 +1450,11 @@ async fn backup_import(State(state): State<AppState>, Json(req): Json<ImportReq>
     let keys_before = cfg.ssh_keys.len();
     sshkeys::merge(&mut cfg, incoming.ssh_keys, incoming.default_ssh_key_id, replace);
     let ssh_keys_added = cfg.ssh_keys.len() - keys_before;
+    for p in incoming.proxy_pool {
+        if !cfg.proxy_pool.contains(&p) {
+            cfg.proxy_pool.push(p);
+        }
+    }
     let (mut added, mut skipped) = (0usize, 0usize);
     if replace {
         added = incoming.accounts.len();

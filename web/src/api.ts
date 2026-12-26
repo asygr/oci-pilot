@@ -310,6 +310,11 @@ export interface InstanceInfo {
   ssh_authorized_keys?: string | null
 }
 
+export interface ProxyPool {
+  items: { proxy: string; accounts: number }[]
+  accounts_without_proxy: number
+}
+
 export interface SshKeyInfo {
   id: string
   name: string
@@ -723,6 +728,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ account_ids, group }),
     }),
+  getProxyPool: () => req<ProxyPool>('/proxy-pool'),
+  setProxyPool: (proxies: string[], assign_missing: boolean) => req<ProxyPool & { assigned: number }>('/proxy-pool', put({ proxies, assign_missing })),
   batchSetProxy: (account_ids: string[], proxies: string[]) =>
     req<{ updated: number; pool_size: number }>('/accounts/batch-proxy', post({ account_ids, proxies })),
   batchSyncAccounts: (account_ids: string[]) =>

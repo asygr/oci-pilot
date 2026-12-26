@@ -201,7 +201,7 @@ export function ImportDrawer({ open, onClose, onImported }: { open: boolean; onC
             <Field label="默认 SSH 密钥" hint="创建实例和抢机时使用">
               <AccountKeySelect value={ssh} onChange={setSsh} keys={sshKeys.data ?? []} />
             </Field>
-            <Field label="出口代理（可选）" hint="该账号的 API 请求经过此代理" className="sm:col-span-2">
+            <Field label="出口代理（可选）" hint="留空则从代理池自动分配" className="sm:col-span-2">
               <input className="input mono" value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder="socks5h://user:pass@host:1080" />
             </Field>
           </div>
@@ -261,7 +261,7 @@ export function ImportDrawer({ open, onClose, onImported }: { open: boolean; onC
           <Field label="默认 SSH 密钥（应用于本次导入的全部账号）">
             <AccountKeySelect value={ssh} onChange={setSsh} keys={sshKeys.data ?? []} />
           </Field>
-          <Field label="出口代理（可选，应用于本次导入的全部账号）" hint="建议每个账号用不同代理，导入后可在账号「编辑」里单独修改">
+          <Field label="出口代理（可选，本次导入的账号共用）" hint="留空则每个账号从代理池各分一个">
             <input className="input mono" value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder="socks5h://user:pass@host:1080" />
           </Field>
         </div>

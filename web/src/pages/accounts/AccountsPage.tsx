@@ -5,6 +5,7 @@ import { useApp } from '../../app/store'
 import { fmtAgo, fmtTime, STATE_LABEL, stateTone } from '../../lib/format'
 import { downloadFile, errMsg, useNow } from '../../lib/hooks'
 import { href, navigate, Route, setQuery } from '../../lib/router'
+import { ProxyPoolDialog } from './ProxyPoolDialog'
 import { Badge, BulkBar, Copyable, EmptyState, FilterGroup, FilterPanel, PageHeader, SearchInput, StateBadge } from '../../ui/bits'
 import { Column, DataTable } from '../../ui/DataTable'
 import { MenuItem } from '../../ui/Menu'
@@ -53,6 +54,7 @@ export function AccountsPage({ route }: { route: Route }) {
   const [groupModal, setGroupModal] = useState<string[] | null>(null)
   const [groupInput, setGroupInput] = useState('')
   const [proxyModal, setProxyModal] = useState<string[] | null>(null)
+  const [poolOpen, setPoolOpen] = useState(false)
   const [proxyInput, setProxyInput] = useState('')
   const [remove, setRemove] = useState<AccountSummary | null>(null)
   const [edit, setEdit] = useState<AccountSummary | null>(null)
@@ -269,14 +271,10 @@ export function AccountsPage({ route }: { route: Route }) {
           ) : (
             <Badge>未知</Badge>
           )}
-          {a.use_agent_proxy ? (
-            a.agent_online_ip ? (
-              <span title={`通过在线 Agent 转发 API (${a.agent_online_ip})`}><Badge tone="good">Agent</Badge></span>
-            ) : (
-              <span title="已开启 Agent 转发但节点离线，当前回退直连/代理"><Badge tone="warn">Agent 离线</Badge></span>
-            )
+          {a.use_agent_proxy && a.agent_online_ip ? (
+            <span title={`API 请求经 Agent 节点 ${a.agent_online_ip} 发出`}><Badge tone="good">Agent</Badge></span>
           ) : a.proxy ? (
-            <Badge>代理</Badge>
+            <span title={a.proxy}><Badge>代理</Badge></span>
           ) : null}
         </span>
       ),
@@ -397,12 +395,16 @@ export function AccountsPage({ route }: { route: Route }) {
             <button className="btn" onClick={() => app.reloadFleet()} disabled={app.fleetLoading}>
               <RefreshCw className={app.fleetLoading ? 'animate-spin' : ''} /> {app.fleetLoading ? '巡检中…' : '巡检全部'}
             </button>
+            <button className="btn" onClick={() => setPoolOpen(true)}>
+              <Globe /> 代理池
+            </button>
             <button className="btn btn-primary" onClick={() => setQuery({ import: '1' })}>
               <Plus /> 导入账号
             </button>
           </>
         }
       />
+      <ProxyPoolDialog open={poolOpen} onClose={() => setPoolOpen(false)} />
 
       {app.accountsLoaded && app.accounts.length === 0 ? (
         <EmptyState

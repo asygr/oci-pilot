@@ -40,9 +40,10 @@ pub struct AccountConfig {
     /// ISO-8601 timestamp when the OCI tenancy (or root user) was created.
     #[serde(default)]
     pub created_at: Option<String>,
-    /// Route OCI API calls through an online Agent bound to this account when available.
+    /// By default OCI API calls go out through an online Agent bound to this account (its own
+    /// instance, i.e. its own IP). true = never do that for this account.
     #[serde(default)]
-    pub use_agent_proxy: bool,
+    pub agent_proxy_off: bool,
 }
 
 impl AccountConfig {
@@ -109,7 +110,7 @@ impl AccountConfig {
             group: self.group.clone(),
             created_at: self.created_at.clone(),
             trial_days_left: self.trial_days_left(),
-            use_agent_proxy: self.use_agent_proxy,
+            use_agent_proxy: !self.agent_proxy_off,
             agent_online_ip: None,
         }
     }
@@ -274,6 +275,9 @@ pub struct AppConfig {
     pub automation: AutomationConfig,
     #[serde(default)]
     pub agents: Vec<AgentNodeConfig>,
+    /// Proxies handed out automatically to accounts that have none (see proxypool.rs).
+    #[serde(default)]
+    pub proxy_pool: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,6 +500,9 @@ pub fn load_config(path: &Path) -> Result<AppConfig> {
     for p in &mut cfg.automation.dns_providers {
         p.secret = crate::crypto::open(&p.secret)?;
     }
+    for p in &mut cfg.proxy_pool {
+        *p = crate::crypto::open(p)?;
+    }
     for ag in &mut cfg.agents {
         ag.token = crate::crypto::open(&ag.token).with_context(|| format!("decrypting agent token {}", ag.name))?;
     }
@@ -537,6 +544,9 @@ pub fn sealed_json(cfg: &AppConfig) -> Result<String> {
     out.notify.smtp_password = crate::crypto::seal(&out.notify.smtp_password)?;
     for p in &mut out.automation.dns_providers {
         p.secret = crate::crypto::seal(&p.secret)?;
+    }
+    for p in &mut out.proxy_pool {
+        *p = crate::crypto::seal(p)?;
     }
     for ag in &mut out.agents {
         ag.token = crate::crypto::seal(&ag.token)?;
@@ -617,6 +627,6 @@ pub fn parse_oci_ini(
         note: None,
         group: None,
         created_at: None,
-        use_agent_proxy: false,
+        agent_proxy_off: false,
     })
 }

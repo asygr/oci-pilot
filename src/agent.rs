@@ -6,7 +6,7 @@
 //!   and automatically reconnect within seconds if the VPS rotates its public IP.
 //! - Provides three capabilities:
 //!   1. Real-time host telemetry (CPU, RAM, disk, network bytes, uptime, public IP).
-//!   2. Per-account reverse HTTP proxy: OCI API requests for an account with `use_agent_proxy = true`
+//!   2. Per-account reverse HTTP proxy: OCI API requests for an account (unless `agent_proxy_off`)
 //!      are forwarded through that account's online agent (native region IP, automatic fallback to direct).
 //!   3. Remote shell command execution (`POST /api/agents/{id}/exec`) for server control & SSH key repair.
 

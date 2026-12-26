@@ -56,7 +56,6 @@ export function AgentsPage() {
   const [createOpen, setCreateOpen] = useState(false)
   const [name, setName] = useState('')
   const [accountId, setAccountId] = useState('')
-  const [enableProxy, setEnableProxy] = useState(true)
   const [allowExec, setAllowExec] = useState(true)
   const [created, setCreated] = useState<{ name: string; run_cmd: string; install_cmd: string; cloud_init: string } | null>(null)
   const [busy, setBusy] = useState(false)
@@ -80,10 +79,6 @@ export function AgentsPage() {
         server_url: window.location.origin,
         allow_exec: allowExec,
       })
-      if (accountId && enableProxy) {
-        await api.updateAccount(accountId, { use_agent_proxy: true }).catch(() => {})
-        app.reloadAccounts()
-      }
       setCreated(res)
       setCreateOpen(false)
       setName('')
@@ -134,7 +129,7 @@ export function AgentsPage() {
   const doInjectSshKey = () => {
     const list = sshKeys.data ?? []
     const key = list.find((k) => k.id === injectKeyId) ?? list.find((k) => k.is_default) ?? list[0]
-    if (!key) return toast('请先在「SSH 密钥」页生成或导入一个密钥', { isErr: true })
+    if (!key) return toast('请先在「安全与备份 → SSH 密钥」生成或导入一个', { isErr: true })
     const script = buildInjectKeyCmd(key.public_key)
     setCmd(script)
     runExecOn(execTargets, script)
@@ -292,7 +287,7 @@ export function AgentsPage() {
           <Field label="节点名称">
             <input className="input" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="osaka-amd-01" />
           </Field>
-          <Field label="绑定账号（可选）" hint="绑定后，这个账号的 API 请求可以从这台机器发出">
+          <Field label="绑定账号（可选）" hint="绑定后，这个账号的 API 请求会自动从这台机器发出">
             <Select className="select" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
               <option value="">不绑定</option>
               {app.accounts.map((a) => (
@@ -301,12 +296,6 @@ export function AgentsPage() {
                 </option>
               ))}
             </Select>
-            {accountId && (
-              <label className="mt-2 flex cursor-pointer items-center gap-2 text-[13px]">
-                <input type="checkbox" checked={enableProxy} onChange={(e) => setEnableProxy(e.target.checked)} />
-                API 请求走这台机器
-              </label>
-            )}
           </Field>
           <label className="flex cursor-pointer items-start gap-2 text-[13px]">
             <input type="checkbox" className="mt-0.5" checked={allowExec} onChange={(e) => setAllowExec(e.target.checked)} />

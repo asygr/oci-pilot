@@ -127,12 +127,8 @@ export function AccountDetail({ accountId }: { accountId: string }) {
                   注册于 {acc.created_at.slice(0, 10)}（{Math.max(0, Math.floor((Date.now() - Date.parse(acc.created_at)) / 86_400_000))} 天）
                 </span>
               )}
-              {acc.use_agent_proxy ? (
-                acc.agent_online_ip ? (
-                  <Badge tone="good">Agent 出口 ({acc.agent_online_ip})</Badge>
-                ) : (
-                  <Badge tone="warn">Agent 离线·回退直连</Badge>
-                )
+              {acc.use_agent_proxy && acc.agent_online_ip ? (
+                <Badge tone="good">经 Agent {acc.agent_online_ip}</Badge>
               ) : acc.proxy ? (
                 <Badge>代理</Badge>
               ) : null}

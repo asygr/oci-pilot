@@ -85,14 +85,14 @@ export function EditAccountDrawer({ account, onClose }: { account: AccountSummar
         </div>
         <Field
           label="出口代理"
-          hint="这个账号的全部 OCI API 请求都经过该代理，避免多个账号从同一 IP 调用。支持 http / https / socks5 / socks5h，可带用户名密码。保存前会先通过代理探测一次。"
+          hint="支持 http / https / socks5 / socks5h，保存前会先测试一次"
         >
           <input className="input mono" value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder="socks5h://user:pass@1.2.3.4:1080" />
           <label className="mt-2 flex cursor-pointer items-start gap-2 text-[13px]">
             <input type="checkbox" className="mt-0.5" checked={useAgentProxy} onChange={(e) => setUseAgentProxy(e.target.checked)} />
             <span>
-              优先经绑定的 Agent 节点发出
-              <span className="block text-[12px] text-ink-3">节点离线时改用上面的代理或直连</span>
+              有在线的 Agent 节点时，经节点发出
+              <span className="block text-[12px] text-ink-3">节点离线时用上面的代理</span>
             </span>
           </label>
         </Field>
