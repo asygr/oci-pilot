@@ -1,0 +1,713 @@
+//! Lightweight reverse-tunnel Agent hub & client (`oci-pilot agent`).
+//!
+//! Architecture:
+//! - Agents connect outbound over standard HTTP/HTTPS (long-poll + heartbeat), so they work behind
+//!   NAT, firewalls, Nginx/Caddy, and Cloudflare Tunnels without exposing any inbound port on the VPS,
+//!   and automatically reconnect within seconds if the VPS rotates its public IP.
+//! - Provides three capabilities:
+//!   1. Real-time host telemetry (CPU, RAM, disk, network bytes, uptime, public IP).
+//!   2. Per-account reverse HTTP proxy: OCI API requests for an account with `use_agent_proxy = true`
+//!      are forwarded through that account's online agent (native region IP, automatic fallback to direct).
+//!   3. Remote shell command execution (`POST /api/agents/{id}/exec`) for server control & SSH key repair.
+
+use crate::api::{ApiError, ApiResult, AppState, save};
+use crate::config::AgentNodeConfig;
+use anyhow::{Context, Result, anyhow};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use uuid::Uuid;
+
+// ============================================================
+// Wire types
+// ============================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentMetrics {
+    pub hostname: String,
+    pub os: String,
+    pub arch: String,
+    pub public_ip: Option<String>,
+    pub cpu_pct: f32,
+    pub mem_used_mb: u64,
+    pub mem_total_mb: u64,
+    pub disk_used_gb: f32,
+    pub disk_total_gb: f32,
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
+    pub uptime_sec: u64,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentTask {
+    HttpProxy {
+        req_id: String,
+        method: String,
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Option<String>,
+    },
+    Exec {
+        req_id: String,
+        command: String,
+        timeout_sec: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentTaskResult {
+    HttpProxy {
+        status: u16,
+        body: String,
+        error: Option<String>,
+    },
+    Exec {
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+        duration_ms: u64,
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentView {
+    pub id: String,
+    pub name: String,
+    pub account_id: Option<String>,
+    pub account_name: Option<String>,
+    pub created_at: String,
+    pub online: bool,
+    pub last_seen_at: Option<String>,
+    pub metrics: Option<AgentMetrics>,
+}
+
+// ============================================================
+// Server-side AgentHub (global singleton, like cache/automation)
+// ============================================================
+
+struct LiveAgent {
+    account_id: Option<String>,
+    last_seen: Instant,
+    last_seen_iso: String,
+    metrics: AgentMetrics,
+    tx: mpsc::Sender<AgentTask>,
+    rx: Arc<Mutex<mpsc::Receiver<AgentTask>>>,
+}
+
+pub struct AgentHub {
+    live: RwLock<HashMap<String, LiveAgent>>,
+    pending: Mutex<HashMap<String, oneshot::Sender<AgentTaskResult>>>,
+}
+
+static HUB: OnceLock<AgentHub> = OnceLock::new();
+
+pub fn hub() -> &'static AgentHub {
+    HUB.get_or_init(|| AgentHub {
+        live: RwLock::new(HashMap::new()),
+        pending: Mutex::new(HashMap::new()),
+    })
+}
+
+const ONLINE_WINDOW: Duration = Duration::from_secs(35);
+
+impl AgentHub {
+    async fn upsert_heartbeat(&self, agent_id: &str, account_id: Option<String>, metrics: AgentMetrics) {
+        let now = Instant::now();
+        let iso = Utc::now().to_rfc3339();
+        let mut map = self.live.write().await;
+        if let Some(a) = map.get_mut(agent_id) {
+            a.account_id = account_id;
+            a.last_seen = now;
+            a.last_seen_iso = iso;
+            a.metrics = metrics;
+        } else {
+            let (tx, rx) = mpsc::channel(32);
+            map.insert(
+                agent_id.to_string(),
+                LiveAgent {
+                    account_id,
+                    last_seen: now,
+                    last_seen_iso: iso,
+                    metrics,
+                    tx,
+                    rx: Arc::new(Mutex::new(rx)),
+                },
+            );
+        }
+    }
+
+    async fn poll_receiver(&self, agent_id: &str, account_id: Option<String>) -> Arc<Mutex<mpsc::Receiver<AgentTask>>> {
+        let mut map = self.live.write().await;
+        let now = Instant::now();
+        let iso = Utc::now().to_rfc3339();
+        if let Some(a) = map.get_mut(agent_id) {
+            a.last_seen = now;
+            a.last_seen_iso = iso;
+            return a.rx.clone();
+        }
+        let (tx, rx) = mpsc::channel(32);
+        let rx = Arc::new(Mutex::new(rx));
+        map.insert(
+            agent_id.to_string(),
+            LiveAgent {
+                account_id,
+                last_seen: now,
+                last_seen_iso: iso,
+                metrics: AgentMetrics::default(),
+                tx,
+                rx: rx.clone(),
+            },
+        );
+        rx
+    }
+
+    async fn dispatch(&self, agent_id: &str, task: AgentTask, timeout: Duration) -> Result<AgentTaskResult> {
+        let req_id = match &task {
+            AgentTask::HttpProxy { req_id, .. } | AgentTask::Exec { req_id, .. } => req_id.clone(),
+        };
+        let tx = {
+            let map = self.live.read().await;
+            let a = map.get(agent_id).ok_or_else(|| anyhow!("Agent 不在线"))?;
+            if a.last_seen.elapsed() > ONLINE_WINDOW {
+                return Err(anyhow!("Agent 已离线"));
+            }
+            a.tx.clone()
+        };
+        let (res_tx, res_rx) = oneshot::channel();
+        self.pending.lock().await.insert(req_id.clone(), res_tx);
+        if tx.send(task).await.is_err() {
+            self.pending.lock().await.remove(&req_id);
+            return Err(anyhow!("发送任务到 Agent 失败"));
+        }
+        match tokio::time::timeout(timeout, res_rx).await {
+            Ok(Ok(res)) => Ok(res),
+            Ok(Err(_)) => Err(anyhow!("Agent 连接中断")),
+            Err(_) => {
+                self.pending.lock().await.remove(&req_id);
+                Err(anyhow!("Agent 执行超时"))
+            }
+        }
+    }
+
+    async fn complete(&self, req_id: &str, result: AgentTaskResult) {
+        if let Some(tx) = self.pending.lock().await.remove(req_id) {
+            let _ = tx.send(result);
+        }
+    }
+
+    /// Find an online agent bound to `account_id` and forward an HTTP request through it.
+    /// Returns `None` if no online agent exists for that account (caller falls back to direct).
+    pub async fn proxy_for_account(
+        &self,
+        account_id: &str,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: Option<String>,
+    ) -> Option<Result<(u16, String)>> {
+        let agent_id = {
+            let map = self.live.read().await;
+            map.iter()
+                .find(|(_, a)| a.account_id.as_deref() == Some(account_id) && a.last_seen.elapsed() <= ONLINE_WINDOW)
+                .map(|(id, _)| id.clone())
+        }?;
+        let req_id = Uuid::new_v4().to_string();
+        let task = AgentTask::HttpProxy {
+            req_id,
+            method: method.to_string(),
+            url: url.to_string(),
+            headers,
+            body,
+        };
+        match self.dispatch(&agent_id, task, Duration::from_secs(40)).await {
+            Ok(AgentTaskResult::HttpProxy { status, body, error }) => {
+                if let Some(err) = error {
+                    Some(Err(anyhow!("Agent 代理请求失败: {}", err)))
+                } else {
+                    Some(Ok((status, body)))
+                }
+            }
+            Ok(_) => Some(Err(anyhow!("Agent 返回类型不匹配"))),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    pub async fn remove(&self, agent_id: &str) {
+        self.live.write().await.remove(agent_id);
+    }
+}
+
+// ============================================================
+// Axum Routes: Public (agent-token authenticated) + Admin (panel-authenticated)
+// ============================================================
+
+pub fn agent_protocol_routes() -> Router<AppState> {
+    Router::new()
+        .route("/agent/heartbeat", post(agent_heartbeat))
+        .route("/agent/poll", get(agent_poll))
+        .route("/agent/result/{req_id}", post(agent_result))
+}
+
+pub fn admin_routes() -> Router<AppState> {
+    Router::new()
+        .route("/agents", get(list_agents).post(create_agent))
+        .route("/agents/{id}", delete(delete_agent))
+        .route("/agents/{id}/exec", post(exec_on_agent))
+}
+
+async fn authenticate_agent(state: &AppState, headers: &HeaderMap) -> Option<AgentNodeConfig> {
+    let tok = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)?;
+    if tok.is_empty() {
+        return None;
+    }
+    let cfg = state.config.read().await;
+    cfg.agents
+        .iter()
+        .find(|a| crate::crypto::constant_eq(a.token.as_bytes(), tok.as_bytes()))
+        .cloned()
+}
+
+async fn agent_heartbeat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(metrics): Json<AgentMetrics>,
+) -> Response {
+    let Some(node) = authenticate_agent(&state, &headers).await else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid agent token" }))).into_response();
+    };
+    hub().upsert_heartbeat(&node.id, node.account_id, metrics).await;
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+}
+
+async fn agent_poll(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(node) = authenticate_agent(&state, &headers).await else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid agent token" }))).into_response();
+    };
+    let rx = hub().poll_receiver(&node.id, node.account_id).await;
+    let mut guard = rx.lock().await;
+    match tokio::time::timeout(Duration::from_secs(25), guard.recv()).await {
+        Ok(Some(task)) => (StatusCode::OK, Json(task)).into_response(),
+        _ => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+async fn agent_result(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(req_id): Path<String>,
+    Json(result): Json<AgentTaskResult>,
+) -> Response {
+    if authenticate_agent(&state, &headers).await.is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid agent token" }))).into_response();
+    }
+    hub().complete(&req_id, result).await;
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+}
+
+async fn list_agents(State(state): State<AppState>) -> ApiResult<Vec<AgentView>> {
+    let (nodes, acc_names): (Vec<AgentNodeConfig>, HashMap<String, String>) = {
+        let cfg = state.config.read().await;
+        let names = cfg.accounts.iter().map(|a| (a.id.clone(), a.label())).collect();
+        (cfg.agents.clone(), names)
+    };
+    let live = hub().live.read().await;
+    let out = nodes
+        .into_iter()
+        .map(|n| {
+            let l = live.get(&n.id);
+            let online = l.map(|x| x.last_seen.elapsed() <= ONLINE_WINDOW).unwrap_or(false);
+            AgentView {
+                id: n.id,
+                name: n.name,
+                account_name: n.account_id.as_ref().and_then(|id| acc_names.get(id).cloned()),
+                account_id: n.account_id,
+                created_at: n.created_at,
+                online,
+                last_seen_at: l.map(|x| x.last_seen_iso.clone()),
+                metrics: l.map(|x| x.metrics.clone()),
+            }
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct CreateAgentReq {
+    name: String,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    server_url: Option<String>,
+}
+
+async fn create_agent(State(state): State<AppState>, Json(req): Json<CreateAgentReq>) -> ApiResult<Value> {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err(ApiError(anyhow!("节点名称不能为空")));
+    }
+    let account_id = req.account_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let token = hex::encode(crate::crypto::random_bytes::<24>());
+    let node = AgentNodeConfig {
+        id: Uuid::new_v4().to_string(),
+        name: name.clone(),
+        account_id: account_id.clone(),
+        token: token.clone(),
+        created_at: Utc::now().to_rfc3339(),
+    };
+    {
+        let mut cfg = state.config.write().await;
+        cfg.agents.push(node.clone());
+        save(&state, &cfg).await?;
+    }
+    let srv = req
+        .server_url
+        .as_deref()
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://YOUR_PANEL_URL");
+    let run_cmd = format!(
+        "oci-pilot agent --server '{}' --token '{}'",
+        srv, token
+    );
+    let install_cmd = format!(
+        "curl -fsSL https://github.com/xirichuyi/oci-pilot/releases/latest/download/oci-pilot-linux-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') -o /usr/local/bin/oci-pilot && chmod +x /usr/local/bin/oci-pilot && cat >/etc/systemd/system/oci-pilot-agent.service <<'EOF'\n[Unit]\nDescription=OCI Pilot Agent\nAfter=network-online.target\n[Service]\nExecStart=/usr/local/bin/oci-pilot agent --server {srv} --token {token}\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\nEOF\nsystemctl daemon-reload && systemctl enable --now oci-pilot-agent"
+    );
+    Ok(Json(json!({
+        "id": node.id,
+        "name": node.name,
+        "account_id": node.account_id,
+        "token": token,
+        "run_cmd": run_cmd,
+        "install_cmd": install_cmd,
+    })))
+}
+
+async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    {
+        let mut cfg = state.config.write().await;
+        cfg.agents.retain(|a| a.id != id);
+        save(&state, &cfg).await?;
+    }
+    hub().remove(&id).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ExecReq {
+    command: String,
+    #[serde(default = "default_exec_timeout")]
+    timeout_sec: u64,
+}
+fn default_exec_timeout() -> u64 {
+    30
+}
+
+async fn exec_on_agent(Path(id): Path<String>, Json(req): Json<ExecReq>) -> ApiResult<Value> {
+    let cmd = req.command.trim().to_string();
+    if cmd.is_empty() {
+        return Err(ApiError(anyhow!("命令不能为空")));
+    }
+    let timeout_sec = req.timeout_sec.clamp(3, 180);
+    let task = AgentTask::Exec {
+        req_id: Uuid::new_v4().to_string(),
+        command: cmd,
+        timeout_sec,
+    };
+    match hub().dispatch(&id, task, Duration::from_secs(timeout_sec + 10)).await? {
+        AgentTaskResult::Exec {
+            exit_code,
+            stdout,
+            stderr,
+            duration_ms,
+            error,
+        } => Ok(Json(json!({
+            "exit_code": exit_code,
+            "stdout": stdout,
+            "stderr": stderr,
+            "duration_ms": duration_ms,
+            "error": error,
+        }))),
+        _ => Err(ApiError(anyhow!("Agent 返回类型错误"))),
+    }
+}
+
+// ============================================================
+// Agent Client (`oci-pilot agent --server <URL> --token <TOKEN>`)
+// ============================================================
+
+pub async fn run_agent(server: String, token: String) -> Result<()> {
+    let base = server.trim().trim_end_matches('/').to_string();
+    let auth = format!("Bearer {}", token.trim());
+    let poll_http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(35))
+        .build()
+        .context("build agent poll client")?;
+    let proxy_http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("build agent proxy client")?;
+
+    tracing::info!("OCI Pilot Agent starting -> {}", base);
+
+    // 1. Heartbeat loop
+    {
+        let base = base.clone();
+        let auth = auth.clone();
+        let http = proxy_http.clone();
+        tokio::spawn(async move {
+            let mut cached_ip: Option<String> = None;
+            let mut ip_tick: u64 = 0;
+            loop {
+                if ip_tick % 30 == 0 || cached_ip.is_none() {
+                    if let Ok(r) = http.get("https://api.ipify.org").timeout(Duration::from_secs(5)).send().await {
+                        if let Ok(ip) = r.text().await {
+                            let ip = ip.trim().to_string();
+                            if !ip.is_empty() {
+                                cached_ip = Some(ip);
+                            }
+                        }
+                    }
+                }
+                ip_tick = ip_tick.wrapping_add(1);
+                let metrics = collect_metrics(cached_ip.clone()).await;
+                let _ = http
+                    .post(format!("{}/api/agent/heartbeat", base))
+                    .header("Authorization", &auth)
+                    .json(&metrics)
+                    .send()
+                    .await;
+                tokio::time::sleep(Duration::from_secs(8)).await;
+            }
+        });
+    }
+
+    // 2. Long-poll task loop
+    loop {
+        let resp = poll_http
+            .get(format!("{}/api/agent/poll", base))
+            .header("Authorization", &auth)
+            .send()
+            .await;
+        match resp {
+            Ok(r) if r.status() == StatusCode::NO_CONTENT => continue,
+            Ok(r) if r.status() == StatusCode::UNAUTHORIZED => {
+                tracing::error!("Agent token rejected (HTTP 401); retrying in 15s");
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+            Ok(r) if r.status().is_success() => {
+                if let Ok(task) = r.json::<AgentTask>().await {
+                    let base = base.clone();
+                    let auth = auth.clone();
+                    let http = proxy_http.clone();
+                    tokio::spawn(async move {
+                        let (req_id, result) = execute_task(&http, task).await;
+                        let _ = http
+                            .post(format!("{}/api/agent/result/{}", base, req_id))
+                            .header("Authorization", &auth)
+                            .json(&result)
+                            .send()
+                            .await;
+                    });
+                }
+            }
+            Ok(r) => {
+                tracing::warn!("Agent poll HTTP {}; retrying in 5s", r.status());
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            Err(e) => {
+                tracing::warn!("Agent poll error: {}; reconnecting in 5s", e);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+    }
+}
+
+async fn execute_task(http: &reqwest::Client, task: AgentTask) -> (String, AgentTaskResult) {
+    match task {
+        AgentTask::HttpProxy {
+            req_id,
+            method,
+            url,
+            headers,
+            body,
+        } => {
+            let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
+            let mut rb = http.request(m, &url);
+            for (k, v) in headers {
+                if !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("content-length") {
+                    rb = rb.header(k, v);
+                }
+            }
+            if let Some(b) = body {
+                rb = rb.body(b);
+            }
+            let res = match rb.send().await {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    let text = r.text().await.unwrap_or_default();
+                    AgentTaskResult::HttpProxy {
+                        status,
+                        body: text,
+                        error: None,
+                    }
+                }
+                Err(e) => AgentTaskResult::HttpProxy {
+                    status: 0,
+                    body: String::new(),
+                    error: Some(e.to_string()),
+                },
+            };
+            (req_id, res)
+        }
+        AgentTask::Exec {
+            req_id,
+            command,
+            timeout_sec,
+        } => {
+            let start = Instant::now();
+            let fut = tokio::process::Command::new("sh").arg("-c").arg(&command).output();
+            let res = match tokio::time::timeout(Duration::from_secs(timeout_sec), fut).await {
+                Ok(Ok(out)) => AgentTaskResult::Exec {
+                    exit_code: out.status.code().unwrap_or(-1),
+                    stdout: String::from_utf8_lossy(&out.stdout).chars().take(16000).collect(),
+                    stderr: String::from_utf8_lossy(&out.stderr).chars().take(8000).collect(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    error: None,
+                },
+                Ok(Err(e)) => AgentTaskResult::Exec {
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    error: Some(e.to_string()),
+                },
+                Err(_) => AgentTaskResult::Exec {
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    error: Some(format!("命令执行超时（>{}s）", timeout_sec)),
+                },
+            };
+            (req_id, res)
+        }
+    }
+}
+
+async fn collect_metrics(public_ip: Option<String>) -> AgentMetrics {
+    let cpu_pct = sample_cpu_pct().await;
+    let (mem_used_mb, mem_total_mb) = read_mem_mb();
+    let (disk_used_gb, disk_total_gb) = read_root_disk_gb().await;
+    let (net_rx_bytes, net_tx_bytes) = read_net_bytes();
+    let uptime_sec = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .map(|v| v as u64)
+        .unwrap_or(0);
+    let hostname = std::fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    AgentMetrics {
+        hostname,
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        public_ip,
+        cpu_pct,
+        mem_used_mb,
+        mem_total_mb,
+        disk_used_gb,
+        disk_total_gb,
+        net_rx_bytes,
+        net_tx_bytes,
+        uptime_sec,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
+fn read_cpu_ticks() -> Option<(u64, u64)> {
+    let line = std::fs::read_to_string("/proc/stat").ok()?.lines().next()?.to_string();
+    let nums: Vec<u64> = line.split_whitespace().skip(1).filter_map(|s| s.parse().ok()).collect();
+    if nums.len() < 4 {
+        return None;
+    }
+    let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
+    let total: u64 = nums.iter().sum();
+    Some((idle, total))
+}
+
+async fn sample_cpu_pct() -> f32 {
+    let Some((i1, t1)) = read_cpu_ticks() else { return 0.0 };
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let Some((i2, t2)) = read_cpu_ticks() else { return 0.0 };
+    let dt = t2.saturating_sub(t1);
+    let di = i2.saturating_sub(i1);
+    if dt == 0 {
+        0.0
+    } else {
+        (((dt - di) as f64 / dt as f64) * 1000.0).round() as f32 / 10.0
+    }
+}
+
+fn read_mem_mb() -> (u64, u64) {
+    let Ok(txt) = std::fs::read_to_string("/proc/meminfo") else { return (0, 0) };
+    let mut total = 0u64;
+    let mut avail = 0u64;
+    for line in txt.lines() {
+        if let Some(v) = line.strip_prefix("MemTotal:") {
+            total = v.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("MemAvailable:") {
+            avail = v.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        }
+    }
+    (total.saturating_sub(avail) / 1024, total / 1024)
+}
+
+async fn read_root_disk_gb() -> (f32, f32) {
+    let Ok(out) = tokio::process::Command::new("df").args(["-B1", "/"]).output().await else {
+        return (0.0, 0.0);
+    };
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let Some(line) = txt.lines().nth(1) else { return (0.0, 0.0) };
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    if cols.len() < 4 {
+        return (0.0, 0.0);
+    }
+    let total = cols[1].parse::<f64>().unwrap_or(0.0) / 1e9;
+    let used = cols[2].parse::<f64>().unwrap_or(0.0) / 1e9;
+    (((used * 10.0).round() / 10.0) as f32, ((total * 10.0).round() / 10.0) as f32)
+}
+
+fn read_net_bytes() -> (u64, u64) {
+    let Ok(txt) = std::fs::read_to_string("/proc/net/dev") else { return (0, 0) };
+    let mut rx = 0u64;
+    let mut tx = 0u64;
+    for line in txt.lines().skip(2) {
+        let Some((iface, rest)) = line.split_once(':') else { continue };
+        if iface.trim() == "lo" {
+            continue;
+        }
+        let cols: Vec<u64> = rest.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+        if cols.len() >= 9 {
+            rx = rx.saturating_add(cols[0]);
+            tx = tx.saturating_add(cols[8]);
+        }
+    }
+    (rx, tx)
+}

@@ -13,6 +13,8 @@ import { Dashboard } from './pages/Dashboard'
 import { GrabberPage } from './pages/grabber/GrabberPage'
 import { InstanceDetail } from './pages/instances/InstanceDetail'
 import { InstancesPage } from './pages/instances/InstancesPage'
+import { SshKeysPage } from './pages/instances/SshKeysPage'
+import { AgentsPage } from './pages/agents/AgentsPage'
 import { SecurityListsPage } from './pages/network/SecurityListsPage'
 import { ReservedIpsPage } from './pages/network/ReservedIpsPage'
 import { IpHuntPage } from './pages/network/IpHuntPage'
@@ -42,6 +44,8 @@ function Page({ route }: { route: Route }) {
     case 'compute':
       if (s[1] === 'instances' && s[2] && s[3]) return <InstanceDetail key={key} accountId={s[2]} instanceId={s[3]} />
       if (s[1] === 'instances') return <InstancesPage route={route} />
+      if (s[1] === 'ssh-keys') return <SshKeysPage />
+      if (s[1] === 'agents') return <AgentsPage />
       if (s[1] === 'grabber') return <GrabberPage route={route} />
       if (s[1] === 'tasks') return <IpHuntPage key={route.query.get('kind') ?? ''} route={route} />
       break

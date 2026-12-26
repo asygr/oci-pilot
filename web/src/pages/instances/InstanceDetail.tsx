@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ArrowLeft, ChevronDown, Globe, Play, Power, RefreshCw, RotateCw, Server, Square, Terminal } from 'lucide-react'
+import { ArrowLeft, ChevronDown, Download, Globe, Play, Power, RefreshCw, RotateCw, Server, Square, Terminal } from 'lucide-react'
 import { api, FleetInstance } from '../../api'
 import { useCrumb } from '../../app/Shell'
 import { useApp } from '../../app/store'
@@ -8,6 +8,7 @@ import { useAsync, useInterval } from '../../lib/hooks'
 import { href } from '../../lib/router'
 import { Copyable, CopyButton, EmptyState, ErrorBanner, KV, Section, StateBadge, Tabs } from '../../ui/bits'
 import { Menu } from '../../ui/Menu'
+import { findKey, useKeyExport, useSshKeys } from '../../ui/SshKeySelect'
 import { sshCmd, useInstanceActions } from './actions'
 import { MonitorTab } from './MonitorTab'
 import { VnicTab } from './VnicTab'
@@ -26,6 +27,9 @@ export function InstanceDetail({ accountId, instanceId }: { accountId: string; i
   }, [accountId, instanceId, acc?.name])
 
   const inst = data
+  const sshKeys = useSshKeys()
+  const exportKey = useKeyExport()
+  const sshKey = findKey(sshKeys.data ?? [], inst?.ssh_authorized_keys)
   useCrumb(inst?.display_name ?? null)
   const transitional = inst ? TRANSITIONAL.has(inst.lifecycle_state) : false
   useInterval(() => reload(true), transitional ? 4000 : null)
@@ -220,6 +224,17 @@ export function InstanceDetail({ accountId, instanceId }: { accountId: string; i
             ) : (
               <p className="text-ink-3">这台实例没有公网 IPv4。</p>
             )}
+            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-3">
+              <span className="text-ink-2">
+                创建时的密钥：
+                {sshKey ? sshKey.name : inst.ssh_authorized_keys ? '不在「SSH 密钥」库里' : '没有设置'}
+              </span>
+              {sshKey?.has_private_key && (
+                <button className="btn btn-sm" onClick={() => exportKey(sshKey.id)}>
+                  <Download /> 导出私钥
+                </button>
+              )}
+            </div>
           </Section>
           <Section title="串口控制台">
             <p className="mb-3 text-ink-2">SSH 失联、防火墙或网络配置出错时，可通过串口直接进入系统终端救援。</p>

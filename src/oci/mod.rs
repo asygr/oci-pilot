@@ -224,6 +224,37 @@ impl OciClient {
         );
 
         let url = format!("https://{}{}", host, path_and_query);
+
+        // Route through this account's online Agent when enabled (falls back to direct if offline).
+        if self.account.use_agent_proxy {
+            let mut hdrs = vec![
+                ("date".to_string(), date.clone()),
+                ("host".to_string(), host.to_string()),
+                ("authorization".to_string(), auth_header.clone()),
+            ];
+            let body_str = if let Some(ref bytes) = body_bytes {
+                hdrs.push(("content-type".to_string(), "application/json".to_string()));
+                hdrs.push(("x-content-sha256".to_string(), content_sha256.clone()));
+                Some(String::from_utf8_lossy(bytes).to_string())
+            } else {
+                None
+            };
+            if let Some(proxied) = crate::agent::hub()
+                .proxy_for_account(&self.account.id, method.as_str(), &url, hdrs, body_str)
+                .await
+            {
+                let (status, text) = proxied?;
+                let ok = (200..300).contains(&status);
+                let json = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
+                return Ok(OciResponse {
+                    status,
+                    ok,
+                    body: json,
+                    next_page: None,
+                });
+            }
+        }
+
         let mut req = self
             .http
             .request(method.clone(), &url)

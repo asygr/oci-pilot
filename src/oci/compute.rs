@@ -19,6 +19,9 @@ pub struct InstanceInfo {
     pub private_ip: Option<String>,
     pub ipv6: Option<String>,
     pub vnic_id: Option<String>,
+    /// authorized_keys the instance was launched with
+    #[serde(default)]
+    pub ssh_authorized_keys: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,8 +104,14 @@ pub async fn list_instances_enriched(client: &OciClient) -> Result<Vec<InstanceI
             }
         }
 
+        let ssh_authorized_keys = inst
+            .get("metadata")
+            .and_then(|m| m.get("ssh_authorized_keys"))
+            .and_then(Value::as_str)
+            .map(String::from);
         let sc = inst.get("shapeConfig");
         out.push(InstanceInfo {
+            ssh_authorized_keys,
             id,
             display_name: inst
                 .get("displayName")
@@ -399,6 +408,9 @@ pub struct CreateInstanceReq {
     pub boot_volume_vpus_per_gb: Option<i64>,
     #[serde(default)]
     pub ssh_public_key: Option<String>,
+    /// Key of the SSH key library; "auto" = generate a new pair for this instance.
+    #[serde(default)]
+    pub ssh_key_id: Option<String>,
     #[serde(default)]
     pub cloud_init_script: Option<String>,
     #[serde(default = "d_true")]
@@ -411,22 +423,31 @@ fn d_true() -> bool {
     true
 }
 
+/// Oracle turned the launch down, so no instance exists (unlike a timeout, which proves nothing).
+#[derive(Debug)]
+pub struct LaunchRejected(String);
+impl std::fmt::Display for LaunchRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for LaunchRejected {}
+
 /// Single launch attempt. On capacity errors the caller should suggest the grabber.
-pub async fn create_instance(client: &OciClient, req: &CreateInstanceReq, default_ssh: Option<&str>) -> Result<Value> {
+pub async fn create_instance(client: &OciClient, req: &CreateInstanceReq, ssh_public_key: &str) -> Result<Value> {
     use base64::Engine as _;
     let subnet_id = match req.subnet_id.clone().filter(|s| !s.trim().is_empty()) {
         Some(s) => s,
         None => crate::oci::network::list_subnets(client)
-            .await?
+            .await
+            .map_err(|e| LaunchRejected(format!("读取子网失败：{:#}", e)))?
             .into_iter()
             .find(|s| !s.prohibit_public_ip)
-            .ok_or_else(|| anyhow::anyhow!("该区域没有公有子网，请先初始化网络"))?
+            .ok_or_else(|| LaunchRejected("该区域没有公有子网，请先初始化网络".into()))?
             .id,
     };
     let mut metadata = serde_json::Map::new();
-    if let Some(k) = req.ssh_public_key.as_deref().filter(|s| !s.trim().is_empty()).or(default_ssh) {
-        metadata.insert("ssh_authorized_keys".into(), json!(k.trim()));
-    }
+    metadata.insert("ssh_authorized_keys".into(), json!(ssh_public_key.trim()));
     if let Some(sc) = req.cloud_init_script.as_deref().filter(|s| !s.trim().is_empty()) {
         metadata.insert("user_data".into(), json!(base64::engine::general_purpose::STANDARD.encode(sc.as_bytes())));
     }
@@ -449,8 +470,13 @@ pub async fn create_instance(client: &OciClient, req: &CreateInstanceReq, defaul
     let resp = launch_instance_raw(client, &payload).await?;
     if !resp.ok {
         let msg = resp.body.get("message").and_then(Value::as_str).unwrap_or("unknown error");
-        let hint = if msg.to_ascii_lowercase().contains("capacity") { "（资源不足，建议改用抢机任务持续重试）" } else { "" };
-        anyhow::bail!("创建失败 HTTP {}: {}{}", resp.status, msg, hint);
+        let no_capacity = msg.to_ascii_lowercase().contains("capacity");
+        let hint = if no_capacity { "（资源不足，建议改用抢机任务持续重试）" } else { "" };
+        let text = format!("创建失败 HTTP {}: {}{}", resp.status, msg, hint);
+        if no_capacity || (400..500).contains(&resp.status) {
+            return Err(LaunchRejected(text).into());
+        }
+        anyhow::bail!(text);
     }
     Ok(resp.body)
 }

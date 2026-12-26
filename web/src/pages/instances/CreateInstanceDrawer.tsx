@@ -10,6 +10,7 @@ import { Field } from '../../ui/bits'
 import { Drawer } from '../../ui/overlay'
 import { useToast } from '../../ui/toast'
 import { Select } from '../../ui/Select'
+import { choiceIncomplete, choicePayload, NO_CHOICE, SshKeySelect, useKeyExport, useSshKeys } from '../../ui/SshKeySelect'
 
 const SHAPES = [
   { id: 'VM.Standard.A1.Flex', label: 'Ampere A1（ARM）', flex: true, free: true, maxC: 4, memPerC: 6 },
@@ -55,7 +56,9 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
   const [disk, setDisk] = useState(50)
   const [vpus, setVpus] = useState(10)
   const [name, setName] = useState('')
-  const [ssh, setSsh] = useState('')
+  const [ssh, setSsh] = useState(NO_CHOICE)
+  const sshKeys = useSshKeys(open)
+  const exportKey = useKeyExport()
   const [cloudInit, setCloudInit] = useState('')
   const [publicIp, setPublicIp] = useState(true)
   const [advanced, setAdvanced] = useState(false)
@@ -122,11 +125,12 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
         subnet_id: subnet || undefined,
         boot_volume_gb: disk,
         boot_volume_vpus_per_gb: vpus,
-        ssh_public_key: ssh.trim() || undefined,
+        ...choicePayload(ssh),
         cloud_init_script: cloudInit.trim() || undefined,
         assign_public_ip: publicIp,
       })
-      toast(`已提交创建「${r.displayName}」，几分钟后进入运行状态`)
+      const file = r.ssh_key?.generated && r.ssh_key.id ? await exportKey(r.ssh_key.id) : null
+      toast(`已提交创建「${r.displayName}」，几分钟后进入运行状态${file ? `。已生成新密钥并下载 ${file}` : ''}`)
       onCreated()
       onClose()
     } catch (e) {
@@ -154,7 +158,7 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
           <button className="btn" onClick={onClose}>
             取消
           </button>
-          <button className="btn btn-primary" onClick={submit} disabled={busy || !imageId || !ad || Boolean(noSubnet)}>
+          <button className="btn btn-primary" onClick={submit} disabled={busy || !imageId || !ad || Boolean(noSubnet) || choiceIncomplete(ssh)}>
             <Plus /> {busy ? '创建中…' : '创建'}
           </button>
         </>
@@ -300,6 +304,9 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
             <Field label="实例名称">
               <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={autoName} />
             </Field>
+            <Field label="SSH 密钥" className="sm:col-span-2">
+              <SshKeySelect value={ssh} onChange={setSsh} keys={sshKeys.data ?? []} accountKeys={[account?.default_ssh_pub_key]} />
+            </Field>
           </div>
           {noSubnet && <p className="mt-2 text-[12px] text-warn">该区域还没有子网，请先到「网络 › 安全列表」点击「初始化网络」。</p>}
           <label className="mt-3 flex items-center gap-2 text-[13px]">
@@ -307,13 +314,10 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
           </label>
           <button type="button" className="mt-4 inline-flex items-center gap-1 text-[13px] font-medium text-ink-2 hover:text-ink" onClick={() => setAdvanced((v) => !v)}>
             {advanced ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-            SSH 公钥与初始化脚本
+            初始化脚本
           </button>
           {advanced && (
             <div className="mt-3 space-y-3">
-              <Field label="SSH 公钥" hint={account?.default_ssh_pub_key ? '留空则使用账号的默认公钥' : '账号没有默认公钥，建议填写'}>
-                <textarea rows={3} className="textarea mono" value={ssh} onChange={(e) => setSsh(e.target.value)} placeholder="ssh-ed25519 AAAA…" />
-              </Field>
               <Field label="Cloud-init 脚本" hint="首次开机时执行，例如开启 root 密码登录、安装软件">
                 <textarea rows={5} className="textarea mono" value={cloudInit} onChange={(e) => setCloudInit(e.target.value)} placeholder={'#!/bin/bash\n…'} />
               </Field>

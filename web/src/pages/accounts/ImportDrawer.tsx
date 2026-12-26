@@ -4,6 +4,7 @@ import { api } from '../../api'
 import { errMsg } from '../../lib/hooks'
 import { Field, Tabs } from '../../ui/bits'
 import { Drawer } from '../../ui/overlay'
+import { AccountKeySelect, useSshKeys } from '../../ui/SshKeySelect'
 import { useToast } from '../../ui/toast'
 import { QuickImport } from './QuickImport'
 
@@ -82,6 +83,7 @@ export function ImportDrawer({ open, onClose, onImported }: { open: boolean; onC
   const [ini, setIni] = useState('')
   const [pem, setPem] = useState('')
   const [ssh, setSsh] = useState('')
+  const sshKeys = useSshKeys(open)
   const [proxy, setProxy] = useState('')
   const [files, setFiles] = useState<{ stem: string; ini?: string; pem?: string }[]>([])
   const [over, setOver] = useState(false)
@@ -196,8 +198,8 @@ export function ImportDrawer({ open, onClose, onImported }: { open: boolean; onC
             <Field label="备注名" hint="留空则使用租户名">
               <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
             </Field>
-            <Field label="默认 SSH 公钥" hint="抢机和重装时默认注入">
-              <input className="input mono" value={ssh} onChange={(e) => setSsh(e.target.value)} placeholder="ssh-ed25519 AAAA…" />
+            <Field label="默认 SSH 密钥" hint="创建实例和抢机时使用">
+              <AccountKeySelect value={ssh} onChange={setSsh} keys={sshKeys.data ?? []} />
             </Field>
             <Field label="出口代理（可选）" hint="该账号的 API 请求经过此代理" className="sm:col-span-2">
               <input className="input mono" value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder="socks5h://user:pass@host:1080" />
@@ -256,8 +258,8 @@ export function ImportDrawer({ open, onClose, onImported }: { open: boolean; onC
             </div>
           )}
 
-          <Field label="默认 SSH 公钥（应用于本次导入的全部账号）">
-            <input className="input mono" value={ssh} onChange={(e) => setSsh(e.target.value)} placeholder="ssh-ed25519 AAAA…" />
+          <Field label="默认 SSH 密钥（应用于本次导入的全部账号）">
+            <AccountKeySelect value={ssh} onChange={setSsh} keys={sshKeys.data ?? []} />
           </Field>
           <Field label="出口代理（可选，应用于本次导入的全部账号）" hint="建议每个账号用不同代理，导入后可在账号「编辑」里单独修改">
             <input className="input mono" value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder="socks5h://user:pass@host:1080" />

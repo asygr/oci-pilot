@@ -4,6 +4,7 @@ use crate::config::{
 use crate::crypto;
 use crate::grabber::{GrabRequest, GrabberManager};
 use crate::notify;
+use crate::sshkeys;
 use crate::oci::{OciClient, compute, governance, identity, network, publicip, storage};
 use crate::tasks::{HuntParams, TaskManager};
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
@@ -167,6 +168,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/backup/import", post(backup_import))
         .merge(crate::api_ext::routes())
         .merge(crate::quick_import::routes())
+        .merge(crate::sshkeys::routes())
+        .merge(crate::agent::admin_routes())
         .layer(middleware::from_fn_with_state(state.clone(), crate::cache::cache_middleware))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
@@ -174,7 +177,7 @@ pub fn build_router(state: AppState) -> Router {
     let spa = ServeDir::new(&web_dist).not_found_service(ServeFile::new(web_dist.join("index.html")));
 
     Router::new()
-        .nest("/api", public_auth.merge(api))
+        .nest("/api", public_auth.merge(crate::agent::agent_protocol_routes()).merge(api))
         .fallback_service(spa)
         .with_state(state)
 }
@@ -295,6 +298,9 @@ fn same_identity(a: &AccountConfig, b: &AccountConfig) -> bool {
 
 async fn build_account(req: AddAccountReq) -> anyhow::Result<AccountConfig> {
     let provided = req.name.unwrap_or_default().trim().to_string();
+    if let Some(k) = &req.default_ssh_pub_key {
+        sshkeys::check_public(k)?;
+    }
     let mut acc = parse_oci_ini(provided, &req.ini_config, req.private_key_pem, req.default_ssh_pub_key.filter(|s| !s.trim().is_empty()))?;
     acc.proxy = req.proxy.filter(|p| !p.trim().is_empty());
     let client = OciClient::new(acc.clone())?;
@@ -340,6 +346,7 @@ struct UpdateAccountReq {
     note: Option<String>,
     /// "" removes the account from its group
     group: Option<String>,
+    use_agent_proxy: Option<bool>,
 }
 
 async fn update_account(State(state): State<AppState>, Path(id): Path<String>, Json(req): Json<UpdateAccountReq>) -> ApiResult<Value> {
@@ -348,6 +355,7 @@ async fn update_account(State(state): State<AppState>, Path(id): Path<String>, J
         acc.name = n.trim().to_string();
     }
     if let Some(k) = req.default_ssh_pub_key {
+        sshkeys::check_public(&k)?;
         acc.default_ssh_pub_key = Some(k.trim().to_string()).filter(|s| !s.is_empty());
     }
     if let Some(c) = req.compartment_id {
@@ -358,6 +366,9 @@ async fn update_account(State(state): State<AppState>, Path(id): Path<String>, J
     }
     if let Some(g) = req.group {
         acc.group = Some(g.trim().to_string()).filter(|s| !s.is_empty());
+    }
+    if let Some(uap) = req.use_agent_proxy {
+        acc.use_agent_proxy = uap;
     }
     let mut health = None;
     if let Some(p) = req.proxy
@@ -696,8 +707,22 @@ async fn create_instance(
     Json(req): Json<compute::CreateInstanceReq>,
 ) -> ApiResult<Value> {
     let client = client_in(&state, &id, &q.region).await?;
-    let ssh = client.account.default_ssh_pub_key.clone();
-    Ok(Json(compute::create_instance(&client, &req, ssh.as_deref()).await?))
+    let choice = sshkeys::Choice { key_id: req.ssh_key_id.clone(), public_key: req.ssh_public_key.clone() };
+    let key = sshkeys::resolve(&state, &client.account, &choice, &req.display_name).await?;
+    match compute::create_instance(&client, &req, &key.public_key).await {
+        Ok(mut v) => {
+            v["ssh_key"] = json!(key);
+            Ok(Json(v))
+        }
+        Err(e) => {
+            if e.is::<compute::LaunchRejected>() {
+                sshkeys::discard(&state, &key).await;
+            } else if key.generated {
+                return Err(e.context(format!("创建结果未知，请到实例列表确认；自动生成的密钥「{}」已保留", key.name)).into());
+            }
+            Err(e.into())
+        }
+    }
 }
 
 async fn list_ads(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<String>> {
@@ -1105,21 +1130,30 @@ async fn list_grab_jobs(State(state): State<AppState>) -> ApiResult<Vec<crate::g
     Ok(Json(state.grabber.list_jobs().await))
 }
 
-async fn start_grab_job(State(state): State<AppState>, Json(req): Json<GrabRequest>) -> ApiResult<crate::grabber::GrabJobView> {
-    let acc = find_account(&state, &req.account_id).await?;
+/// Start a job with its SSH key settled first; a key generated for a job that never started is dropped.
+async fn start_grab(state: &AppState, mut req: GrabRequest) -> anyhow::Result<crate::grabber::GrabJobView> {
+    let acc = find_account(state, &req.account_id).await?;
     let notify_cfg = state.config.read().await.notify.clone();
-    Ok(Json(state.grabber.start_job(acc, notify_cfg, req).await?))
+    let key = sshkeys::resolve_for_grab(state, &acc, &mut req).await?;
+    let res = state.grabber.start_job(acc, notify_cfg, req).await;
+    if let (Err(_), Some(k)) = (&res, &key) {
+        sshkeys::discard(state, k).await;
+    }
+    res
+}
+
+async fn start_grab_job(State(state): State<AppState>, Json(req): Json<GrabRequest>) -> ApiResult<crate::grabber::GrabJobView> {
+    Ok(Json(start_grab(&state, req).await?))
 }
 
 async fn rerun_grab_job(State(state): State<AppState>, Path(job_id): Path<String>) -> ApiResult<crate::grabber::GrabJobView> {
-    let req = state
+    let mut req = state
         .grabber
         .job_request(&job_id)
         .await
         .ok_or_else(|| anyhow::anyhow!("任务参数不完整（旧版本创建），请重新创建"))?;
-    let acc = find_account(&state, &req.account_id).await?;
-    let notify_cfg = state.config.read().await.notify.clone();
-    let job = state.grabber.start_job(acc, notify_cfg, req).await?;
+    req.depends_on_job_id = None;
+    let job = start_grab(&state, req).await?;
     state.grabber.delete_job(&job_id).await?;
     Ok(Json(job))
 }
@@ -1401,6 +1435,9 @@ async fn backup_import(State(state): State<AppState>, Json(req): Json<ImportReq>
     let incoming: AppConfig = serde_json::from_str(&plain)?;
     let mut cfg = state.config.write().await;
     let replace = req.mode.as_deref() == Some("replace");
+    let keys_before = cfg.ssh_keys.len();
+    sshkeys::merge(&mut cfg, incoming.ssh_keys, incoming.default_ssh_key_id, replace);
+    let ssh_keys_added = cfg.ssh_keys.len() - keys_before;
     let (mut added, mut skipped) = (0usize, 0usize);
     if replace {
         added = incoming.accounts.len();
@@ -1419,7 +1456,7 @@ async fn backup_import(State(state): State<AppState>, Json(req): Json<ImportReq>
         }
     }
     save(&state, &cfg).await?;
-    Ok(Json(json!({ "added": added, "skipped": skipped, "mode": if replace { "replace" } else { "merge" } })))
+    Ok(Json(json!({ "added": added, "skipped": skipped, "ssh_keys_added": ssh_keys_added, "mode": if replace { "replace" } else { "merge" } })))
 }
 
 // ============================================================
@@ -1672,12 +1709,24 @@ async fn fleet_batch_grab(State(state): State<AppState>, Json(req): Json<FleetBa
         (accs, cfg.notify.clone())
     };
     let mut set = JoinSet::new();
+    // One generated pair is shared by every account of the batch that has no key of its own.
+    let mut generated: Option<sshkeys::Resolved> = None;
+    let mut failed = Vec::new();
     for acc in accounts {
         let grabber = state.grabber.clone();
         let notify = notify_cfg.clone();
         let mut m = req.template.rest.clone();
         m.insert("account_id".into(), json!(acc.id));
-        let parsed: Result<GrabRequest, _> = serde_json::from_value(Value::Object(m));
+        let mut parsed: Result<GrabRequest, _> = serde_json::from_value(Value::Object(m));
+        if let Ok(r) = parsed.as_mut() {
+            match sshkeys::resolve_for_batch(&state, &acc, r, &mut generated).await {
+                Ok(()) => {}
+                Err(e) => {
+                    failed.push(json!({ "account": acc.label(), "error": format!("{:#}", e) }));
+                    continue;
+                }
+            }
+        }
         set.spawn(async move {
             let label = acc.label();
             let job_req = parsed.map_err(|e| (label.clone(), e.to_string()))?;
@@ -1685,14 +1734,17 @@ async fn fleet_batch_grab(State(state): State<AppState>, Json(req): Json<FleetBa
         });
     }
     let mut started = Vec::new();
-    let mut failed = Vec::new();
     while let Some(Ok(inner)) = set.join_next().await {
         match inner {
             Ok(job) => started.push(job),
             Err((acc, error)) => failed.push(json!({ "account": acc, "error": error })),
         }
     }
-    Ok(Json(json!({ "started": started, "failed": failed })))
+    if let Some(k) = generated.as_ref().filter(|_| started.is_empty()) {
+        sshkeys::discard(&state, k).await;
+        generated = None;
+    }
+    Ok(Json(json!({ "started": started, "failed": failed, "generated_key": generated })))
 }
 
 #[derive(Deserialize)]
@@ -1804,6 +1856,14 @@ pub async fn run_server(host: &str, port: u16) -> anyhow::Result<()> {
         };
         let s2 = state.clone();
         tokio::spawn(async move {
+            for (id, mut req) in s2.grabber.jobs_without_key().await {
+                let Some(acc) = accounts.iter().find(|a| a.id == req.account_id) else { continue };
+                match sshkeys::resolve_for_grab(&s2, acc, &mut req).await {
+                    Ok(Some(k)) => s2.grabber.set_request(&id, req, format!("[恢复] 任务没有指定 SSH 密钥，将使用「{}」", k.name)).await,
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("为抢机任务 {} 准备 SSH 密钥失败：{:#}", id, e),
+                }
+            }
             s2.grabber.resume_jobs(&accounts, &notify_cfg).await;
             s2.tasks.resume_all(&accounts, &notify_cfg).await;
         });

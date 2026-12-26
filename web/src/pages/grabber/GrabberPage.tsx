@@ -13,8 +13,9 @@ import { useToast } from '../../ui/toast'
 import { CreateGrabDrawer } from './CreateGrabDrawer'
 
 type Status = GrabJobView['status']
-const STATUS: Record<Status, { label: string; tone: 'info' | 'good' | 'bad' | 'neutral' }> = {
+const STATUS: Record<Status, { label: string; tone: 'info' | 'warn' | 'good' | 'bad' | 'neutral' }> = {
   RUNNING: { label: '运行中', tone: 'info' },
+  QUEUED: { label: '排队中', tone: 'warn' },
   SUCCEEDED: { label: '已成功', tone: 'good' },
   FAILED: { label: '失败', tone: 'bad' },
   STOPPED: { label: '已停止', tone: 'neutral' },
@@ -58,8 +59,8 @@ export function GrabberPage({ route }: { route: Route }) {
   const jobs = useMemo(() => data ?? [], [data])
 
   const counts = useMemo(() => {
-    const c: Record<string, number> = { ALL: jobs.length, RUNNING: 0, SUCCEEDED: 0, FAILED: 0, STOPPED: 0 }
-    for (const j of jobs) c[j.status]++
+    const c: Record<string, number> = { ALL: jobs.length, RUNNING: 0, QUEUED: 0, SUCCEEDED: 0, FAILED: 0, STOPPED: 0 }
+    for (const j of jobs) c[j.status] = (c[j.status] ?? 0) + 1
     return c
   }, [jobs])
 
@@ -237,7 +238,7 @@ export function GrabberPage({ route }: { route: Route }) {
           toolbar={
             <>
               <div className="seg" role="group" aria-label="按状态筛选">
-                {(['ALL', 'RUNNING', 'SUCCEEDED', 'FAILED', 'STOPPED'] as const).map((s) => (
+                {(['ALL', 'RUNNING', 'QUEUED', 'SUCCEEDED', 'FAILED', 'STOPPED'] as const).map((s) => (
                   <button key={s} type="button" aria-pressed={filter === s} onClick={() => setFilter(s)}>
                     {s === 'ALL' ? '全部' : STATUS[s].label}
                     <span className="ml-1 text-ink-3">{counts[s]}</span>
@@ -246,10 +247,10 @@ export function GrabberPage({ route }: { route: Route }) {
               </div>
               <SearchInput value={q} onChange={(v) => setQuery({ q: v })} placeholder="名称、账号、区域、IP…" width={220} />
               <BulkBar count={selectedJobs.length} onClear={() => setSelected([])}>
-                <button className="btn btn-sm" onClick={() => stop(selectedJobs.filter((j) => j.status === 'RUNNING'))}>
+                <button className="btn btn-sm" onClick={() => stop(selectedJobs.filter((j) => j.status === 'RUNNING' || j.status === 'QUEUED'))}>
                   <Square /> 停止
                 </button>
-                <button className="btn btn-sm btn-danger-ghost" onClick={() => setConfirmDelete(selectedJobs.filter((j) => j.status !== 'RUNNING'))}>
+                <button className="btn btn-sm btn-danger-ghost" onClick={() => setConfirmDelete(selectedJobs.filter((j) => j.status !== 'RUNNING' && j.status !== 'QUEUED'))}>
                   <Trash2 /> 删除记录
                 </button>
               </BulkBar>

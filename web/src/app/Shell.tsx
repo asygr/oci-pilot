@@ -32,6 +32,7 @@ import {
   Settings,
   ShieldCheck,
   Sun,
+  Terminal,
   Users,
   X,
 } from 'lucide-react'
@@ -57,7 +58,9 @@ export const NAV: { group: string | null; items: NavItem[] }[] = [
     group: '计算',
     items: [
       { label: '实例', lite: true, path: '/compute/instances', icon: Server, desc: '跨账号、跨区域实例列表，创建、电源、换 IP、重装' },
-      { label: '抢机任务', lite: true, path: '/compute/grabber', icon: Rocket, desc: '多可用域轮询、规格降级、限流退避的后台抢机' },
+      { label: '抢机任务', lite: true, path: '/compute/grabber', icon: Rocket, desc: '多可用域轮询、规格降级、串行排队与限流退避' },
+      { label: '节点控制', lite: true, path: '/compute/agents', icon: Terminal, desc: '轻量反向代理节点、实时监控、账号专属出口与远程命令' },
+      { label: 'SSH 密钥', lite: true, path: '/compute/ssh-keys', icon: KeyRound, desc: '项目默认密钥，生成、导入和导出登录密钥' },
       { label: '后台任务', path: '/compute/tasks', icon: ListChecks, desc: '刷 IP、救援模式等长时间运行的任务' },
       { label: '自定义镜像', path: '/storage/images', icon: Image, desc: '从实例制作镜像，用于创建或重装' },
     ],
@@ -100,7 +103,7 @@ export const NAV: { group: string | null; items: NavItem[] }[] = [
     group: '系统',
     items: [
       { label: '通知', lite: true, path: '/settings/notifications', icon: Bell, desc: 'Telegram、Bark、钉钉、飞书、企业微信等推送' },
-      { label: '安全与备份', lite: true, path: '/settings/security', icon: KeyRound, desc: '两步验证、API 令牌、加密备份、主密钥' },
+      { label: '安全与备份', lite: true, path: '/settings/security', icon: Lock, desc: '两步验证、API 令牌、加密备份、主密钥' },
       { label: '系统设置', lite: true, path: '/settings/system', icon: Settings, desc: '定时巡检、实例保活、面板密码、版本更新、外观' },
     ],
   },

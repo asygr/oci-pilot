@@ -5,6 +5,7 @@ import { useApp } from '../../app/store'
 import { errMsg } from '../../lib/hooks'
 import { Field } from '../../ui/bits'
 import { Drawer } from '../../ui/overlay'
+import { AccountKeySelect, useSshKeys } from '../../ui/SshKeySelect'
 import { useToast } from '../../ui/toast'
 
 export function EditAccountDrawer({ account, onClose }: { account: AccountSummary | null; onClose: () => void }) {
@@ -13,7 +14,9 @@ export function EditAccountDrawer({ account, onClose }: { account: AccountSummar
   const [name, setName] = useState('')
   const [note, setNote] = useState('')
   const [ssh, setSsh] = useState('')
+  const sshKeys = useSshKeys(Boolean(account))
   const [proxy, setProxy] = useState('')
+  const [useAgentProxy, setUseAgentProxy] = useState(false)
   const [compartment, setCompartment] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -23,6 +26,7 @@ export function EditAccountDrawer({ account, onClose }: { account: AccountSummar
     setNote(account.note ?? '')
     setSsh(account.default_ssh_pub_key ?? '')
     setProxy(account.proxy ?? '')
+    setUseAgentProxy(Boolean(account.use_agent_proxy))
     setCompartment(account.compartment_id ?? '')
   }, [account])
 
@@ -35,10 +39,11 @@ export function EditAccountDrawer({ account, onClose }: { account: AccountSummar
       const res = await api.updateAccount(account.id, {
         name: name.trim(),
         note,
-        default_ssh_pub_key: ssh,
+        default_ssh_pub_key: ssh.trim(),
         compartment_id: compartment,
         // Unchanged redacted value is kept server-side.
         proxy: p === (account.proxy ?? '') ? undefined : p,
+        use_agent_proxy: useAgentProxy,
       })
       if (res.health) app.mergeHealth([res.health])
       toast(res.health && p ? `已保存，通过代理连接 OCI 正常（${res.health.latency_ms}ms）` : '已保存')
@@ -83,9 +88,16 @@ export function EditAccountDrawer({ account, onClose }: { account: AccountSummar
           hint="这个账号的全部 OCI API 请求都经过该代理，避免多个账号从同一 IP 调用。支持 http / https / socks5 / socks5h，可带用户名密码。保存前会先通过代理探测一次。"
         >
           <input className="input mono" value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder="socks5h://user:pass@1.2.3.4:1080" />
+          <label className="mt-2 flex cursor-pointer items-start gap-2 text-[13px]">
+            <input type="checkbox" className="mt-0.5" checked={useAgentProxy} onChange={(e) => setUseAgentProxy(e.target.checked)} />
+            <span>
+              优先通过本账号在线 Agent 转发 API 请求
+              <span className="block text-[12px] text-ink-3">在「节点控制」中将一台机器绑定到此账号后，请求自动走该机器原生区 IP；节点离线时自动回退上方代理或直连。</span>
+            </span>
+          </label>
         </Field>
-        <Field label="默认 SSH 公钥" hint="抢机、创建实例时默认注入">
-          <textarea rows={3} className="textarea mono" value={ssh} onChange={(e) => setSsh(e.target.value)} placeholder="ssh-ed25519 AAAA…" />
+        <Field label="默认 SSH 密钥" hint="这个账号创建实例和抢机时使用，优先于项目默认">
+          <AccountKeySelect value={ssh} onChange={setSsh} keys={sshKeys.data ?? []} />
         </Field>
         <Field label="区间 OCID" hint="留空则使用租户根区间">
           <input className="input mono" value={compartment} onChange={(e) => setCompartment(e.target.value)} placeholder={account?.tenancy} />

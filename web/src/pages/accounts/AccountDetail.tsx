@@ -315,7 +315,7 @@ export function AccountDetail({ accountId }: { accountId: string }) {
               { k: '区间 OCID', v: <Copyable value={acc.compartment_id} label="区间 OCID" truncate={36} /> },
               { k: '密钥指纹', v: <Copyable value={acc.fingerprint} label="指纹" /> },
               { k: '私钥', v: acc.has_private_key ? <Badge tone="good">已保存</Badge> : <Badge tone="bad">缺失</Badge> },
-              { k: '默认 SSH 公钥', v: acc.default_ssh_pub_key ? <Copyable value={acc.default_ssh_pub_key} label="SSH 公钥" truncate={36} /> : '—' },
+              { k: '默认 SSH 公钥', v: acc.default_ssh_pub_key ? <Copyable value={acc.default_ssh_pub_key} label="SSH 公钥" truncate={36} /> : '跟随项目默认' },
             ]}
           />
         </Section>

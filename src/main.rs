@@ -1,3 +1,4 @@
+mod agent;
 mod api;
 mod auth_guard;
 mod backup;
@@ -11,6 +12,7 @@ mod health_history;
 mod tgbot;
 mod updater;
 mod selfupdate;
+mod sshkeys;
 mod tasks;
 mod grabber;
 mod notify;
@@ -47,6 +49,15 @@ enum Commands {
     },
     /// Copy config.json, master.key and job state into data/backups/<time>/ now
     Backup,
+    /// Run the reverse-tunnel node agent on a managed VPS (telemetry, OCI API egress proxy, remote exec)
+    Agent {
+        /// Panel base URL, e.g. https://panel.example.com
+        #[arg(long)]
+        server: String,
+        /// Agent token created in the panel
+        #[arg(long)]
+        token: String,
+    },
     /// Start the Web UI + REST API server
     Serve {
         #[arg(long, default_value = "0.0.0.0")]
@@ -166,6 +177,9 @@ async fn main() -> Result<()> {
     let cfg_path = default_config_path();
 
     match cli.command {
+        Commands::Agent { server, token } => {
+            agent::run_agent(server, token).await?;
+        }
         Commands::ResetPassword { keep_totp } => {
             let p = auth_guard::request_reset(keep_totp)?;
             println!("已提交重置请求（{}）。", p.display());
@@ -288,6 +302,10 @@ async fn main() -> Result<()> {
             let cfg = load_config(&cfg_path)?;
             let acc = find_account(&cfg.accounts, &account)?.clone();
             let manager = GrabberManager::default();
+            let ssh_public_key = match &resize_instance {
+                Some(_) => None,
+                None => Some(sshkeys::resolve_cli(&cfg, &acc, &display_name)?),
+            };
             let job = manager
                 .start_job(
                     acc.clone(),
@@ -303,7 +321,8 @@ async fn main() -> Result<()> {
                         os_filter: None,
                         image_id: None,
                         subnet_id: None,
-                        ssh_public_key: None,
+                        ssh_public_key,
+                        ssh_key_id: None,
                         cloud_init_script: None,
                         jitter_sec: 10,
                         region: None,
@@ -316,6 +335,7 @@ async fn main() -> Result<()> {
                         target_ocpus,
                         resize_instance_id: resize_instance,
                         resize_step: step,
+                        depends_on_job_id: None,
                     },
                 )
                 .await?;

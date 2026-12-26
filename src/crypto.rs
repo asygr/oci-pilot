@@ -43,7 +43,7 @@ pub fn random_token(n: usize) -> String {
     b.iter().map(|x| format!("{:02x}", x)).collect()
 }
 
-fn write_secret_file(path: &Path, content: &str) -> Result<()> {
+pub fn write_secret_file(path: &Path, content: &str) -> Result<()> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p)?;
     }

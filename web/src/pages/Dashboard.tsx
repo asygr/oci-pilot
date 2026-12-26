@@ -222,7 +222,7 @@ export function Dashboard() {
                       </span>
                     </span>
                     <Badge tone={j.status === 'RUNNING' ? 'info' : j.status === 'SUCCEEDED' ? 'good' : j.status === 'FAILED' ? 'bad' : 'neutral'} dot pulse={j.status === 'RUNNING'}>
-                      {{ RUNNING: '运行中', SUCCEEDED: '已成功', FAILED: '失败', STOPPED: '已停止' }[j.status]}
+                      {{ RUNNING: '运行中', QUEUED: '排队中', SUCCEEDED: '已成功', FAILED: '失败', STOPPED: '已停止' }[j.status]}
                     </Badge>
                   </li>
                 ))}

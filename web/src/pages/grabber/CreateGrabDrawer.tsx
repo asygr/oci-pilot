@@ -7,6 +7,7 @@ import { Field, SearchInput } from '../../ui/bits'
 import { Drawer } from '../../ui/overlay'
 import { useToast } from '../../ui/toast'
 import { Select } from '../../ui/Select'
+import { choiceIncomplete, choicePayload, NO_CHOICE, SshKeySelect, useKeyExport, useSshKeys } from '../../ui/SshKeySelect'
 
 const PRESETS = [
   { id: 'a1-1', label: 'ARM 1C / 6G', shape: 'VM.Standard.A1.Flex', ocpus: 1, mem: 6 },
@@ -43,8 +44,11 @@ export function CreateGrabDrawer({
   const [fallback, setFallback] = useState<GrabSpec[]>([])
   const [postOpenPorts, setPostOpenPorts] = useState(false)
   const [postEnableIpv6, setPostEnableIpv6] = useState(false)
+  const [queueAmd, setQueueAmd] = useState<0 | 1 | 2>(0)
   const [os, setOs] = useState('Canonical Ubuntu')
-  const [ssh, setSsh] = useState('')
+  const [ssh, setSsh] = useState(NO_CHOICE)
+  const sshKeys = useSshKeys(open)
+  const exportKey = useKeyExport()
   const [cloudInit, setCloudInit] = useState('')
   const [advanced, setAdvanced] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -132,7 +136,7 @@ export function CreateGrabDrawer({
         boot_volume_gb: disk,
         interval_sec: interval,
         os_filter: os,
-        ssh_public_key: ssh.trim() || undefined,
+        ...choicePayload(ssh),
         cloud_init_script: cloudInit.trim() || undefined,
         jitter_sec: jitter,
         region: region || undefined,
@@ -143,9 +147,44 @@ export function CreateGrabDrawer({
         mode,
         ...(resize ? { target_ocpus: tOcpus, target_memory_in_gbs: tMem, resize_step: step } : {}),
       })
-      toast(`已创建 ${res.started.length} 个抢机任务${res.failed.length ? `，${res.failed.length} 个失败：${res.failed.map((f) => f.account).join('、')}` : ''}`, {
-        isErr: res.started.length === 0,
-      })
+      const file = res.generated_key?.id ? await exportKey(res.generated_key.id) : null
+      let queuedCount = 0
+      if (queueAmd > 0 && res.started.length > 0) {
+        const keyPayload = res.generated_key?.id ? { ssh_key_id: res.generated_key.id } : choicePayload(ssh)
+        for (const baseJob of res.started) {
+          let prevId = baseJob.id
+          for (let k = 1; k <= queueAmd; k++) {
+            try {
+              const nextJob = await api.startGrabJob({
+                account_id: baseJob.account_id,
+                display_name: `oci-amd-micro-${k}`,
+                shape: 'VM.Standard.E2.1.Micro',
+                ocpus: 1,
+                memory_in_gbs: 1,
+                boot_volume_gb: 50,
+                interval_sec: interval,
+                jitter_sec: jitter,
+                os_filter: os,
+                ...keyPayload,
+                cloud_init_script: cloudInit.trim() || undefined,
+                region: region || undefined,
+                availability_domains: ads,
+                post_open_ports: postOpenPorts,
+                post_enable_ipv6: postEnableIpv6,
+                depends_on_job_id: prevId,
+              })
+              prevId = nextJob.id
+              queuedCount++
+            } catch {
+              break
+            }
+          }
+        }
+      }
+      toast(
+        `已创建 ${res.started.length} 个抢机任务${queuedCount ? ` + ${queuedCount} 个顺序排队 AMD 任务` : ''}${file ? `，已生成新密钥并下载 ${file}` : ''}${res.failed.length ? `，${res.failed.length} 个失败：${res.failed.map((f) => f.account).join('、')}` : ''}`,
+        { isErr: res.started.length === 0 },
+      )
       if (res.started.length) {
         onCreated?.()
         onClose()
@@ -172,7 +211,7 @@ export function CreateGrabDrawer({
           <button className="btn" onClick={onClose}>
             取消
           </button>
-          <button className="btn btn-primary" onClick={submit} disabled={busy || !ids.length}>
+          <button className="btn btn-primary" onClick={submit} disabled={busy || !ids.length || choiceIncomplete(ssh)}>
             <Rocket /> {busy ? '创建中…' : '开始抢机'}
           </button>
         </>
@@ -344,6 +383,9 @@ export function CreateGrabDrawer({
                 <option value="Oracle Linux Cloud Developer">Oracle Linux Cloud Developer</option>
               </Select>
             </Field>
+            <Field label="SSH 密钥" className="col-span-2">
+              <SshKeySelect value={ssh} onChange={setSsh} keys={sshKeys.data ?? []} accountKeys={accounts.filter((a) => ids.includes(a.id)).map((a) => a.default_ssh_pub_key)} />
+            </Field>
             <Field label="重试间隔（秒）" hint="过短容易触发 429 限流，建议 30–60">
               <input type="number" min={10} value={interval} onChange={(e) => setIntervalSec(Number(e.target.value))} className="input" />
             </Field>
@@ -371,6 +413,21 @@ export function CreateGrabDrawer({
           </div>
 
           <div className="mt-4 rounded-lg border border-line bg-surface-2 px-3.5 py-2.5">
+            <div className="mb-1.5 text-[12px] font-semibold text-ink-2">顺序抢机排队（避免同账号并发 429）</div>
+            <div className="flex flex-wrap items-center gap-2 text-[13px]">
+              <span className="text-ink-2">当前任务成功后，继续顺序排队抢：</span>
+              <div className="seg" role="group">
+                {([0, 1, 2] as const).map((n) => (
+                  <button key={n} type="button" aria-pressed={queueAmd === n} onClick={() => setQueueAmd(n)}>
+                    {n === 0 ? '不追加' : `+ ${n} 台 AMD Micro`}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <p className="mt-1 text-[11px] text-ink-3">后续任务会先处于「排队中」，等前一台抢到后再自动开始，共享本次 SSH 密钥与一条龙设置。</p>
+          </div>
+
+          <div className="mt-3 rounded-lg border border-line bg-surface-2 px-3.5 py-2.5">
             <div className="mb-1.5 text-[12px] font-semibold text-ink-2">抢到后自动执行（一条龙）</div>
             <div className="flex flex-wrap gap-4 text-[13px]">
               <label className="flex cursor-pointer items-center gap-1.5">
@@ -390,9 +447,6 @@ export function CreateGrabDrawer({
           </button>
           {advanced && (
             <div className="mt-3 space-y-3">
-              <Field label="SSH 公钥" hint="留空则使用每个账号导入时设置的默认公钥">
-                <textarea rows={3} value={ssh} onChange={(e) => setSsh(e.target.value)} placeholder="ssh-ed25519 AAAA…" className="textarea mono" />
-              </Field>
               <Field label="Cloud-init 开机脚本">
                 <textarea rows={5} value={cloudInit} onChange={(e) => setCloudInit(e.target.value)} placeholder={'#!/bin/bash\n…'} className="textarea mono" />
               </Field>

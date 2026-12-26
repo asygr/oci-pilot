@@ -40,6 +40,9 @@ pub struct AccountConfig {
     /// ISO-8601 timestamp when the OCI tenancy (or root user) was created.
     #[serde(default)]
     pub created_at: Option<String>,
+    /// Route OCI API calls through an online Agent bound to this account when available.
+    #[serde(default)]
+    pub use_agent_proxy: bool,
 }
 
 impl AccountConfig {
@@ -106,6 +109,7 @@ impl AccountConfig {
             group: self.group.clone(),
             created_at: self.created_at.clone(),
             trial_days_left: self.trial_days_left(),
+            use_agent_proxy: self.use_agent_proxy,
         }
     }
 }
@@ -131,6 +135,7 @@ pub struct AccountSummary {
     pub group: Option<String>,
     pub created_at: Option<String>,
     pub trial_days_left: Option<i64>,
+    pub use_agent_proxy: bool,
 }
 
 /// Hide proxy credentials: socks5://user:pass@host:1080 -> socks5://user:***@host:1080
@@ -223,10 +228,31 @@ fn yes() -> bool {
     true
 }
 
+/// A key pair of the SSH key library (see sshkeys.rs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshKey {
+    pub id: String,
+    pub name: String,
+    pub public_key: String,
+    /// Sealed at rest. Empty when only the public key was imported.
+    #[serde(default)]
+    pub private_key: String,
+    /// "generated" | "imported"
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+    #[serde(default)]
+    pub ssh_keys: Vec<SshKey>,
+    /// Key used when neither the request nor the account names one.
+    #[serde(default)]
+    pub default_ssh_key_id: Option<String>,
     #[serde(default)]
     pub notify: NotifyConfig,
     #[serde(default)]
@@ -243,6 +269,18 @@ pub struct AppConfig {
     pub watch: WatchConfig,
     #[serde(default)]
     pub automation: AutomationConfig,
+    #[serde(default)]
+    pub agents: Vec<AgentNodeConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentNodeConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    pub token: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -447,6 +485,9 @@ pub fn load_config(path: &Path) -> Result<AppConfig> {
             *p = crate::crypto::open(p)?;
         }
     }
+    for k in &mut cfg.ssh_keys {
+        k.private_key = crate::crypto::open(&k.private_key).with_context(|| format!("decrypting SSH key {}", k.name))?;
+    }
     cfg.security.totp_secret = crate::crypto::open(&cfg.security.totp_secret)?;
     cfg.notify.smtp_password = crate::crypto::open(&cfg.notify.smtp_password)?;
     for p in &mut cfg.automation.dns_providers {
@@ -482,6 +523,9 @@ pub fn sealed_json(cfg: &AppConfig) -> Result<String> {
         if let Some(p) = a.proxy.as_mut() {
             *p = crate::crypto::seal(p)?;
         }
+    }
+    for k in &mut out.ssh_keys {
+        k.private_key = crate::crypto::seal(&k.private_key)?;
     }
     out.security.totp_secret = crate::crypto::seal(&out.security.totp_secret)?;
     out.notify.smtp_password = crate::crypto::seal(&out.notify.smtp_password)?;
@@ -564,5 +608,6 @@ pub fn parse_oci_ini(
         note: None,
         group: None,
         created_at: None,
+        use_agent_proxy: false,
     })
 }

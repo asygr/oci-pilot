@@ -18,6 +18,42 @@ export interface AccountSummary {
   group?: string | null
   created_at?: string | null
   trial_days_left?: number | null
+  use_agent_proxy?: boolean
+}
+
+export interface AgentMetrics {
+  hostname: string
+  os: string
+  arch: string
+  public_ip?: string | null
+  cpu_pct: number
+  mem_used_mb: number
+  mem_total_mb: number
+  disk_used_gb: number
+  disk_total_gb: number
+  net_rx_bytes: number
+  net_tx_bytes: number
+  uptime_sec: number
+  version: string
+}
+
+export interface AgentView {
+  id: string
+  name: string
+  account_id?: string | null
+  account_name?: string | null
+  created_at: string
+  online: boolean
+  last_seen_at?: string | null
+  metrics?: AgentMetrics | null
+}
+
+export interface AgentExecResult {
+  exit_code: number
+  stdout: string
+  stderr: string
+  duration_ms: number
+  error?: string | null
 }
 
 export interface HealthRecord {
@@ -269,6 +305,28 @@ export interface InstanceInfo {
   private_ip?: string | null
   ipv6?: string | null
   vnic_id?: string | null
+  ssh_authorized_keys?: string | null
+}
+
+export interface SshKeyInfo {
+  id: string
+  name: string
+  public_key: string
+  fingerprint: string
+  algorithm: string
+  has_private_key: boolean
+  is_default: boolean
+  source: 'generated' | 'imported'
+  created_at: string
+  /** accounts whose own default is this key */
+  account_ids: string[]
+}
+
+/** Key a launch ended up using. */
+export interface UsedSshKey {
+  id?: string | null
+  name: string
+  generated: boolean
 }
 
 export interface ApiKeyInfo {
@@ -320,7 +378,7 @@ export interface GrabJobView {
   memory_in_gbs: number
   boot_volume_gb: number
   interval_sec: number
-  status: 'RUNNING' | 'SUCCEEDED' | 'STOPPED' | 'FAILED'
+  status: 'RUNNING' | 'QUEUED' | 'SUCCEEDED' | 'STOPPED' | 'FAILED'
   attempts: number
   started_at: string
   next_retry_at?: string | null
@@ -336,6 +394,8 @@ export interface GrabJobView {
   phase?: 'launch' | 'resize' | null
   target_ocpus?: number | null
   target_memory_in_gbs?: number | null
+  depends_on_job_id?: string | null
+  depends_on_name?: string | null
 }
 
 /** launch = create the spec directly; resize = 升降配抢机 (small instance, then resize to the target) */
@@ -351,6 +411,8 @@ export interface GrabPayload {
   jitter_sec?: number
   os_filter?: string
   ssh_public_key?: string
+  /** library key id, or "auto" to generate a new pair */
+  ssh_key_id?: string
   cloud_init_script?: string
   region?: string
   availability_domains?: string[]
@@ -364,6 +426,8 @@ export interface GrabPayload {
   target_memory_in_gbs?: number
   /** resize mode: climb one OCPU at a time */
   resize_step?: boolean
+  /** wait for this job to SUCCEED before starting */
+  depends_on_job_id?: string
 }
 
 export interface NotifyConfig {
@@ -489,6 +553,8 @@ export interface CreateInstancePayload {
   boot_volume_gb: number
   boot_volume_vpus_per_gb?: number
   ssh_public_key?: string
+  /** library key id, or "auto" to generate a new pair */
+  ssh_key_id?: string
   cloud_init_script?: string
   assign_public_ip?: boolean
 }
@@ -506,13 +572,21 @@ export const api = {
   quickImportCancel: (token: string) => req<{ ok: boolean }>(`/accounts/quick-import/${token}`, { method: 'DELETE' }),
   batchAddAccounts: (items: { name?: string; ini_config: string; private_key_pem: string; default_ssh_pub_key?: string; proxy?: string }[]) =>
     req<{ added: AccountSummary[]; failed: { index: number; name: string; error: string }[] }>('/accounts/batch', post({ items })),
-  updateAccount: (id: string, patch: { name?: string; default_ssh_pub_key?: string; proxy?: string; compartment_id?: string; note?: string; group?: string }) =>
+  updateAccount: (id: string, patch: { name?: string; default_ssh_pub_key?: string; proxy?: string; compartment_id?: string; note?: string; group?: string; use_agent_proxy?: boolean }) =>
     req<{ account: AccountSummary; health?: HealthReport | null }>(`/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
   syncAccount: (id: string) => req<AccountSummary>(`/accounts/${id}/sync`, post()),
   deleteAccount: (id: string) => req(`/accounts/${id}`, { method: 'DELETE' }),
   accountRegions: (id: string) => req<RegionSubscription[]>(`/accounts/${id}/regions`),
   listApiKeys: (id: string) => req<ApiKeyInfo[]>(`/accounts/${id}/api-keys`),
   deleteApiKey: (id: string, fp: string) => req(`/accounts/${id}/api-keys/${enc(fp)}`, { method: 'DELETE' }),
+
+  // ssh keys
+  listSshKeys: () => req<SshKeyInfo[]>('/ssh-keys'),
+  createSshKey: (payload: { name: string; public_key?: string; private_key?: string; set_default?: boolean }) => req<SshKeyInfo>('/ssh-keys', post(payload)),
+  renameSshKey: (id: string, name: string) => req(`/ssh-keys/${id}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
+  setDefaultSshKey: (id: string | null) => req('/ssh-keys/default', put({ id })),
+  deleteSshKey: (id: string) => req(`/ssh-keys/${id}`, { method: 'DELETE' }),
+  exportSshKey: (id: string) => req<{ filename: string; private_key: string; public_key: string }>(`/ssh-keys/${id}/export`),
 
   healthAll: () => req<HealthReport[]>('/health'),
   healthOne: (id: string) => req<HealthReport>(`/accounts/${id}/health`),
@@ -522,6 +596,12 @@ export const api = {
   fleetUsage: () => req<FleetUsageItem[]>('/fleet/usage'),
   cacheStats: () => req<CacheStats>('/cache/stats'),
   cacheClear: () => req<{ ok: boolean }>('/cache/clear', post()),
+  // agents
+  listAgents: () => req<AgentView[]>('/agents'),
+  createAgent: (p: { name: string; account_id?: string; server_url?: string }) =>
+    req<{ id: string; name: string; account_id?: string | null; token: string; run_cmd: string; install_cmd: string }>('/agents', post(p)),
+  deleteAgent: (id: string) => req(`/agents/${id}`, { method: 'DELETE' }),
+  execAgent: (id: string, command: string, timeout_sec = 30) => req<AgentExecResult>(`/agents/${id}/exec`, post({ command, timeout_sec })),
 
   // governance
   limits: (id: string, region?: string, service?: string) =>
@@ -536,7 +616,7 @@ export const api = {
   // compute
   listInstances: (id: string, region?: string) => req<InstanceInfo[]>(withQ(`/accounts/${id}/instances`, rq(region))),
   createInstance: (id: string, region: string, payload: CreateInstancePayload) =>
-    req<{ id: string; displayName: string }>(withQ(`/accounts/${id}/instances`, rq(region)), post(payload)),
+    req<{ id: string; displayName: string; ssh_key?: UsedSshKey }>(withQ(`/accounts/${id}/instances`, rq(region)), post(payload)),
   listAds: (id: string, region?: string) => req<string[]>(withQ(`/accounts/${id}/availability-domains`, rq(region))),
   listOs: (id: string, shape: string, region?: string) =>
     req<string[]>(withQ(`/accounts/${id}/operating-systems`, `shape=${enc(shape)}`, rq(region))),
@@ -646,7 +726,7 @@ export const api = {
   batchSyncAccounts: (account_ids: string[]) =>
     req<{ synced: number; failed: number }>('/accounts/batch-sync', post({ account_ids })),
   fleetBatchGrab: (payload: GrabPayload & { account_ids: string[] }) =>
-    req<{ started: GrabJobView[]; failed: { account: string; error: string }[] }>('/fleet/grab', post(payload)),
+    req<{ started: GrabJobView[]; failed: { account: string; error: string }[]; generated_key?: UsedSshKey | null }>('/fleet/grab', post(payload)),
   fleetBatchOpenPorts: (account_ids: string[]) =>
     req<{ results: { account: string; ok: boolean; opened_lists?: number; error?: string }[] }>('/fleet/open-all-ports', post({ account_ids })),
 }

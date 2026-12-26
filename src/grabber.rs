@@ -48,8 +48,12 @@ pub struct GrabRequest {
     pub image_id: Option<String>,
     #[serde(default)]
     pub subnet_id: Option<String>,
+    /// Resolved before the job starts (see sshkeys.rs), so restarts keep the same key.
     #[serde(default)]
     pub ssh_public_key: Option<String>,
+    /// Key of the SSH key library; "auto" = generate a new pair for this request.
+    #[serde(default)]
+    pub ssh_key_id: Option<String>,
     #[serde(default)]
     pub cloud_init_script: Option<String>,
     /// Region to grab in (defaults to the account's region).
@@ -84,6 +88,9 @@ pub struct GrabRequest {
     /// instead of jumping straight to the target.
     #[serde(default)]
     pub resize_step: bool,
+    /// Optional predecessor job id: stay QUEUED until that job SUCCEEDS, then start automatically.
+    #[serde(default)]
+    pub depends_on_job_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -101,7 +108,7 @@ impl GrabRequest {
             GrabMode::Resize => Some((self.target_ocpus.unwrap_or(4.0), self.target_memory_in_gbs.unwrap_or(24.0))),
         }
     }
-    fn existing_instance(&self) -> Option<&str> {
+    pub fn existing_instance(&self) -> Option<&str> {
         self.resize_instance_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
 }
@@ -166,6 +173,10 @@ pub struct GrabJobView {
     pub target_ocpus: Option<f64>,
     #[serde(default)]
     pub target_memory_in_gbs: Option<f64>,
+    #[serde(default)]
+    pub depends_on_job_id: Option<String>,
+    #[serde(default)]
+    pub depends_on_name: Option<String>,
 }
 
 struct GrabJobState {
@@ -387,6 +398,27 @@ impl GrabberManager {
         self.jobs.read().await.get(job_id).and_then(|j| j.view.request.clone())
     }
 
+    /// Running jobs saved by older versions that would launch an instance nobody can log in to.
+    pub async fn jobs_without_key(&self) -> Vec<(String, GrabRequest)> {
+        self.jobs
+            .read()
+            .await
+            .values()
+            .filter(|j| j.view.status == "RUNNING")
+            .filter_map(|j| j.view.request.clone().map(|r| (j.view.id.clone(), r)))
+            .filter(|(_, r)| r.ssh_public_key.as_deref().unwrap_or("").trim().is_empty() && r.existing_instance().is_none())
+            .collect()
+    }
+
+    pub async fn set_request(&self, job_id: &str, req: GrabRequest, note: String) {
+        self.with_job(job_id, |j| {
+            j.view.request = Some(req);
+            j.push_log(note);
+        })
+        .await;
+        self.persist().await;
+    }
+
     pub async fn stop_job(&self, job_id: &str) -> Result<()> {
         {
             let mut guard = self.jobs.write().await;
@@ -418,15 +450,15 @@ impl GrabberManager {
 
     /// Continue RUNNING jobs after a process restart (keeps id, attempts and logs).
     pub async fn resume_jobs(&self, accounts: &[AccountConfig], notify_cfg: &NotifyConfig) {
-        let todo: Vec<(String, GrabRequest)> = self
+        let todo: Vec<(String, String, GrabRequest)> = self
             .jobs
             .read()
             .await
             .values()
-            .filter(|j| j.view.status == "RUNNING")
-            .filter_map(|j| j.view.request.clone().map(|r| (j.view.id.clone(), r)))
+            .filter(|j| j.view.status == "RUNNING" || j.view.status == "QUEUED")
+            .filter_map(|j| j.view.request.clone().map(|r| (j.view.id.clone(), j.view.status.clone(), r)))
             .collect();
-        for (id, req) in todo {
+        for (id, st, req) in todo {
             let Some(acc) = accounts.iter().find(|a| a.id == req.account_id).cloned() else {
                 if let Some(j) = self.jobs.write().await.get_mut(&id) {
                     j.view.status = "FAILED".into();
@@ -434,6 +466,15 @@ impl GrabberManager {
                 }
                 continue;
             };
+            if st == "QUEUED" {
+                if let Some(pred_id) = req.depends_on_job_id.clone() {
+                    if let Some(j) = self.jobs.write().await.get_mut(&id) {
+                        j.push_log("[恢复] 服务重启，继续排队等待前置任务".into());
+                    }
+                    self.spawn_queued_waiter(id, pred_id, acc, notify_cfg.clone(), req).await;
+                    continue;
+                }
+            }
             match prepare(&acc, &req).await {
                 Ok(p) => {
                     if let Some(j) = self.jobs.write().await.get_mut(&id) {
@@ -453,6 +494,61 @@ impl GrabberManager {
     }
 
     pub async fn start_job(&self, account: AccountConfig, notify_cfg: NotifyConfig, req: GrabRequest) -> Result<GrabJobView> {
+        let pred_id = req.depends_on_job_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let pred_info = if let Some(ref pid) = pred_id {
+            self.jobs
+                .read()
+                .await
+                .get(pid)
+                .filter(|j| j.view.status == "RUNNING" || j.view.status == "QUEUED")
+                .map(|j| (pid.clone(), j.view.display_name.clone()))
+        } else {
+            None
+        };
+
+        if let Some((pid, pname)) = pred_info {
+            let job_id = Uuid::new_v4().to_string();
+            let target = req.target();
+            let existing = req.existing_instance().map(str::to_string);
+            let region = req.region.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| account.region.clone());
+            let view = GrabJobView {
+                id: job_id.clone(),
+                account_id: account.id.clone(),
+                account_name: account.label(),
+                region,
+                display_name: req.display_name.clone(),
+                shape: req.shape.clone(),
+                ocpus: req.ocpus,
+                memory_in_gbs: req.memory_in_gbs,
+                boot_volume_gb: req.boot_volume_gb,
+                interval_sec: req.interval_sec.max(10),
+                status: "QUEUED".to_string(),
+                attempts: 0,
+                started_at: Utc::now().to_rfc3339(),
+                next_retry_at: None,
+                last_error: None,
+                created_instance_id: existing.clone(),
+                public_ip: None,
+                logs: vec![],
+                request: Some(req.clone()),
+                fallback_count: req.fallback.len(),
+                rate_limited_count: 0,
+                mode: req.mode,
+                phase: target.map(|_| if existing.is_some() { "resize" } else { "launch" }.to_string()),
+                target_ocpus: target.map(|t| t.0),
+                target_memory_in_gbs: target.map(|t| t.1),
+                depends_on_job_id: Some(pid.clone()),
+                depends_on_name: Some(pname.clone()),
+            };
+            let mut state = GrabJobState { view: view.clone(), logs: VecDeque::new(), handle: None };
+            state.push_log(format!("⏳ 已加入抢机队列：等待前置任务「{}」成功后自动开始", pname));
+            let initial = state.view.clone();
+            self.jobs.write().await.insert(job_id.clone(), state);
+            self.spawn_queued_waiter(job_id, pid, account, notify_cfg, req).await;
+            self.persist().await;
+            return Ok(initial);
+        }
+
         let p = prepare(&account, &req).await?;
         let job_id = Uuid::new_v4().to_string();
         let target = req.target();
@@ -484,6 +580,8 @@ impl GrabberManager {
             phase: target.map(|_| if existing.is_some() { "resize" } else { "launch" }.to_string()),
             target_ocpus: target.map(|t| t.0),
             target_memory_in_gbs: target.map(|t| t.1),
+            depends_on_job_id: None,
+            depends_on_name: None,
         };
         let mut state = GrabJobState { view: view.clone(), logs: VecDeque::new(), handle: None };
         let step_note = if req.resize_step { "（逐级升配）" } else { "" };
@@ -521,6 +619,76 @@ impl GrabberManager {
         self.spawn_loop(job_id, account, notify_cfg, req, p).await;
         self.persist().await;
         Ok(initial)
+    }
+
+    async fn spawn_queued_waiter(
+        &self,
+        job_id: String,
+        pred_id: String,
+        account: AccountConfig,
+        notify_cfg: NotifyConfig,
+        req: GrabRequest,
+    ) {
+        let me = self.clone();
+        let id = job_id.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let (my_status, pred_status) = {
+                    let g = me.jobs.read().await;
+                    let ms = g.get(&id).map(|j| j.view.status.clone());
+                    let ps = g.get(&pred_id).map(|j| j.view.status.clone());
+                    (ms, ps)
+                };
+                if my_status.as_deref() != Some("QUEUED") {
+                    return;
+                }
+                match pred_status.as_deref() {
+                    Some("RUNNING") | Some("QUEUED") => continue,
+                    Some("SUCCEEDED") => {
+                        me.log(&id, "✅ 前置任务已成功，正在准备启动本排队任务…".into()).await;
+                        match prepare(&account, &req).await {
+                            Ok(p) => {
+                                me.with_job(&id, |j| {
+                                    j.view.status = "RUNNING".to_string();
+                                    j.view.started_at = Utc::now().to_rfc3339();
+                                    j.view.fallback_count = p.specs.len().saturating_sub(1);
+                                    j.push_log(format!(
+                                        "启动抢机：{} 个规格 × {} 个可用域 | 间隔 {}s",
+                                        p.specs.len(),
+                                        p.ads.len(),
+                                        req.interval_sec.max(10)
+                                    ));
+                                })
+                                .await;
+                                me.persist().await;
+                                me.spawn_loop(id, account, notify_cfg, req, p).await;
+                            }
+                            Err(e) => {
+                                me.fail(&id, format!("排队转启动准备失败：{:#}", e)).await;
+                            }
+                        }
+                        return;
+                    }
+                    other => {
+                        let reason = match other {
+                            Some(s) => format!("前置任务状态变为 {}", s),
+                            None => "前置任务已被删除".to_string(),
+                        };
+                        me.with_job(&id, |j| {
+                            j.view.status = "STOPPED".to_string();
+                            j.push_log(format!("⏹ {}，排队已中止（可点重跑单独启动）", reason));
+                        })
+                        .await;
+                        me.persist().await;
+                        return;
+                    }
+                }
+            }
+        });
+        if let Some(j) = self.jobs.write().await.get_mut(&job_id) {
+            j.handle = Some(handle);
+        }
     }
 
     async fn with_job(&self, id: &str, f: impl FnOnce(&mut GrabJobState)) {
