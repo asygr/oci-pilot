@@ -600,7 +600,7 @@ export const api = {
   cacheClear: () => req<{ ok: boolean }>('/cache/clear', post()),
   // agents
   listAgents: () => req<AgentView[]>('/agents'),
-  createAgent: (p: { name: string; account_id?: string; server_url?: string }) =>
+  createAgent: (p: { name: string; account_id?: string; server_url?: string; allow_exec?: boolean }) =>
     req<{ id: string; name: string; account_id?: string | null; token: string; run_cmd: string; install_cmd: string; cloud_init: string }>('/agents', post(p)),
   deleteAgent: (id: string) => req(`/agents/${id}`, { method: 'DELETE' }),
   execAgent: (id: string, command: string, timeout_sec = 30) => req<AgentExecResult>(`/agents/${id}/exec`, post({ command, timeout_sec })),

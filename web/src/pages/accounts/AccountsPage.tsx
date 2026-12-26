@@ -287,9 +287,8 @@ export function AccountsPage({ route }: { route: Route }) {
       sortValue: (r) => r.health?.status ?? 'ZZ',
       cell: ({ health: h }) =>
         h ? (
-          <span className="flex items-center gap-1.5" title={h.message}>
+          <span title={`${h.message ? `${h.message} · ` : ''}${h.latency_ms}ms`}>
             <StateBadge state={h.status} />
-            <span className="mono text-[11px] text-ink-3">{h.latency_ms}ms</span>
           </span>
         ) : (
           <span className="text-ink-3">未检测</span>

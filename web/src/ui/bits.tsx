@@ -190,7 +190,7 @@ export function SearchInput({
 /** Left-hand filter column used by list pages (OCI's "list scope" panel). */
 export function FilterPanel({ children, onReset, active }: { children: ReactNode; onReset?: () => void; active?: boolean }) {
   return (
-    <aside className="w-full flex-none lg:w-[220px]">
+    <aside className="w-full flex-none lg:w-[196px]">
       <div className="card p-3 lg:sticky lg:top-4">
         <div className="mb-1 flex items-center justify-between">
           <span className="text-[12px] font-semibold uppercase tracking-wide text-ink-3">筛选</span>

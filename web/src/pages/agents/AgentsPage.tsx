@@ -54,6 +54,7 @@ export function AgentsPage() {
   const [name, setName] = useState('')
   const [accountId, setAccountId] = useState('')
   const [enableProxy, setEnableProxy] = useState(true)
+  const [allowExec, setAllowExec] = useState(true)
   const [created, setCreated] = useState<{ name: string; run_cmd: string; install_cmd: string; cloud_init: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const [del, setDel] = useState<AgentView | null>(null)
@@ -74,6 +75,7 @@ export function AgentsPage() {
         name: name.trim(),
         account_id: accountId || undefined,
         server_url: window.location.origin,
+        allow_exec: allowExec,
       })
       if (accountId && enableProxy) {
         await api.updateAccount(accountId, { use_agent_proxy: true }).catch(() => {})
@@ -303,6 +305,13 @@ export function AgentsPage() {
               </label>
             )}
           </Field>
+          <label className="flex cursor-pointer items-start gap-2 text-[13px]">
+            <input type="checkbox" className="mt-0.5" checked={allowExec} onChange={(e) => setAllowExec(e.target.checked)} />
+            <span>
+              允许从面板执行命令
+              <span className="block text-[12px] text-ink-3">以 root 运行。关闭后只上报负载、转发 API</span>
+            </span>
+          </label>
         </div>
       </Dialog>
 

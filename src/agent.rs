@@ -119,7 +119,8 @@ struct LiveAgent {
 
 pub struct AgentHub {
     live: RwLock<HashMap<String, LiveAgent>>,
-    pending: Mutex<HashMap<String, oneshot::Sender<AgentTaskResult>>>,
+    /// req_id -> (agent that must answer, waiting caller)
+    pending: Mutex<HashMap<String, (String, oneshot::Sender<AgentTaskResult>)>>,
 }
 
 static HUB: OnceLock<AgentHub> = OnceLock::new();
@@ -195,7 +196,7 @@ impl AgentHub {
             a.tx.clone()
         };
         let (res_tx, res_rx) = oneshot::channel();
-        self.pending.lock().await.insert(req_id.clone(), res_tx);
+        self.pending.lock().await.insert(req_id.clone(), (agent_id.to_string(), res_tx));
         if tx.send(task).await.is_err() {
             self.pending.lock().await.remove(&req_id);
             return Err(anyhow!("发送任务到 Agent 失败"));
@@ -210,8 +211,12 @@ impl AgentHub {
         }
     }
 
-    async fn complete(&self, req_id: &str, result: AgentTaskResult) {
-        if let Some(tx) = self.pending.lock().await.remove(req_id) {
+    /// Deliver a result, but only from the agent the task was sent to.
+    async fn complete(&self, agent_id: &str, req_id: &str, result: AgentTaskResult) {
+        let mut pending = self.pending.lock().await;
+        if pending.get(req_id).is_some_and(|(owner, _)| owner == agent_id)
+            && let Some((_, tx)) = pending.remove(req_id)
+        {
             let _ = tx.send(result);
         }
     }
@@ -336,10 +341,10 @@ async fn agent_result(
     Path(req_id): Path<String>,
     Json(result): Json<AgentTaskResult>,
 ) -> Response {
-    if authenticate_agent(&state, &headers).await.is_none() {
+    let Some(node) = authenticate_agent(&state, &headers).await else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid agent token" }))).into_response();
-    }
-    hub().complete(&req_id, result).await;
+    };
+    hub().complete(&node.id, &req_id, result).await;
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
@@ -377,6 +382,13 @@ struct CreateAgentReq {
     account_id: Option<String>,
     #[serde(default)]
     server_url: Option<String>,
+    /// false = the agent is installed with --no-exec (no remote shell from the panel)
+    #[serde(default = "yes")]
+    allow_exec: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 async fn create_agent(State(state): State<AppState>, Json(req): Json<CreateAgentReq>) -> ApiResult<Value> {
@@ -404,12 +416,10 @@ async fn create_agent(State(state): State<AppState>, Json(req): Json<CreateAgent
         .map(|s| s.trim().trim_end_matches('/'))
         .filter(|s| !s.is_empty())
         .unwrap_or("https://YOUR_PANEL_URL");
-    let run_cmd = format!(
-        "oci-pilot agent --server '{}' --token '{}'",
-        srv, token
-    );
+    let no_exec = if req.allow_exec { "" } else { " --no-exec" };
+    let run_cmd = format!("oci-pilot agent --server '{}' --token '{}'{}", srv, token, no_exec);
     let install_cmd = format!(
-        "ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSL \"https://github.com/xirichuyi/oci-pilot/releases/latest/download/oci-pilot-linux-${{ARCH}}.tar.gz\" | tar -xzf - -C /usr/local/bin oci-pilot && chmod +x /usr/local/bin/oci-pilot && cat >/etc/systemd/system/oci-pilot-agent.service <<'EOF'\n[Unit]\nDescription=OCI Pilot Agent\nAfter=network-online.target\nWants=network-online.target\n[Service]\nExecStart=/usr/local/bin/oci-pilot agent --server {srv} --token {token}\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\nEOF\nsystemctl daemon-reload && systemctl enable --now oci-pilot-agent"
+        "ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSL \"https://github.com/xirichuyi/oci-pilot/releases/latest/download/oci-pilot-linux-${{ARCH}}.tar.gz\" | tar -xzf - -C /usr/local/bin oci-pilot && chmod +x /usr/local/bin/oci-pilot && cat >/etc/systemd/system/oci-pilot-agent.service <<'EOF'\n[Unit]\nDescription=OCI Pilot Agent\nAfter=network-online.target\nWants=network-online.target\n[Service]\nExecStart=/usr/local/bin/oci-pilot agent --server {srv} --token {token}{no_exec}\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\nEOF\nsystemctl daemon-reload && systemctl enable --now oci-pilot-agent"
     );
     let cloud_init = format!("#!/bin/bash\nset -e\n{}\n", install_cmd);
     Ok(Json(json!({
@@ -476,7 +486,7 @@ async fn exec_on_agent(Path(id): Path<String>, Json(req): Json<ExecReq>) -> ApiR
 // Agent Client (`oci-pilot agent --server <URL> --token <TOKEN>`)
 // ============================================================
 
-pub async fn run_agent(server: String, token: String) -> Result<()> {
+pub async fn run_agent(server: String, token: String, no_exec: bool) -> Result<()> {
     let base = server.trim().trim_end_matches('/').to_string();
     let auth = format!("Bearer {}", token.trim());
     let poll_http = reqwest::Client::builder()
@@ -538,7 +548,7 @@ pub async fn run_agent(server: String, token: String) -> Result<()> {
                     let auth = auth.clone();
                     let http = proxy_http.clone();
                     tokio::spawn(async move {
-                        let (req_id, result) = execute_task(&http, task).await;
+                        let (req_id, result) = execute_task(&http, task, no_exec).await;
                         let _ = http
                             .post(format!("{}/api/agent/result/{}", base, req_id))
                             .header("Authorization", &auth)
@@ -560,8 +570,18 @@ pub async fn run_agent(server: String, token: String) -> Result<()> {
     }
 }
 
-async fn execute_task(http: &reqwest::Client, task: AgentTask) -> (String, AgentTaskResult) {
+async fn execute_task(http: &reqwest::Client, task: AgentTask, no_exec: bool) -> (String, AgentTaskResult) {
     match task {
+        AgentTask::Exec { req_id, .. } if no_exec => (
+            req_id,
+            AgentTaskResult::Exec {
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 0,
+                error: Some("这台机器的 Agent 以 --no-exec 启动，已关闭远程命令".into()),
+            },
+        ),
         AgentTask::HttpProxy {
             req_id,
             method,
@@ -734,4 +754,31 @@ fn read_net_bytes() -> (u64, u64) {
         }
     }
     (rx, tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn results_only_from_the_agent_that_got_the_task() {
+        let hub = AgentHub { live: RwLock::new(HashMap::new()), pending: Mutex::new(HashMap::new()) };
+        let (tx, mut rx) = oneshot::channel();
+        hub.pending.lock().await.insert("r1".into(), ("a".into(), tx));
+        let res = || AgentTaskResult::Exec { exit_code: 0, stdout: "x".into(), stderr: String::new(), duration_ms: 1, error: None };
+        hub.complete("b", "r1", res()).await;
+        assert!(rx.try_recv().is_err(), "another agent must not answer");
+        assert!(hub.pending.lock().await.contains_key("r1"));
+        hub.complete("a", "r1", res()).await;
+        assert!(matches!(rx.try_recv(), Ok(AgentTaskResult::Exec { exit_code: 0, .. })));
+    }
+
+    #[tokio::test]
+    async fn no_exec_agent_refuses_commands() {
+        let http = reqwest::Client::new();
+        let task = AgentTask::Exec { req_id: "r".into(), command: "touch /tmp/should-not-exist".into(), timeout_sec: 3 };
+        let (id, r) = execute_task(&http, task, true).await;
+        assert_eq!(id, "r");
+        assert!(matches!(r, AgentTaskResult::Exec { exit_code: -1, error: Some(_), .. }));
+    }
 }

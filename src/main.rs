@@ -57,6 +57,9 @@ enum Commands {
         /// Agent token created in the panel
         #[arg(long)]
         token: String,
+        /// Refuse remote shell commands from the panel (telemetry and API proxy only)
+        #[arg(long)]
+        no_exec: bool,
     },
     /// Start the Web UI + REST API server
     Serve {
@@ -177,8 +180,8 @@ async fn main() -> Result<()> {
     let cfg_path = default_config_path();
 
     match cli.command {
-        Commands::Agent { server, token } => {
-            agent::run_agent(server, token).await?;
+        Commands::Agent { server, token, no_exec } => {
+            agent::run_agent(server, token, no_exec).await?;
         }
         Commands::ResetPassword { keep_totp } => {
             let p = auth_guard::request_reset(keep_totp)?;
