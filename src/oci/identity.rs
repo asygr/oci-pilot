@@ -30,6 +30,8 @@ pub struct FreeTierAudit {
     pub orphaned_volumes_count: usize,
     pub total_instances: usize,
     pub running_instances: usize,
+    #[serde(default)]
+    pub billing_risks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +229,7 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
     let mut amd_micro = 0usize;
     let mut total_instances = 0usize;
     let mut running_instances = 0usize;
+    let mut billing_risks = Vec::new();
 
     for inst in &instances {
         let state = inst
@@ -241,6 +244,7 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
             running_instances += 1;
         }
         let shape = inst.get("shape").and_then(Value::as_str).unwrap_or("");
+        let name = inst.get("displayName").and_then(Value::as_str).unwrap_or("实例");
         if shape == "VM.Standard.A1.Flex" {
             if let Some(sc) = inst.get("shapeConfig") {
                 arm_ocpus += sc.get("ocpus").and_then(Value::as_f64).unwrap_or(0.0);
@@ -248,6 +252,8 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
             }
         } else if shape == "VM.Standard.E2.1.Micro" {
             amd_micro += 1;
+        } else if !shape.is_empty() {
+            billing_risks.push(format!("收费规格实例：{} ({})", name, shape));
         }
     }
 
@@ -262,18 +268,29 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
         }
     }
 
-    // Real tenancy limits (some free tenancies are capped below the advertised 4C/24G).
-    let gov = crate::oci::governance::limit_total;
-    let (arm_c, arm_m) = tokio::join!(
-        gov(client, "compute", "standard-a1-core-regional-count"),
-        gov(client, "compute", "standard-a1-memory-regional-count")
+    // Practical Always Free ARM cap instead of raw OCI paid service limits (which report 1000+ OCPUs on upgraded tenancies):
+    // Upgraded/Trial/PAYG -> 4C / 24G; Free -> 2C / 12G; both include 2x AMD Micro + 200 GB boot storage.
+    let is_upgraded = matches!(
+        client.account.effective_account_type().as_deref(),
+        Some("PAYG") | Some("PAID") | Some("TRIAL")
     );
+    let (arm_c_limit, arm_m_limit) = if is_upgraded { (4.0, 24.0) } else { (2.0, 12.0) };
+
+    if arm_ocpus > 4.0 || arm_mem > 24.0 {
+        billing_risks.push(format!("ARM 超出 4C/24G 免费上限（当前 {}C/{}G）", arm_ocpus, arm_mem));
+    }
+    if amd_micro > 2 {
+        billing_risks.push(format!("AMD Micro 超出 2 台免费上限（当前 {} 台）", amd_micro));
+    }
+    if boot_gb > 200 {
+        billing_risks.push(format!("引导卷超出 200 GB 免费上限（当前 {} GB）", boot_gb));
+    }
 
     Ok(FreeTierAudit {
         arm_ocpus_used: arm_ocpus,
-        arm_ocpus_limit: arm_c.unwrap_or(4.0),
+        arm_ocpus_limit: arm_c_limit,
         arm_memory_gb_used: arm_mem,
-        arm_memory_gb_limit: arm_m.unwrap_or(24.0),
+        arm_memory_gb_limit: arm_m_limit,
         amd_micro_used: amd_micro,
         amd_micro_limit: 2,
         boot_volume_gb_used: boot_gb,
@@ -281,5 +298,6 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
         orphaned_volumes_count: orphaned,
         total_instances,
         running_instances,
+        billing_risks,
     })
 }

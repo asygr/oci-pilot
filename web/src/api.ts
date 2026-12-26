@@ -290,6 +290,7 @@ export interface FreeTierAudit {
   orphaned_volumes_count: number
   total_instances: number
   running_instances: number
+  billing_risks?: string[]
 }
 
 export interface InstanceInfo {

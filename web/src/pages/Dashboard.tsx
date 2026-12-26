@@ -75,6 +75,16 @@ export function Dashboard() {
           run: () => navigate('/monitoring/billing'),
         })
       if (!audit) continue
+      if (audit.billing_risks?.length)
+        out.push({
+          key: `br${a.id}`,
+          tone: 'bad',
+          icon: Wallet,
+          title: `${name} 存在计费风险（${audit.billing_risks.length} 项）`,
+          sub: audit.billing_risks.join(' · '),
+          action: '去对账',
+          run: () => navigate('/monitoring/billing'),
+        })
       if (audit.orphaned_volumes_count > 0)
         out.push({
           key: `o${a.id}`,
