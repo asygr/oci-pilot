@@ -46,6 +46,8 @@ export function LineChart({
   const ref = useRef<HTMLDivElement>(null)
   const [w, setW] = useState(600)
   const [hover, setHover] = useState<number | null>(null)
+  // The table view: every value readable without hovering (and without telling colours apart).
+  const [table, setTable] = useState(false)
   useEffect(() => {
     const el = ref.current
     if (!el) return
@@ -102,7 +104,14 @@ export function LineChart({
   return (
     <div className="card p-4">
       <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <h4 className="text-[13px] font-semibold">{title}</h4>
+        <h4 className="flex items-baseline gap-2 text-[13px] font-semibold">
+          {title}
+          {has && (
+            <button type="button" className="text-[11.5px] font-normal text-ink-3 hover:text-ink" aria-pressed={table} onClick={() => (setTable((t) => !t), setHover(null))}>
+              {table ? '图表' : '表格'}
+            </button>
+          )}
+        </h4>
         {has && (
           <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[12px] text-ink-2">
             {series.map((s, i) => (
@@ -120,8 +129,48 @@ export function LineChart({
           </div>
         )}
       </div>
+      {table && has && (
+        <div className="overflow-auto" style={{ height: H }}>
+          <table className="w-full text-[12px]">
+            <caption className="sr-only">{title}</caption>
+            <thead className="sticky top-0 bg-surface text-ink-3">
+              <tr>
+                <th scope="col" className="py-1 text-left font-medium">
+                  时间
+                </th>
+                {series.map((s) => (
+                  <th key={s.name} scope="col" className="py-1 text-right font-medium">
+                    {s.name}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="tabular-nums">
+              {xs
+                .slice()
+                .reverse()
+                .map((t) => (
+                  <tr key={t} className="border-t border-line">
+                    <th scope="row" className="py-1 text-left font-normal text-ink-2">
+                      {new Date(t * 1000).toLocaleString('zh-CN', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                    </th>
+                    {series.map((s) => {
+                      const p = s.points.find((q) => q[0] === t)
+                      return (
+                        <td key={s.name} className="py-1 text-right">
+                          {p ? format(p[1]) : '—'}
+                        </td>
+                      )
+                    })}
+                  </tr>
+                ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       <div
         ref={ref}
+        hidden={table && has}
         className="relative outline-none"
         tabIndex={has ? 0 : -1}
         role="img"
@@ -158,7 +207,7 @@ export function LineChart({
             {series.map((s) =>
               s.points.length === 1 ? (
                 // a single point draws no line: show it as a dot
-                <circle key={s.name} cx={x(s.points[0][0])} cy={y(s.points[0][1])} r={3.5} fill={s.color} />
+                <circle key={s.name} cx={x(s.points[0][0])} cy={y(s.points[0][1])} r={5} fill={s.color} stroke="var(--surface)" strokeWidth={2} />
               ) : (
                 <path key={s.name} d={path(s.points)} fill="none" stroke={s.color} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
               ),

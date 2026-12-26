@@ -8,8 +8,26 @@ import { useAsync, useInterval, useNow } from '../lib/hooks'
 import { href, navigate } from '../lib/router'
 import { Badge, EmptyState, PageHeader, Section } from '../ui/bits'
 
-function Tile({ icon: Icon, label, value, sub, tone, onClick }: { icon: LucideIcon; label: string; value: string; sub?: string; tone?: 'good' | 'warn' | 'bad'; onClick?: () => void }) {
-  const color = tone === 'good' ? 'text-good' : tone === 'warn' ? 'text-warn' : tone === 'bad' ? 'text-bad' : 'text-ink'
+function Tile({
+  icon: Icon,
+  label,
+  value,
+  unit,
+  sub,
+  tone,
+  onClick,
+}: {
+  icon: LucideIcon
+  label: string
+  value: string
+  unit?: string
+  sub?: string
+  tone?: 'good' | 'warn' | 'bad'
+  onClick?: () => void
+}) {
+  // Serf: the figure stays in ink; state is an icon + words in the foot line.
+  const StateIcon = tone === 'good' ? CheckCircle2 : tone ? AlertTriangle : null
+  const iconColor = tone === 'good' ? 'text-good' : tone === 'warn' ? 'text-warn' : 'text-bad'
   return (
     <button type="button" onClick={onClick} className="card group p-4 text-left transition-colors hover:border-line-strong">
       <div className="flex items-center justify-between text-[12px] font-semibold text-ink-2">
@@ -18,8 +36,16 @@ function Tile({ icon: Icon, label, value, sub, tone, onClick }: { icon: LucideIc
         </span>
         <ArrowRight className="h-3.5 w-3.5 text-ink-3 opacity-0 transition-opacity group-hover:opacity-100" />
       </div>
-      <div className={`font-display mt-2.5 text-[30px] font-semibold leading-none ${color}`}>{value}</div>
-      {sub && <div className="mt-1.5 text-[12px] text-ink-3">{sub}</div>}
+      <div className="font-display mt-2.5 text-[30px] font-semibold leading-none text-ink">
+        {value}
+        {unit && <span className="ml-1 font-sans text-[14px] font-medium text-ink-3">{unit}</span>}
+      </div>
+      {sub && (
+        <div className="mt-1.5 flex items-center gap-1 text-[12px] text-ink-3">
+          {StateIcon && <StateIcon className={`h-3.5 w-3.5 flex-none ${iconColor}`} />}
+          {sub}
+        </div>
+      )}
     </button>
   )
 }
@@ -183,8 +209,8 @@ export function Dashboard() {
           <>
             <Tile icon={Users} label="账号" value={`${s.alive_accounts} / ${s.total_accounts}`} tone={bad ? 'bad' : 'good'} sub={bad ? `${bad} 个异常` : '全部正常'} onClick={() => navigate(bad ? '/identity/accounts?status=issue' : '/identity/accounts')} />
             <Tile icon={Server} label="运行中实例" value={`${s.running_instances}`} sub={`共 ${s.total_instances} 台`} onClick={() => goScoped('/compute/instances')} />
-            <Tile icon={Wallet} label="本月账单" value={usage.data ? `${monthCost.toFixed(2)}` : '—'} tone={monthCost > 0 ? 'warn' : 'good'} sub={usage.data ? monthCurrency : '加载中…'} onClick={() => navigate('/monitoring/billing')} />
-            <Tile icon={Rocket} label="ARM 可用额度" value={`${s.arm_ocpus_free}C / ${s.arm_memory_gb_free}G`} tone={s.arm_ocpus_free ? 'good' : undefined} sub="全部账号合计" onClick={() => navigate('/identity/accounts?quota=arm')} />
+            <Tile icon={Wallet} label="本月账单" value={usage.data ? `${monthCost.toFixed(2)}` : '—'} unit={usage.data ? monthCurrency : undefined} tone={usage.data ? (monthCost > 0 ? 'warn' : 'good') : undefined} sub={usage.data ? (monthCost > 0 ? '本月有费用产生' : '没有产生费用') : '加载中…'} onClick={() => navigate('/monitoring/billing')} />
+            <Tile icon={Rocket} label="ARM 可用额度" value={`${s.arm_ocpus_free}C / ${s.arm_memory_gb_free}G`} sub="全部账号合计" onClick={() => navigate('/identity/accounts?quota=arm')} />
             <Tile icon={HardDrive} label="孤立引导卷" value={String(s.orphaned_volumes)} tone={s.orphaned_volumes ? 'warn' : undefined} sub="占用免费存储" onClick={() => goScoped('/storage/boot-volumes?orphaned=1')} />
             <Tile icon={Rocket} label="抢机中" value={String(s.active_grab_jobs)} sub="后台任务" onClick={() => navigate('/compute/grabber')} />
           </>

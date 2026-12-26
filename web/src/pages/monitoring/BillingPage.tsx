@@ -1,11 +1,23 @@
 import { useEffect, useMemo, useState } from 'react'
-import { AlertTriangle, CreditCard, RefreshCw, Wallet } from 'lucide-react'
+import type { ReactNode } from 'react'
+import { AlertTriangle, CheckCircle2, CreditCard, RefreshCw, Wallet } from 'lucide-react'
 import { api } from '../../api'
 import { useApp } from '../../app/store'
 import { useAsync } from '../../lib/hooks'
 import { href } from '../../lib/router'
 import { Badge, EmptyState, ErrorBanner, PageHeader, Section } from '../../ui/bits'
 import { Select } from '../../ui/Select'
+
+/** Serf tile foot: the state as an icon + words; the figure above stays in ink. */
+function TileFoot({ tone, children }: { tone: 'good' | 'warn' | 'bad'; children: ReactNode }) {
+  const Icon = tone === 'good' ? CheckCircle2 : AlertTriangle
+  return (
+    <div className="mt-1.5 flex items-center gap-1 text-[12px] text-ink-3">
+      <Icon className={`h-3.5 w-3.5 flex-none ${tone === 'good' ? 'text-good' : tone === 'warn' ? 'text-warn' : 'text-bad'}`} />
+      {children}
+    </div>
+  )
+}
 
 export function BillingPage() {
   const app = useApp()
@@ -100,27 +112,27 @@ export function BillingPage() {
           <div className="flex items-center gap-1.5 text-[12px] font-semibold text-ink-2">
             <Wallet className="h-3.5 w-3.5 text-ink-3" /> 本月费用
           </div>
-          <div className={`font-display mt-2 text-[28px] font-semibold leading-none tabular-nums ${totalCost > 0 ? 'text-bad' : 'text-good'}`}>
-            {totalCost.toFixed(2)} <span className="text-[15px] font-normal text-ink-3">{currency}</span>
+          <div className="font-display mt-2 text-[28px] font-semibold leading-none text-ink">
+            {totalCost.toFixed(2)} <span className="font-sans text-[14px] font-medium text-ink-3">{currency}</span>
           </div>
-          <div className="mt-1.5 text-[12px] text-ink-3">{billedCount === 0 ? '没有账号产生费用' : `${billedCount} 个账号产生费用`}</div>
+          <TileFoot tone={totalCost > 0 ? 'bad' : 'good'}>{billedCount === 0 ? '没有账号产生费用' : `${billedCount} 个账号产生费用`}</TileFoot>
         </div>
 
         <div className="card p-4">
           <div className="flex items-center gap-1.5 text-[12px] font-semibold text-ink-2">
             <CreditCard className="h-3.5 w-3.5 text-ink-3" /> 超额风险
           </div>
-          <div className={`font-display mt-2 text-[28px] font-semibold leading-none tabular-nums ${riskOnlyCount > 0 ? 'text-warn' : 'text-good'}`}>
-            {riskOnlyCount} <span className="text-[15px] font-normal text-ink-3">/ {scoped.length}</span>
+          <div className="font-display mt-2 text-[28px] font-semibold leading-none text-ink">
+            {riskOnlyCount} <span className="font-sans text-[14px] font-medium text-ink-3">/ {scoped.length}</span>
           </div>
-          <div className="mt-1.5 text-[12px] text-ink-3">收费规格或超出免费额度</div>
+          <TileFoot tone={riskOnlyCount > 0 ? 'warn' : 'good'}>{riskOnlyCount > 0 ? '有收费规格或超出免费额度' : '都在免费额度内'}</TileFoot>
         </div>
 
         <div className="card p-4">
           <div className="flex items-center gap-1.5 text-[12px] font-semibold text-ink-2">
             <AlertTriangle className="h-3.5 w-3.5 text-ink-3" /> 试用中
           </div>
-          <div className="font-display mt-2 text-[28px] font-semibold leading-none tabular-nums text-ink">{trialAccounts.length}</div>
+          <div className="font-display mt-2 text-[28px] font-semibold leading-none text-ink">{trialAccounts.length}</div>
           <div className="mt-1.5 text-[12px] text-ink-3">
             {trialAccounts.length === 0
               ? '没有试用中的账号'
@@ -207,7 +219,7 @@ export function BillingPage() {
                           )}
                         </div>
                       </td>
-                      <td className={`text-right font-semibold tabular-nums ${u.error ? 'text-ink-3' : hasBill ? 'text-bad' : 'text-good'}`}>
+                      <td className={`text-right font-semibold tabular-nums ${u.error ? 'text-ink-3' : hasBill ? 'text-ink' : 'text-ink-3'}`}>
                         {u.error ? '—' : `${u.total_cost.toFixed(2)} ${u.currency || currency}`}
                       </td>
                     </tr>

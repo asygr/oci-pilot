@@ -25,15 +25,16 @@ function fmtUptime(sec: number) {
 
 function Bar({ pct, label }: { pct: number; label: string }) {
   const p = Math.max(0, Math.min(100, pct))
-  const tone = p >= 90 ? 'bg-bad' : p >= 75 ? 'bg-warn' : 'bg-accent'
+  // Meter: the fill carries severity; the track is a lighter step of the same hue.
+  const tone = p >= 90 ? 'var(--bad)' : p >= 75 ? 'var(--warn)' : 'var(--accent)'
   return (
     <div className="min-w-[100px]">
       <div className="mb-1 flex justify-between text-[11px] text-ink-2">
         <span>{label}</span>
         <span className="tabular-nums">{p.toFixed(0)}%</span>
       </div>
-      <div className="h-1.5 overflow-hidden rounded-full bg-surface-3">
-        <div className={`h-full rounded-full ${tone}`} style={{ width: `${p}%` }} />
+      <div className="h-1.5 overflow-hidden rounded-full" style={{ background: `color-mix(in srgb, ${tone} 16%, transparent)` }}>
+        <div className="h-full rounded-full" style={{ width: `${p}%`, background: tone }} />
       </div>
     </div>
   )

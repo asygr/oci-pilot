@@ -247,8 +247,9 @@ export function AccountDetail({ accountId }: { accountId: string }) {
               ) : usage.data ? (
                 <div className="space-y-2">
                   <div className="flex items-baseline gap-2">
-                    <span className={`text-[24px] font-semibold tabular-nums ${usage.data.total_cost > 0 ? 'text-warn' : 'text-good'}`}>
-                      {usage.data.total_cost.toFixed(2)} {usage.data.currency}
+                    <span className="font-display text-[26px] font-semibold text-ink">
+                      {usage.data.total_cost.toFixed(2)}
+                      <span className="ml-1 font-sans text-[14px] font-medium text-ink-3">{usage.data.currency}</span>
                     </span>
                     <span className="text-[12px] text-ink-3">
                       {usage.data.total_cost === 0 ? '本月暂无计费项' : `共 ${usage.data.items.length} 项服务`}

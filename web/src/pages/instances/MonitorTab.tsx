@@ -21,12 +21,16 @@ const gb = (mb: number) => String(Math.round((mb / 1024) * 10) / 10)
 const uptime = (s: number) =>
   s >= 86400 ? `${Math.floor(s / 86400)} 天` : s >= 3600 ? `${Math.floor(s / 3600)} 小时` : `${Math.max(1, Math.floor(s / 60))} 分钟`
 
-function Stat({ label, value, sub }: { label: string; value: string; sub?: string }) {
+/** Serf KPI: serif figure in ink, unit in small sans. */
+function Stat({ label, value, unit, sub }: { label: string; value: string; unit?: string; sub?: string }) {
   return (
     <div className="min-w-0">
-      <div className="text-[12px] text-ink-3">{label}</div>
-      <div className="truncate text-[18px] font-semibold tabular-nums">{value}</div>
-      {sub && <div className="truncate text-[12px] text-ink-3">{sub}</div>}
+      <div className="text-[12px] font-semibold text-ink-2">{label}</div>
+      <div className="font-display mt-1.5 truncate text-[24px] font-semibold leading-none text-ink">
+        {value}
+        {unit && <span className="ml-1 font-sans text-[13px] font-medium text-ink-3">{unit}</span>}
+      </div>
+      {sub && <div className="mt-1 truncate text-[12px] text-ink-3">{sub}</div>}
     </div>
   )
 }
@@ -90,18 +94,20 @@ export function MonitorTab({ inst }: { inst: FleetInstance }) {
             </span>
           </div>
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-            <Stat label="CPU" value={pct(live.cpu_pct)} />
+            <Stat label="CPU" value={live.cpu_pct.toFixed(live.cpu_pct >= 10 ? 0 : 1)} unit="%" />
             <Stat
               label="内存"
-              value={`${gb(live.mem_used_mb)} / ${gb(live.mem_total_mb)} GB`}
-              sub={live.mem_total_mb ? pct((live.mem_used_mb / live.mem_total_mb) * 100) : undefined}
+              value={`${gb(live.mem_used_mb)} / ${gb(live.mem_total_mb)}`}
+              unit="GB"
+              sub={live.mem_total_mb ? `已用 ${pct((live.mem_used_mb / live.mem_total_mb) * 100)}` : undefined}
             />
             <Stat
               label="硬盘"
-              value={`${live.disk_used_gb.toFixed(1)} / ${live.disk_total_gb.toFixed(1)} GB`}
-              sub={live.disk_total_gb ? pct((live.disk_used_gb / live.disk_total_gb) * 100) : undefined}
+              value={`${live.disk_used_gb.toFixed(1)} / ${live.disk_total_gb.toFixed(1)}`}
+              unit="GB"
+              sub={live.disk_total_gb ? `已用 ${pct((live.disk_used_gb / live.disk_total_gb) * 100)}` : undefined}
             />
-            <Stat label="已运行" value={uptime(live.uptime_sec)} />
+            <Stat label="已运行" value={uptime(live.uptime_sec).split(' ')[0]} unit={uptime(live.uptime_sec).split(' ')[1]} />
           </div>
         </div>
       )}
