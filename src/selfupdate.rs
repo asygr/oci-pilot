@@ -328,7 +328,8 @@ fn sh_quote(p: &Path) -> String {
 /// One-shot timer: if the new version has not marked the run `upgraded` by then, put the
 /// previous program and web files back and restart.
 fn arm_guard(data: &Path, t: &Target) {
-    let script = data.join("updater").join("rollback-guard.sh");
+    // systemd runs the guard from "/", while the data folder is normally relative to the service.
+    let script = absolute(data).join("updater").join("rollback-guard.sh");
     if std::fs::write(&script, guard_script(data, t)).is_err() {
         return;
     }
@@ -345,8 +346,12 @@ fn arm_guard(data: &Path, t: &Target) {
     }
 }
 
+fn absolute(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
 fn guard_script(data: &Path, t: &Target) -> String {
-    let state = state_path(data);
+    let state = state_path(&absolute(data));
     format!(
         r#"#!/bin/sh
 # Written by oci-pilot before a self-upgrade. Restores the previous version if the new one never came up.
@@ -361,8 +366,8 @@ systemctl restart {unit}
         state = sh_quote(&state),
         prev_exe = sh_quote(&t.prev_exe()),
         exe = sh_quote(&t.exe),
-        prev_dist = sh_quote(&t.prev_dist()),
-        dist = sh_quote(&t.dist),
+        prev_dist = sh_quote(&absolute(&t.prev_dist())),
+        dist = sh_quote(&absolute(&t.dist)),
         secs = GUARD_AFTER_SECS,
         from = VERSION,
         unit = t.unit,
@@ -496,6 +501,16 @@ mod tests {
         finalize(&d);
         assert_eq!(read_state(&d).unwrap().message, "kept");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn guard_script_works_from_any_folder() {
+        let t = Target { exe: "/opt/p/oci-pilot".into(), dist: "web/dist".into(), unit: "x.service".into() };
+        let s = guard_script(Path::new("data"), &t);
+        let here = std::env::current_dir().unwrap();
+        assert!(s.contains(&sh_quote(&here.join("data/updater/self.json"))));
+        assert!(s.contains(&sh_quote(&here.join("web/dist.prev"))));
+        assert!(!s.contains("'data/") && !s.contains("'web/"));
     }
 
     /// Runs the real guard script against fake files: restores *.prev only while "restarting".
