@@ -66,7 +66,7 @@ export function SshKeysPage() {
       <PageHeader
         icon={KeyRound}
         title="SSH 密钥"
-        description="登录实例用的密钥。创建实例和抢机时依次使用：手动选择的密钥、账号默认、项目默认；都没有时自动生成一对并保存在这里。私钥加密保存，可以随时导出。"
+        description="登录实例用的密钥，私钥加密保存。没选密钥时依次用账号默认、项目默认，都没有就自动生成。"
         actions={
           <>
             <button className="btn" onClick={() => keys.reload()} disabled={keys.loading}>

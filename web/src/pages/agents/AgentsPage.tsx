@@ -84,7 +84,7 @@ export function AgentsPage() {
       setName('')
       setAccountId('')
       reload(true)
-      toast(accountId && enableProxy ? '已创建节点并自动开启该账号的 Agent 出口转发' : '已创建 Agent 节点，请在目标机器上运行安装命令')
+      toast('已创建节点')
     } catch (e) {
       toast(errMsg(e), { isErr: true })
     } finally {
@@ -129,7 +129,7 @@ export function AgentsPage() {
   const doInjectSshKey = () => {
     const list = sshKeys.data ?? []
     const key = list.find((k) => k.id === injectKeyId) ?? list.find((k) => k.is_default) ?? list[0]
-    if (!key) return toast('请先在「计算 → SSH 密钥」生成或导入一个密钥', { isErr: true })
+    if (!key) return toast('请先在「SSH 密钥」页生成或导入一个密钥', { isErr: true })
     const script = buildInjectKeyCmd(key.public_key)
     setCmd(script)
     runExecOn(execTargets, script)
@@ -142,8 +142,8 @@ export function AgentsPage() {
     <>
       <PageHeader
         icon={Terminal}
-        title="节点控制（Agent）"
-        description={`通过反向长连接纳管你的云服务器：实时监控负载、免 SSH 远程批量执行命令、一键修复 SSH 公钥，并可作为绑定账号的原生区 OCI API 出口代理（在线 ${onlineAgents.length} / ${agents.length}）。`}
+        title="节点控制"
+        description={agents.length ? `在线 ${onlineAgents.length} / ${agents.length}` : '在服务器上装一个 Agent，就能在这里看负载、执行命令'}
         actions={
           <>
             <button className="btn" onClick={() => reload()} disabled={loading}>
@@ -185,7 +185,7 @@ export function AgentsPage() {
             </button>
           }
         >
-          在被控机上运行一条 <code className="mono">oci-pilot agent</code> 命令即可反向接入面板，无需开放任何入站端口，换 IP 后自动重连。
+          在服务器上运行一条命令即可接入，不需要开放端口。
         </EmptyState>
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -210,7 +210,7 @@ export function AgentsPage() {
                         <Badge tone={a.online ? 'good' : 'neutral'} dot pulse={a.online}>
                           {a.online ? '在线' : '离线'}
                         </Badge>
-                        {a.account_name && <Badge tone="info">出口账号: {a.account_name}</Badge>}
+                        {a.account_name && <Badge tone="info">{a.account_name}</Badge>}
                       </div>
                       <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[12px] text-ink-3">
                         <span className="mono">{m?.public_ip || '等待上报 IP'}</span>
@@ -245,7 +245,7 @@ export function AgentsPage() {
                   </div>
                 ) : (
                   <div className="mt-3 border-t border-line pt-2.5 text-[12px] text-ink-3">
-                    等待节点首次心跳上报…（在目标机器运行安装命令后数秒内上线）
+                    等待上线…
                   </div>
                 )}
 
@@ -265,8 +265,7 @@ export function AgentsPage() {
 
       <Dialog
         open={createOpen}
-        title="添加受控节点（Agent）"
-        description="生成节点专属 Token 与安装命令。绑定云账号后，可在「租户账号 → 编辑」中开启「优先通过在线 Agent 转发 API」。"
+        title="添加节点"
         onClose={() => setCreateOpen(false)}
         footer={
           <>
@@ -280,12 +279,17 @@ export function AgentsPage() {
         }
       >
         <div className="space-y-3">
-          <Field label="节点名称" hint="便于识别，如 frankfurt-arm-1">
+          {/^https?:\/\/(localhost|127\.|10\.|192\.168\.)/.test(window.location.origin) && (
+            <p className="rounded-md bg-warn-soft px-3 py-2 text-[12px] text-warn">
+              当前用内网地址（{window.location.origin}）打开面板，其他服务器连不上。请用公网地址打开后再添加。
+            </p>
+          )}
+          <Field label="节点名称">
             <input className="input" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="osaka-amd-01" />
           </Field>
-          <Field label="绑定云账号（可选）" hint="绑定后，该账号开启「通过 Agent 转发 API」时会自动借用此节点的公网 IP 发起请求">
+          <Field label="绑定账号（可选）" hint="绑定后，这个账号的 API 请求可以从这台机器发出">
             <Select className="select" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
-              <option value="">不绑定（仅做监控与远程命令）</option>
+              <option value="">不绑定</option>
               {app.accounts.map((a) => (
                 <option key={a.id} value={a.id}>
                   {a.tenancy_name || a.name} ({a.region})
@@ -295,7 +299,7 @@ export function AgentsPage() {
             {accountId && (
               <label className="mt-2 flex cursor-pointer items-center gap-2 text-[13px]">
                 <input type="checkbox" checked={enableProxy} onChange={(e) => setEnableProxy(e.target.checked)} />
-                同时自动开启该账号的「优先通过在线 Agent 转发 API」
+                API 请求走这台机器
               </label>
             )}
           </Field>
@@ -305,7 +309,7 @@ export function AgentsPage() {
       <Dialog
         open={Boolean(created)}
         title={`节点「${created?.name}」接入命令`}
-        description="Token 仅显示这一次，请复制到目标服务器运行。"
+        description="命令里的令牌只显示这一次"
         onClose={() => setCreated(null)}
         footer={
           <button className="btn btn-primary" onClick={() => setCreated(null)}>
@@ -317,7 +321,7 @@ export function AgentsPage() {
           <div className="space-y-4">
             <div>
               <div className="mb-1 flex items-center justify-between text-[12px] font-medium text-ink-2">
-                <span>一键安装并常驻（systemd）</span>
+                <span>安装命令（以 root 运行）</span>
                 <button className="btn btn-sm" onClick={() => copyText(created.install_cmd).then(() => toast('已复制安装命令'))}>
                   <Copy /> 复制
                 </button>
@@ -328,7 +332,7 @@ export function AgentsPage() {
             </div>
             <div>
               <div className="mb-1 flex items-center justify-between text-[12px] font-medium text-ink-2">
-                <span>已有 oci-pilot 二进制时直接运行</span>
+                <span>已装好 oci-pilot 时</span>
                 <button className="btn btn-sm" onClick={() => copyText(created.run_cmd).then(() => toast('已复制运行命令'))}>
                   <Copy /> 复制
                 </button>
@@ -351,11 +355,11 @@ export function AgentsPage() {
         <div className="space-y-4">
           <div className="rounded-lg border border-line bg-surface-2 p-3">
             <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold text-ink-2">
-              <KeyRound className="h-3.5 w-3.5" /> 一键写入 SSH 公钥（修复连不上机器）
+              <KeyRound className="h-3.5 w-3.5" /> 写入 SSH 公钥
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <Select className="select input-sm flex-1" value={injectKeyId} onChange={(e) => setInjectKeyId(e.target.value)}>
-                <option value="">使用项目默认 SSH 密钥</option>
+                <option value="">项目默认密钥</option>
                 {(sshKeys.data ?? []).map((k) => (
                   <option key={k.id} value={k.id}>
                     {k.name} ({k.fingerprint.slice(0, 16)}…)
@@ -363,7 +367,7 @@ export function AgentsPage() {
                 ))}
               </Select>
               <button type="button" className="btn btn-sm" disabled={execBusy || !(sshKeys.data?.length)} onClick={doInjectSshKey}>
-                <KeyRound /> 写入 authorized_keys
+                <KeyRound /> 写入
               </button>
             </div>
           </div>
@@ -435,7 +439,7 @@ export function AgentsPage() {
         onClose={() => setDel(null)}
         onConfirm={doDelete}
       >
-        <p className="text-ink-2">移除后该节点的 Token 立即失效，无法再上报心跳或转发代理。</p>
+        <p className="text-ink-2">移除后这台机器上的 Agent 立即失效。</p>
       </ConfirmDialog>
     </>
   )

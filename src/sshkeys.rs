@@ -377,7 +377,7 @@ async fn set_default(State(st): State<AppState>, Json(r): Json<DefaultReq>) -> A
 
 async fn remove(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
     let running = st.grabber.list_jobs().await;
-    if let Some(j) = running.iter().find(|j| j.status == "RUNNING" && j.request.as_ref().is_some_and(|r| r.ssh_key_id.as_ref() == Some(&id))) {
+    if let Some(j) = running.iter().find(|j| (j.status == "RUNNING" || j.status == "QUEUED") && j.request.as_ref().is_some_and(|r| r.ssh_key_id.as_ref() == Some(&id))) {
         return Err(ApiError(anyhow!("抢机任务「{}」正在使用这个密钥，请先停止任务", j.display_name)));
     }
     let mut cfg = st.config.write().await;

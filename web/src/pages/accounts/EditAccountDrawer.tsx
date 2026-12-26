@@ -91,8 +91,8 @@ export function EditAccountDrawer({ account, onClose }: { account: AccountSummar
           <label className="mt-2 flex cursor-pointer items-start gap-2 text-[13px]">
             <input type="checkbox" className="mt-0.5" checked={useAgentProxy} onChange={(e) => setUseAgentProxy(e.target.checked)} />
             <span>
-              优先通过本账号在线 Agent 转发 API 请求
-              <span className="block text-[12px] text-ink-3">在「节点控制」中将一台机器绑定到此账号后，请求自动走该机器原生区 IP；节点离线时自动回退上方代理或直连。</span>
+              优先经绑定的 Agent 节点发出
+              <span className="block text-[12px] text-ink-3">节点离线时改用上面的代理或直连</span>
             </span>
           </label>
         </Field>

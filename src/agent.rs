@@ -65,6 +65,14 @@ pub enum AgentTask {
     },
 }
 
+impl AgentTask {
+    fn req_id(&self) -> &str {
+        match self {
+            AgentTask::HttpProxy { req_id, .. } | AgentTask::Exec { req_id, .. } => req_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentTaskResult {
@@ -177,9 +185,7 @@ impl AgentHub {
     }
 
     async fn dispatch(&self, agent_id: &str, task: AgentTask, timeout: Duration) -> Result<AgentTaskResult> {
-        let req_id = match &task {
-            AgentTask::HttpProxy { req_id, .. } | AgentTask::Exec { req_id, .. } => req_id.clone(),
-        };
+        let req_id = task.req_id().to_string();
         let tx = {
             let map = self.live.read().await;
             let a = map.get(agent_id).ok_or_else(|| anyhow!("Agent 不在线"))?;
@@ -312,9 +318,15 @@ async fn agent_poll(State(state): State<AppState>, headers: HeaderMap) -> Respon
     };
     let rx = hub().poll_receiver(&node.id, node.account_id).await;
     let mut guard = rx.lock().await;
-    match tokio::time::timeout(Duration::from_secs(25), guard.recv()).await {
-        Ok(Some(task)) => (StatusCode::OK, Json(task)).into_response(),
-        _ => StatusCode::NO_CONTENT.into_response(),
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        match tokio::time::timeout_at(deadline, guard.recv()).await {
+            // A task whose caller already gave up (timed out) must not run late: a queued
+            // `reboot` or proxied LaunchInstance executing minutes afterwards is worse than none.
+            Ok(Some(task)) if !hub().pending.lock().await.contains_key(task.req_id()) => continue,
+            Ok(Some(task)) => return (StatusCode::OK, Json(task)).into_response(),
+            _ => return StatusCode::NO_CONTENT.into_response(),
+        }
     }
 }
 
@@ -487,15 +499,12 @@ pub async fn run_agent(server: String, token: String) -> Result<()> {
             let mut cached_ip: Option<String> = None;
             let mut ip_tick: u64 = 0;
             loop {
-                if ip_tick % 30 == 0 || cached_ip.is_none() {
-                    if let Ok(r) = http.get("https://api.ipify.org").timeout(Duration::from_secs(5)).send().await {
-                        if let Ok(ip) = r.text().await {
-                            let ip = ip.trim().to_string();
-                            if !ip.is_empty() {
-                                cached_ip = Some(ip);
-                            }
-                        }
-                    }
+                if (ip_tick.is_multiple_of(30) || cached_ip.is_none())
+                    && let Ok(r) = http.get("https://api.ipify.org").timeout(Duration::from_secs(5)).send().await
+                    && let Ok(ip) = r.text().await
+                    && !ip.trim().is_empty()
+                {
+                    cached_ip = Some(ip.trim().to_string());
                 }
                 ip_tick = ip_tick.wrapping_add(1);
                 let metrics = collect_metrics(cached_ip.clone()).await;

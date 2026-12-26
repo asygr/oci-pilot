@@ -58,17 +58,17 @@ export const NAV: { group: string | null; items: NavItem[] }[] = [
     group: null,
     items: [
       { label: '概览', lite: true, path: '/', icon: LayoutDashboard, desc: '全部账号的健康、账单、额度与任务一览' },
-      { label: '租户账号', lite: true, path: '/identity/accounts', icon: Users, desc: '导入账号、分组、代理/Agent 出口、探活与 API 密钥' },
-      { label: '账单与费用', lite: true, path: '/monitoring/billing', icon: Wallet, desc: '本月各账号消费汇总、分服务账单与 30 天试用倒计时' },
+      { label: '租户账号', lite: true, path: '/identity/accounts', icon: Users, desc: '导入账号、分组、代理、探活与 API 密钥' },
+      { label: '账单与费用', lite: true, path: '/monitoring/billing', icon: Wallet, desc: '本月各账号费用、超额风险与试用到期' },
     ],
   },
   {
     group: '计算与节点',
     items: [
       { label: '实例', lite: true, path: '/compute/instances', icon: Server, desc: '跨账号、跨区域实例列表，创建、电源、换 IP、重装' },
-      { label: '抢机任务', lite: true, path: '/compute/grabber', icon: Rocket, desc: '多可用域轮询、规格降级、串行排队与限流退避' },
-      { label: '节点控制', lite: true, path: '/compute/agents', icon: Terminal, desc: '轻量反向代理节点、实时监控、账号专属出口与远程命令' },
-      { label: 'SSH 密钥', lite: true, path: '/compute/ssh-keys', icon: KeyRound, desc: '项目默认密钥，生成、导入和导出登录密钥' },
+      { label: '抢机任务', lite: true, path: '/compute/grabber', icon: Rocket, desc: '多可用域轮询、规格降级、排队与限流退避' },
+      { label: '节点控制', path: '/compute/agents', icon: Terminal, desc: '服务器负载、远程命令、API 出口' },
+      { label: 'SSH 密钥', lite: true, path: '/compute/ssh-keys', icon: KeyRound, desc: '登录实例的密钥：生成、导入、导出' },
       { label: '后台任务', path: '/compute/tasks', icon: ListChecks, desc: '刷 IP、救援模式等长时间运行的任务' },
       { label: '自定义镜像', path: '/storage/images', icon: Image, desc: '从实例制作镜像，用于创建或重装' },
     ],

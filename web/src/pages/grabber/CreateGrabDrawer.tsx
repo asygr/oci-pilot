@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ChevronDown, ChevronRight, Rocket, Sparkles } from 'lucide-react'
-import { api, GrabMode, GrabSpec } from '../../api'
+import { api, GrabJobView, GrabMode, GrabSpec } from '../../api'
 import { useApp } from '../../app/store'
 import { errMsg } from '../../lib/hooks'
 import { Field, SearchInput } from '../../ui/bits'
@@ -47,7 +47,7 @@ export function CreateGrabDrawer({
   const [autoAgent, setAutoAgent] = useState(false)
   const [queueAmd, setQueueAmd] = useState<0 | 1 | 2>(0)
   const [dependsOn, setDependsOn] = useState('')
-  const [activeJobs, setActiveJobs] = useState<{ id: string; account_id: string; display_name: string; status: string }[]>([])
+  const [activeJobs, setActiveJobs] = useState<GrabJobView[]>([])
 
   useEffect(() => {
     if (!open) return
@@ -136,114 +136,99 @@ export function CreateGrabDrawer({
     if (resize && tOcpus === ocpus && tMem === mem) return toast('先抢的规格和目标规格一样，直接用「直接抢」即可', { isErr: true })
     setBusy(true)
     try {
-      let startedJobs: { id: string; account_id: string }[] = []
-      let failedList: { account: string; error: string }[] = []
-      let generatedKeyId: string | undefined
+      const keysBefore = new Set((await api.listSshKeys()).map((k) => k.id))
+      const base = {
+        display_name: name,
+        shape,
+        ocpus,
+        memory_in_gbs: mem,
+        boot_volume_gb: disk,
+        interval_sec: interval,
+        os_filter: os,
+        ...choicePayload(ssh),
+        jitter_sec: jitter,
+        region: region || undefined,
+        availability_domains: ads,
+        fallback,
+        post_open_ports: postOpenPorts,
+        post_enable_ipv6: postEnableIpv6,
+        mode,
+        ...(resize ? { target_ocpus: tOcpus, target_memory_in_gbs: tMem, resize_step: step } : {}),
+        depends_on_job_id: ids.length === 1 && dependsOn ? dependsOn : undefined,
+      }
+      let started: GrabJobView[] = []
+      let failed: { account: string; error: string }[] = []
 
       if (autoAgent) {
-        // Per-account agent token + cloud-init injection
+        // Each instance needs its own agent token baked into cloud-init, so jobs are created one by one.
         for (const accId of ids) {
           const acc = accounts.find((a) => a.id === accId)
           const label = acc?.tenancy_name || acc?.name || accId
+          let agentId: string | undefined
           try {
-            const ag = await api.createAgent({
-              name: `${label}-${name}`,
-              account_id: accId,
-              server_url: window.location.origin,
-            })
-            const mergedInit = cloudInit.trim() ? `${ag.cloud_init}\n${cloudInit.trim()}` : ag.cloud_init
-            const job = await api.startGrabJob({
-              account_id: accId,
-              display_name: name,
-              shape,
-              ocpus,
-              memory_in_gbs: mem,
-              boot_volume_gb: disk,
-              interval_sec: interval,
-              os_filter: os,
-              ...choicePayload(ssh),
-              cloud_init_script: mergedInit,
-              jitter_sec: jitter,
-              region: region || undefined,
-              availability_domains: ads,
-              fallback,
-              post_open_ports: postOpenPorts,
-              post_enable_ipv6: postEnableIpv6,
-              mode,
-              ...(resize ? { target_ocpus: tOcpus, target_memory_in_gbs: tMem, resize_step: step } : {}),
-              depends_on_job_id: ids.length === 1 && dependsOn ? dependsOn : undefined,
-            })
-            startedJobs.push(job)
+            const ag = await api.createAgent({ name: `${label}-${name}`, account_id: accId, server_url: window.location.origin })
+            agentId = ag.id
+            const init = cloudInit.trim() ? `${ag.cloud_init}\n${cloudInit.trim()}` : ag.cloud_init
+            started.push(await api.startGrabJob({ ...base, account_id: accId, cloud_init_script: init }))
           } catch (e) {
-            failedList.push({ account: label, error: errMsg(e) })
+            if (agentId) await api.deleteAgent(agentId).catch(() => {})
+            failed.push({ account: label, error: errMsg(e) })
           }
         }
       } else {
-        const res = await api.fleetBatchGrab({
-          account_ids: ids,
-          display_name: name,
-          shape,
-          ocpus,
-          memory_in_gbs: mem,
-          boot_volume_gb: disk,
-          interval_sec: interval,
-          os_filter: os,
-          ...choicePayload(ssh),
-          cloud_init_script: cloudInit.trim() || undefined,
-          jitter_sec: jitter,
-          region: region || undefined,
-          availability_domains: ads,
-          fallback,
-          post_open_ports: postOpenPorts,
-          post_enable_ipv6: postEnableIpv6,
-          mode,
-          ...(resize ? { target_ocpus: tOcpus, target_memory_in_gbs: tMem, resize_step: step } : {}),
-          depends_on_job_id: ids.length === 1 && dependsOn ? dependsOn : undefined,
-        })
-        startedJobs = res.started
-        failedList = res.failed
-        generatedKeyId = res.generated_key?.id ?? undefined
+        const res = await api.fleetBatchGrab({ ...base, account_ids: ids, cloud_init_script: cloudInit.trim() || undefined })
+        started = res.started
+        failed = res.failed
       }
 
-      const file = generatedKeyId ? await exportKey(generatedKeyId) : null
-      let queuedCount = 0
-      if (queueAmd > 0 && startedJobs.length > 0) {
-        const keyPayload = generatedKeyId ? { ssh_key_id: generatedKeyId } : choicePayload(ssh)
-        for (const baseJob of startedJobs) {
-          let prevId = baseJob.id
-          for (let k = 1; k <= queueAmd; k++) {
-            try {
-              const nextJob = await api.startGrabJob({
-                account_id: baseJob.account_id,
-                display_name: `oci-amd-micro-${k}`,
-                shape: 'VM.Standard.E2.1.Micro',
-                ocpus: 1,
-                memory_in_gbs: 1,
-                boot_volume_gb: 50,
-                interval_sec: interval,
-                jitter_sec: jitter,
-                os_filter: os,
-                ...keyPayload,
-                cloud_init_script: cloudInit.trim() || undefined,
-                region: region || undefined,
-                availability_domains: ads,
-                post_open_ports: postOpenPorts,
-                post_enable_ipv6: postEnableIpv6,
-                depends_on_job_id: prevId,
-              })
-              prevId = nextJob.id
-              queuedCount++
-            } catch {
-              break
-            }
+      let queued = 0
+      let queueFailed = 0
+      for (const job of queueAmd > 0 ? started : []) {
+        let prev = job.id
+        const key = job.request?.ssh_key_id ? { ssh_key_id: job.request.ssh_key_id } : choicePayload(ssh)
+        for (let k = 1; k <= queueAmd; k++) {
+          try {
+            const next = await api.startGrabJob({
+              account_id: job.account_id,
+              display_name: `oci-amd-micro-${k}`,
+              shape: 'VM.Standard.E2.1.Micro',
+              ocpus: 1,
+              memory_in_gbs: 1,
+              boot_volume_gb: 50,
+              interval_sec: interval,
+              jitter_sec: jitter,
+              os_filter: os,
+              ...key,
+              cloud_init_script: cloudInit.trim() || undefined,
+              region: region || undefined,
+              post_open_ports: postOpenPorts,
+              post_enable_ipv6: postEnableIpv6,
+              depends_on_job_id: prev,
+            })
+            prev = next.id
+            queued++
+          } catch {
+            queueFailed += queueAmd - k + 1
+            break
           }
         }
       }
-      toast(
-        `已创建 ${startedJobs.length} 个抢机任务${queuedCount ? ` + ${queuedCount} 个顺序排队 AMD 任务` : ''}${autoAgent ? '（已注入 Agent 自动安装脚本）' : ''}${file ? `，已生成新密钥并下载 ${file}` : ''}${failedList.length ? `，${failedList.length} 个失败：${failedList.map((f) => f.account).join('、')}` : ''}`,
-        { isErr: startedJobs.length === 0 },
-      )
-      if (startedJobs.length) {
+
+      // Pairs the panel generated for these jobs: hand the private keys over right away.
+      const fresh = [...new Set(started.map((j) => j.request?.ssh_key_id).filter((id): id is string => !!id && !keysBefore.has(id)))]
+      const files: string[] = []
+      for (const id of fresh) {
+        const f = await exportKey(id)
+        if (f) files.push(f)
+      }
+
+      const parts = [`已创建 ${started.length} 个任务`]
+      if (queued) parts.push(`${queued} 个 AMD 任务排队中`)
+      if (files.length) parts.push(`新密钥已下载：${files.join('、')}`)
+      if (failed.length) parts.push(`${failed.length} 个失败：${failed.map((f) => `${f.account}（${f.error}）`).join('；')}`)
+      if (queueFailed) parts.push(`${queueFailed} 个 AMD 排队任务创建失败`)
+      toast(parts.join('，'), { isErr: started.length === 0 || failed.length > 0 })
+      if (started.length) {
         onCreated?.()
         onClose()
       }
@@ -254,13 +239,15 @@ export function CreateGrabDrawer({
     }
   }
 
+  const sameAccountJobs = ids.length === 1 ? activeJobs.filter((j) => j.account_id === ids[0]) : []
+  const localOrigin = /^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(window.location.origin)
+
   return (
     <Drawer
       open={open}
       onClose={onClose}
       width={620}
       title="创建抢机任务"
-      description="为每个选中的账号启动一个后台任务：轮询可用域与备选规格直到创建成功，遇到 429 限流自动指数退避，服务重启后自动续抢。"
       footer={
         <>
           <span className="mr-auto text-[12px] text-ink-3">
@@ -289,9 +276,7 @@ export function CreateGrabDrawer({
             </div>
           </div>
           {resize && (
-            <p className="mb-3 rounded-md bg-accent-soft px-3 py-2 text-[12px] leading-relaxed text-ink-2">
-              有些区域直接开不出 4C/24G。这个模式先抢一台小规格实例（更容易有货），抢到后在后台反复把它升配到目标规格，直到成功；没货时实例保持原规格继续用。每次升配实例会重启一次。
-            </p>
+            <p className="mb-3 text-[12px] text-ink-3">先抢小规格，抢到后持续升配到目标；每次升配实例会重启一次。</p>
           )}
           {resize && <span className="field-label">先抢的小规格</span>}
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -354,7 +339,7 @@ export function CreateGrabDrawer({
           )}
           {fallbackOptions.length > 0 && (
             <div className="mt-3">
-              <span className="field-label">降级备选（首选规格没货时依次尝试）</span>
+              <span className="field-label">没货时依次降级到</span>
               <div className="flex flex-wrap gap-2">
                 {fallbackOptions.map((f) => (
                   <label key={f.ocpus} className={`flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[12px] ${hasFb(f) ? 'border-accent bg-accent-soft' : 'border-line'}`}>
@@ -422,7 +407,7 @@ export function CreateGrabDrawer({
         </section>
 
         <section>
-          <h3 className="mb-2 text-[13px] font-semibold">3. 实例设置</h3>
+          <h3 className="mb-2 text-[13px] font-semibold">3. 实例</h3>
           <div className="grid grid-cols-2 gap-3">
             <Field label="实例名称">
               <input
@@ -444,87 +429,79 @@ export function CreateGrabDrawer({
             <Field label="SSH 密钥" className="col-span-2">
               <SshKeySelect value={ssh} onChange={setSsh} keys={sshKeys.data ?? []} accountKeys={accounts.filter((a) => ids.includes(a.id)).map((a) => a.default_ssh_pub_key)} />
             </Field>
-            <Field label="重试间隔（秒）" hint="过短容易触发 429 限流，建议 30–60">
-              <input type="number" min={10} value={interval} onChange={(e) => setIntervalSec(Number(e.target.value))} className="input" />
-            </Field>
-            <Field label="随机抖动（秒）" hint="每次等待额外加 0~N 秒，避免请求过于规律">
-              <input type="number" min={0} max={300} value={jitter} onChange={(e) => setJitter(Number(e.target.value))} className="input" />
-            </Field>
-            <Field label="区域" hint={regionOptions.length > 1 ? '只对订阅了该区域的账号生效' : undefined}>
-              <Select value={region} onChange={(e) => setRegion(e.target.value)} className="select">
-                <option value="">各账号的默认区域</option>
-                {regionOptions.map((r) => (
-                  <option key={r}>{r}</option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="可用域" hint="不勾选 = 轮询全部可用域">
-              <div className="flex h-8 items-center gap-3">
-                {['AD-1', 'AD-2', 'AD-3'].map((ad) => (
-                  <label key={ad} className="flex items-center gap-1 text-[13px]">
-                    <input type="checkbox" checked={ads.includes(ad)} onChange={() => setAds(ads.includes(ad) ? ads.filter((x) => x !== ad) : [...ads, ad])} />
-                    {ad}
-                  </label>
-                ))}
-              </div>
-            </Field>
           </div>
-
-          <div className="mt-4 rounded-lg border border-line bg-surface-2 px-3.5 py-2.5">
-            <div className="mb-1.5 text-[12px] font-semibold text-ink-2">顺序抢机排队（避免同账号并发 429）</div>
-            {ids.length === 1 && activeJobs.some((j) => j.account_id === ids[0]) && (
-              <div className="mb-2">
-                <Select className="select input-sm" value={dependsOn} onChange={(e) => setDependsOn(e.target.value)}>
-                  <option value="">立即开始（不等待前置任务）</option>
-                  {activeJobs
-                    .filter((j) => j.account_id === ids[0])
-                    .map((j) => (
-                      <option key={j.id} value={j.id}>
-                        排在「{j.display_name}」({j.status === 'QUEUED' ? '排队中' : '运行中'}) 之后
-                      </option>
-                    ))}
-                </Select>
-              </div>
-            )}
-            <div className="flex flex-wrap items-center gap-2 text-[13px]">
-              <span className="text-ink-2">当前任务成功后，继续顺序排队抢：</span>
-              <div className="seg" role="group">
-                {([0, 1, 2] as const).map((n) => (
-                  <button key={n} type="button" aria-pressed={queueAmd === n} onClick={() => setQueueAmd(n)}>
-                    {n === 0 ? '不追加' : `+ ${n} 台 AMD Micro`}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <p className="mt-1 text-[11px] text-ink-3">后续任务会先处于「排队中」，等前一台抢到后再自动开始，共享本次 SSH 密钥与一条龙设置。</p>
+          <span className="field-label mt-4">抢到后</span>
+          <div className="flex flex-wrap gap-x-5 gap-y-2 text-[13px]">
+            <label className="flex cursor-pointer items-center gap-1.5">
+              <input type="checkbox" checked={postOpenPorts} onChange={(e) => setPostOpenPorts(e.target.checked)} />
+              放通全部端口
+            </label>
+            <label className="flex cursor-pointer items-center gap-1.5">
+              <input type="checkbox" checked={postEnableIpv6} onChange={(e) => setPostEnableIpv6(e.target.checked)} />
+              开启 IPv6
+            </label>
+            <label className="flex cursor-pointer items-center gap-1.5">
+              <input type="checkbox" checked={autoAgent} onChange={(e) => setAutoAgent(e.target.checked)} />
+              安装 Agent
+            </label>
           </div>
+          {autoAgent && localOrigin && (
+            <p className="field-hint text-warn">当前是内网地址（{window.location.origin}），新机器连不上。请用公网地址打开面板后再创建。</p>
+          )}
 
-          <div className="mt-3 rounded-lg border border-line bg-surface-2 px-3.5 py-2.5">
-            <div className="mb-1.5 text-[12px] font-semibold text-ink-2">抢到后自动执行（一条龙）</div>
-            <div className="flex flex-wrap gap-4 text-[13px]">
-              <label className="flex cursor-pointer items-center gap-1.5">
-                <input type="checkbox" checked={postOpenPorts} onChange={(e) => setPostOpenPorts(e.target.checked)} />
-                自动放通安全列表全端口
-              </label>
-              <label className="flex cursor-pointer items-center gap-1.5">
-                <input type="checkbox" checked={postEnableIpv6} onChange={(e) => setPostEnableIpv6(e.target.checked)} />
-                自动开启 IPv6
-              </label>
-              <label className="flex cursor-pointer items-center gap-1.5">
-                <input type="checkbox" checked={autoAgent} onChange={(e) => setAutoAgent(e.target.checked)} />
-                开机自动安装并接入 Agent
-              </label>
-            </div>
-          </div>
-
-          <button type="button" className="mt-4 inline-flex items-center gap-1 text-[13px] font-medium text-ink-2 hover:text-ink" onClick={() => setAdvanced((v) => !v)}>
+          <button type="button" className="mt-5 inline-flex items-center gap-1 text-[13px] font-medium text-ink-2 hover:text-ink" onClick={() => setAdvanced((v) => !v)}>
             {advanced ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
             高级选项
           </button>
           {advanced && (
-            <div className="mt-3 space-y-3">
-              <Field label="Cloud-init 开机脚本">
-                <textarea rows={5} value={cloudInit} onChange={(e) => setCloudInit(e.target.value)} placeholder={'#!/bin/bash\n…'} className="textarea mono" />
+            <div className="mt-3 grid grid-cols-2 gap-3">
+              <Field label="重试间隔（秒）" hint="太短容易被限流，建议 30–60">
+                <input type="number" min={10} value={interval} onChange={(e) => setIntervalSec(Number(e.target.value))} className="input" />
+              </Field>
+              <Field label="随机抖动（秒）">
+                <input type="number" min={0} max={300} value={jitter} onChange={(e) => setJitter(Number(e.target.value))} className="input" />
+              </Field>
+              <Field label="区域">
+                <Select value={region} onChange={(e) => setRegion(e.target.value)} className="select">
+                  <option value="">各账号的默认区域</option>
+                  {regionOptions.map((r) => (
+                    <option key={r}>{r}</option>
+                  ))}
+                </Select>
+              </Field>
+              <Field label="可用域" hint="不选则轮询全部">
+                <div className="flex h-8 items-center gap-3">
+                  {['AD-1', 'AD-2', 'AD-3'].map((ad) => (
+                    <label key={ad} className="flex items-center gap-1 text-[13px]">
+                      <input type="checkbox" checked={ads.includes(ad)} onChange={() => setAds(ads.includes(ad) ? ads.filter((x) => x !== ad) : [...ads, ad])} />
+                      {ad}
+                    </label>
+                  ))}
+                </div>
+              </Field>
+              {sameAccountJobs.length > 0 && (
+                <Field label="开始时间" className="col-span-2">
+                  <Select className="select" value={dependsOn} onChange={(e) => setDependsOn(e.target.value)}>
+                    <option value="">立即开始</option>
+                    {sameAccountJobs.map((j) => (
+                      <option key={j.id} value={j.id}>
+                        等「{j.display_name}」成功后
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+              )}
+              <Field label="成功后接着抢 AMD Micro" className="col-span-2">
+                <div className="seg w-fit" role="group">
+                  {([0, 1, 2] as const).map((n) => (
+                    <button key={n} type="button" aria-pressed={queueAmd === n} onClick={() => setQueueAmd(n)}>
+                      {n === 0 ? '不需要' : `${n} 台`}
+                    </button>
+                  ))}
+                </div>
+              </Field>
+              <Field label="Cloud-init 开机脚本" className="col-span-2">
+                <textarea rows={4} value={cloudInit} onChange={(e) => setCloudInit(e.target.value)} placeholder={'#!/bin/bash\n…'} className="textarea mono" />
               </Field>
             </div>
           )}

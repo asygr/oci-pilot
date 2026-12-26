@@ -194,7 +194,7 @@ export function GrabberPage({ route }: { route: Route }) {
       <PageHeader
         icon={Rocket}
         title="抢机任务"
-        description="Always Free 资源经常缺货，任务会在后台持续重试直到创建成功，成功后推送通知。页面关闭不影响任务运行。"
+        description="后台持续重试直到抢到，抢到后推送通知；关掉页面不影响。"
         actions={
           <>
             <button className="btn" onClick={() => reload()} disabled={loading}>

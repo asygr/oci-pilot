@@ -268,13 +268,15 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
         }
     }
 
-    // Practical Always Free ARM cap instead of raw OCI paid service limits (which report 1000+ OCPUs on upgraded tenancies):
-    // Upgraded/Trial/PAYG -> 4C / 24G; Free -> 2C / 12G; both include 2x AMD Micro + 200 GB boot storage.
-    let is_upgraded = matches!(
-        client.account.effective_account_type().as_deref(),
-        Some("PAYG") | Some("PAID") | Some("TRIAL")
+    // Always Free ARM is 4C/24G per tenancy. Free tenancies report their real (sometimes lower,
+    // e.g. 2C/12G) limit; upgraded ones report the paid limit (hundreds of OCPUs), so cap at 4/24.
+    let gov = crate::oci::governance::limit_total;
+    let (arm_c, arm_m) = tokio::join!(
+        gov(client, "compute", "standard-a1-core-regional-count"),
+        gov(client, "compute", "standard-a1-memory-regional-count")
     );
-    let (arm_c_limit, arm_m_limit) = if is_upgraded { (4.0, 24.0) } else { (2.0, 12.0) };
+    let arm_c_limit = arm_c.unwrap_or(4.0).min(4.0);
+    let arm_m_limit = arm_m.unwrap_or(24.0).min(24.0);
 
     if arm_ocpus > 4.0 || arm_mem > 24.0 {
         billing_risks.push(format!("ARM 超出 4C/24G 免费上限（当前 {}C/{}G）", arm_ocpus, arm_mem));

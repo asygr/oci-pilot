@@ -271,6 +271,16 @@ fn next_step(cur: (f64, f64), target: (f64, f64), step: bool) -> (f64, f64) {
     (c, m)
 }
 
+/// Errors from `prepare` that retrying cannot fix.
+fn prepare_error_is_fatal(e: &anyhow::Error) -> bool {
+    let m = format!("{:#}", e);
+    if m.contains("error sending request") || m.contains("网络") || m.contains("timed out") || m.contains("dns error") {
+        return false;
+    }
+    ["HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404", "NotAuthenticated", "NotAuthorized"].iter().any(|k| m.contains(k))
+        || !m.contains("HTTP")
+}
+
 fn validate(req: &GrabRequest) -> Result<()> {
     if let Some((c, m)) = req.target() {
         anyhow::ensure!(c >= 1.0 && m >= 1.0, "升降配抢机需要填写目标 OCPU 和内存");
@@ -466,31 +476,82 @@ impl GrabberManager {
                 }
                 continue;
             };
-            if st == "QUEUED" {
-                if let Some(pred_id) = req.depends_on_job_id.clone() {
-                    if let Some(j) = self.jobs.write().await.get_mut(&id) {
-                        j.push_log("[恢复] 服务重启，继续排队等待前置任务".into());
-                    }
-                    self.spawn_queued_waiter(id, pred_id, acc, notify_cfg.clone(), req).await;
-                    continue;
-                }
+            if st == "QUEUED"
+                && let Some(pred_id) = req.depends_on_job_id.clone()
+            {
+                self.log(&id, "[恢复] 服务重启，继续排队".into()).await;
+                self.spawn_queued_waiter(id, pred_id, acc, notify_cfg.clone(), req).await;
+                continue;
             }
-            match prepare(&acc, &req).await {
-                Ok(p) => {
-                    if let Some(j) = self.jobs.write().await.get_mut(&id) {
-                        j.push_log("[恢复] 服务重启，自动断点续抢".into());
-                    }
-                    self.spawn_loop(id, acc, notify_cfg.clone(), req, p).await;
-                }
-                Err(e) => {
-                    if let Some(j) = self.jobs.write().await.get_mut(&id) {
-                        j.view.status = "FAILED".into();
-                        j.push_log(format!("[恢复] 续抢准备失败：{:#}", e));
-                    }
-                }
-            }
+            self.log(&id, "[恢复] 服务重启，自动断点续抢".into()).await;
+            let expect = if st == "QUEUED" { "QUEUED" } else { "RUNNING" };
+            self.spawn_prepare_then_loop(id, acc, notify_cfg.clone(), req, expect).await;
         }
         self.persist().await;
+    }
+
+    /// Prepare (list ADs, images, …) and start the loop. A network blip or an OCI outage while
+    /// preparing must not kill a job that may have been waiting for weeks, so only errors that
+    /// cannot heal by themselves (bad request, auth, missing resource) fail it; anything else is
+    /// retried every minute for as long as the job keeps `expect` status.
+    async fn spawn_prepare_then_loop(&self, id: String, account: AccountConfig, notify_cfg: NotifyConfig, req: GrabRequest, expect: &'static str) {
+        let me = self.clone();
+        let jid = id.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let still = me.jobs.read().await.get(&jid).map(|j| j.view.status == expect).unwrap_or(false);
+                if !still {
+                    return;
+                }
+                match prepare(&account, &req).await {
+                    Ok(p) => {
+                        let started = {
+                            let mut g = me.jobs.write().await;
+                            match g.get_mut(&jid) {
+                                Some(j) if j.view.status == expect => {
+                                    j.view.status = "RUNNING".into();
+                                    j.view.next_retry_at = None;
+                                    j.view.fallback_count = p.specs.len().saturating_sub(1);
+                                    if expect == "QUEUED" {
+                                        j.view.started_at = Utc::now().to_rfc3339();
+                                        j.push_log(format!(
+                                            "启动抢机：{} 个规格 × {} 个可用域 | 间隔 {}s",
+                                            p.specs.len(),
+                                            p.ads.len(),
+                                            req.interval_sec.max(10)
+                                        ));
+                                    }
+                                    true
+                                }
+                                _ => false,
+                            }
+                        };
+                        if started {
+                            me.persist().await;
+                            me.spawn_loop(jid, account, notify_cfg, req, p).await;
+                        }
+                        return;
+                    }
+                    Err(e) if prepare_error_is_fatal(&e) => {
+                        me.fail(&jid, format!("启动准备失败：{:#}", e)).await;
+                        return;
+                    }
+                    Err(e) => {
+                        me.with_job(&jid, |j| {
+                            j.view.last_error = Some(format!("{:#}", e));
+                            j.view.next_retry_at = Some((Utc::now() + chrono::Duration::seconds(60)).to_rfc3339());
+                            j.push_log(format!("启动准备失败，60 秒后重试：{:#}", e));
+                        })
+                        .await;
+                        me.persist().await;
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    }
+                }
+            }
+        });
+        if let Some(j) = self.jobs.write().await.get_mut(&id) {
+            j.handle = Some(handle);
+        }
     }
 
     pub async fn start_job(&self, account: AccountConfig, notify_cfg: NotifyConfig, req: GrabRequest) -> Result<GrabJobView> {
@@ -507,6 +568,7 @@ impl GrabberManager {
         };
 
         if let Some((pid, pname)) = pred_info {
+            validate(&req)?;
             let job_id = Uuid::new_v4().to_string();
             let target = req.target();
             let existing = req.existing_instance().map(str::to_string);
@@ -541,7 +603,7 @@ impl GrabberManager {
                 depends_on_name: Some(pname.clone()),
             };
             let mut state = GrabJobState { view: view.clone(), logs: VecDeque::new(), handle: None };
-            state.push_log(format!("⏳ 已加入抢机队列：等待前置任务「{}」成功后自动开始", pname));
+            state.push_log(format!("排队中：等「{}」成功后自动开始", pname));
             let initial = state.view.clone();
             self.jobs.write().await.insert(job_id.clone(), state);
             self.spawn_queued_waiter(job_id, pid, account, notify_cfg, req).await;
@@ -646,28 +708,8 @@ impl GrabberManager {
                 match pred_status.as_deref() {
                     Some("RUNNING") | Some("QUEUED") => continue,
                     Some("SUCCEEDED") => {
-                        me.log(&id, "✅ 前置任务已成功，正在准备启动本排队任务…".into()).await;
-                        match prepare(&account, &req).await {
-                            Ok(p) => {
-                                me.with_job(&id, |j| {
-                                    j.view.status = "RUNNING".to_string();
-                                    j.view.started_at = Utc::now().to_rfc3339();
-                                    j.view.fallback_count = p.specs.len().saturating_sub(1);
-                                    j.push_log(format!(
-                                        "启动抢机：{} 个规格 × {} 个可用域 | 间隔 {}s",
-                                        p.specs.len(),
-                                        p.ads.len(),
-                                        req.interval_sec.max(10)
-                                    ));
-                                })
-                                .await;
-                                me.persist().await;
-                                me.spawn_loop(id, account, notify_cfg, req, p).await;
-                            }
-                            Err(e) => {
-                                me.fail(&id, format!("排队转启动准备失败：{:#}", e)).await;
-                            }
-                        }
+                        me.log(&id, "前置任务已成功，开始本任务".into()).await;
+                        me.spawn_prepare_then_loop(id, account, notify_cfg, req, "QUEUED").await;
                         return;
                     }
                     other => {
@@ -677,7 +719,7 @@ impl GrabberManager {
                         };
                         me.with_job(&id, |j| {
                             j.view.status = "STOPPED".to_string();
-                            j.push_log(format!("⏹ {}，排队已中止（可点重跑单独启动）", reason));
+                            j.push_log(format!("{}，排队已取消（可点「重新开始」单独启动）", reason));
                         })
                         .await;
                         me.persist().await;
@@ -1139,6 +1181,17 @@ impl GrabberManager {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn prepare_errors_that_heal_are_retried() {
+        let e = |m: &str| anyhow::anyhow!(m.to_string());
+        assert!(!prepare_error_is_fatal(&e("获取可用域失败: OCI HTTP https://identity.x/: error sending request for url: dns error")));
+        assert!(!prepare_error_is_fatal(&e("OCI GET /x failed (HTTP 500): InternalError")));
+        assert!(!prepare_error_is_fatal(&e("OCI GET /x failed (HTTP 429): TooManyRequests")));
+        assert!(prepare_error_is_fatal(&e("OCI GET /x failed (HTTP 401): {\"code\":\"NotAuthenticated\"}")));
+        assert!(prepare_error_is_fatal(&e("升降配抢机只支持 Flex 规格")));
+    }
+
     use super::*;
 
     #[test]

@@ -1,5 +1,5 @@
 import { useEffect, useMemo } from 'react'
-import { AlertTriangle, ArrowRight, CheckCircle2, HardDrive, LayoutDashboard, Plus, RefreshCw, Rocket, Server, ShieldAlert, Terminal, Users, Wallet } from 'lucide-react'
+import { AlertTriangle, ArrowRight, CheckCircle2, HardDrive, LayoutDashboard, Plus, RefreshCw, Rocket, Server, ShieldAlert, Users, Wallet } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { api } from '../api'
 import { useApp } from '../app/store'
@@ -36,7 +36,6 @@ export function Dashboard() {
 
   const jobs = useAsync(() => api.listGrabJobs(), [])
   const usage = useAsync(() => (app.accounts.length ? api.fleetUsage() : Promise.resolve([])), [app.accounts.length])
-  const agents = useAsync(() => api.listAgents(), [])
   useInterval(() => jobs.reload(true), 5000)
 
   const goScoped = (path: string) => {
@@ -59,7 +58,7 @@ export function Dashboard() {
           tone: a.trial_days_left <= 2 ? 'bad' : 'warn',
           icon: AlertTriangle,
           title: `${name} 30 天试用期剩余 ${a.trial_days_left} 天`,
-          sub: '到期前请确认已清理非 Always Free 收费规格实例',
+          sub: '到期前清理收费资源',
           action: '查看账单',
           run: () => navigate('/monitoring/billing'),
         })
@@ -70,7 +69,7 @@ export function Dashboard() {
           tone: 'warn',
           icon: Wallet,
           title: `${name} 本月已产生费用 ${costRow.total_cost.toFixed(2)} ${costRow.currency}`,
-          sub: costRow.items.map((i) => `${i.service} ${i.cost.toFixed(2)}`).join(' · ') || '点击查看分服务明细',
+          sub: costRow.items.map((i) => `${i.service} ${i.cost.toFixed(2)}`).join(' · '),
           action: '看账单',
           run: () => navigate('/monitoring/billing'),
         })
@@ -152,8 +151,6 @@ export function Dashboard() {
   const okUsage = (usage.data ?? []).filter((u) => !u.error)
   const monthCost = okUsage.reduce((acc, u) => acc + u.total_cost, 0)
   const monthCurrency = okUsage.find((u) => u.currency)?.currency || 'USD'
-  const onlineAgents = (agents.data ?? []).filter((a) => a.online).length
-  const totalAgents = (agents.data ?? []).length
   const maxRegion = Math.max(1, ...regions.map(([, r]) => r.accounts))
   const recentJobs = [...(jobs.data ?? [])].sort((a, b) => (a.status === 'RUNNING' ? -1 : 0) - (b.status === 'RUNNING' ? -1 : 0) || b.started_at.localeCompare(a.started_at)).slice(0, 6)
 
@@ -186,10 +183,10 @@ export function Dashboard() {
           <>
             <Tile icon={Users} label="账号" value={`${s.alive_accounts} / ${s.total_accounts}`} tone={bad ? 'bad' : 'good'} sub={bad ? `${bad} 个异常` : '全部正常'} onClick={() => navigate(bad ? '/identity/accounts?status=issue' : '/identity/accounts')} />
             <Tile icon={Server} label="运行中实例" value={`${s.running_instances}`} sub={`共 ${s.total_instances} 台`} onClick={() => goScoped('/compute/instances')} />
-            <Tile icon={Wallet} label="本月账单" value={usage.data ? `${monthCost.toFixed(2)}` : '—'} tone={monthCost > 0 ? 'warn' : 'good'} sub={usage.data ? `${monthCurrency} · 点击看明细` : '加载中…'} onClick={() => navigate('/monitoring/billing')} />
+            <Tile icon={Wallet} label="本月账单" value={usage.data ? `${monthCost.toFixed(2)}` : '—'} tone={monthCost > 0 ? 'warn' : 'good'} sub={usage.data ? monthCurrency : '加载中…'} onClick={() => navigate('/monitoring/billing')} />
             <Tile icon={Rocket} label="ARM 可用额度" value={`${s.arm_ocpus_free}C / ${s.arm_memory_gb_free}G`} tone={s.arm_ocpus_free ? 'good' : undefined} sub="全部账号合计" onClick={() => navigate('/identity/accounts?quota=arm')} />
             <Tile icon={HardDrive} label="孤立引导卷" value={String(s.orphaned_volumes)} tone={s.orphaned_volumes ? 'warn' : undefined} sub="占用免费存储" onClick={() => goScoped('/storage/boot-volumes?orphaned=1')} />
-            <Tile icon={Terminal} label="受控节点" value={`${onlineAgents} / ${totalAgents}`} tone={onlineAgents > 0 ? 'good' : undefined} sub={`抢机中 ${s.active_grab_jobs} 个`} onClick={() => navigate('/compute/agents')} />
+            <Tile icon={Rocket} label="抢机中" value={String(s.active_grab_jobs)} sub="后台任务" onClick={() => navigate('/compute/grabber')} />
           </>
         ) : (
           Array.from({ length: 6 }, (_, i) => <div key={i} className="card h-[92px] animate-pulse" />)

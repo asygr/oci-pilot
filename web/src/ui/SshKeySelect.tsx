@@ -81,7 +81,7 @@ export function SshKeySelect({
           aria-label="SSH 公钥"
         />
       )}
-      {generates && <p className="field-hint">创建时会生成一对新密钥，私钥自动下载，也可以随时在「SSH 密钥」页导出。</p>}
+      {generates && <p className="field-hint">会自动生成新密钥，私钥创建后自动下载</p>}
     </>
   )
 }

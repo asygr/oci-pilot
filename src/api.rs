@@ -1855,6 +1855,11 @@ pub async fn run_server(host: &str, port: u16) -> anyhow::Result<()> {
         },
         health_history: crate::health_history::HealthHistoryStore::load(data_dir.join("health_history.json")),
     };
+    // Bind before anything touches persisted state: a second instance (or a busy port) must exit
+    // without resuming jobs, generating keys or rewriting jobs.json on its way out.
+    let addr = format!("{}:{}", host, port);
+    let listener = anyhow::Context::with_context(tokio::net::TcpListener::bind(&addr).await, || format!("无法监听 {}", addr))?;
+    tracing::info!("OCI Pilot Web + API listening on http://{}", addr);
     {
         let (accounts, notify_cfg) = {
             let c = state.config.read().await;
@@ -1891,9 +1896,6 @@ pub async fn run_server(host: &str, port: u16) -> anyhow::Result<()> {
     crate::automation::spawn(state.clone());
     crate::tgbot::spawn(state.clone());
     let app = build_router(state);
-    let addr = format!("{}:{}", host, port);
-    tracing::info!("OCI Pilot Web + API listening on http://{}", addr);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
     // Listening: a self-upgrade that restarted into this version has succeeded.
     crate::selfupdate::finalize(&data_dir);
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
