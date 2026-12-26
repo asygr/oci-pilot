@@ -1,4 +1,4 @@
-import { enc, post, put, req, rq, withQ } from './api'
+import { enc, post, put, req, rq, TaskView, withQ } from './api'
 
 const del = (): RequestInit => ({ method: 'DELETE' })
 const patch = (body: unknown): RequestInit => ({ method: 'PATCH', body: JSON.stringify(body) })
@@ -338,6 +338,16 @@ export const api2 = {
     boot_volume_id?: string
     attachment_id?: string
   }) => req('/tasks/rescue', post(p)),
+
+  // install agent / reinstall OS on an existing instance (background tasks)
+  installAgentOn: (id: string, iid: string, region: string, p: { server_url: string; key_id?: string; private_key?: string }) =>
+    req<TaskView>(withQ(`/accounts/${id}/instances/${iid}/agent-install`, rq(region)), post(p)),
+  reinstallOs: (
+    id: string,
+    iid: string,
+    region: string,
+    p: { server_url: string; os: string; version: string; new_key_id?: string; ssh_port: number; install_agent: boolean; confirm: string; login: { key_id?: string; private_key?: string } },
+  ) => req<TaskView>(withQ(`/accounts/${id}/instances/${iid}/dd`, rq(region)), post(p)),
 
   // automation
   listSnapshotPolicies: () => req<SnapshotPolicy[]>('/automation/snapshots'),

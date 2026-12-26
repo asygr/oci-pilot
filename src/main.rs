@@ -14,6 +14,8 @@ mod updater;
 mod selfupdate;
 mod sshkeys;
 mod proxypool;
+mod reinstall;
+mod remote;
 mod tasks;
 mod grabber;
 mod notify;

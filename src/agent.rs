@@ -391,6 +391,107 @@ fn yes() -> bool {
     true
 }
 
+/// Shell script that installs the agent binary and a systemd unit, then starts it (run as root).
+pub fn install_script(server: &str, token: &str, allow_exec: bool) -> String {
+    let no_exec = if allow_exec { "" } else { " --no-exec" };
+    format!(
+        r#"set -e
+need() {{ command -v "$1" >/dev/null 2>&1; }}
+if ! need curl || ! need tar; then
+  if need apt-get; then apt-get update -qq && apt-get install -y -qq curl tar >/dev/null
+  elif need dnf; then dnf install -y -q curl tar
+  elif need yum; then yum install -y -q curl tar
+  elif need apk; then apk add --no-cache curl tar
+  fi
+fi
+ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+curl -fsSL "https://github.com/xirichuyi/oci-pilot/releases/latest/download/oci-pilot-linux-$ARCH.tar.gz" | tar -xzf - -C /usr/local/bin oci-pilot
+chmod +x /usr/local/bin/oci-pilot
+cat >/etc/systemd/system/oci-pilot-agent.service <<'UNIT'
+[Unit]
+Description=OCI Pilot Agent
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=/usr/local/bin/oci-pilot agent --server {server} --token {token}{no_exec}
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable oci-pilot-agent >/dev/null 2>&1
+systemctl restart oci-pilot-agent
+echo "agent installed"
+"#
+    )
+}
+
+/// The panel URL an agent should call home to; refuses addresses a remote machine cannot reach.
+pub fn public_server_url(raw: Option<&str>) -> Result<String> {
+    let s = raw.map(|s| s.trim().trim_end_matches('/')).filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("缺少面板地址"))?;
+    anyhow::ensure!(s.starts_with("http://") || s.starts_with("https://"), "面板地址要以 http:// 或 https:// 开头");
+    let host = s.split("://").nth(1).unwrap_or("").split(['/', ':']).next().unwrap_or("");
+    let private = host == "localhost"
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || (host.starts_with("172.") && host.split('.').nth(1).and_then(|x| x.parse::<u8>().ok()).is_some_and(|x| (16..=31).contains(&x)));
+    anyhow::ensure!(!private, "当前用内网地址（{}）打开面板，服务器连不回来；请用公网地址打开面板后再操作", s);
+    Ok(s.to_string())
+}
+
+/// Reuse the node that last reported from `ip` (so a reinstalled machine keeps its entry),
+/// otherwise register a new one bound to `account_id`.
+pub async fn ensure_node(state: &AppState, name: &str, account_id: &str, ip: Option<&str>) -> Result<AgentNodeConfig> {
+    if let Some(ip) = ip {
+        let id = {
+            let live = hub().live.read().await;
+            live.iter().find(|(_, a)| a.metrics.public_ip.as_deref() == Some(ip)).map(|(id, _)| id.clone())
+        };
+        if let Some(id) = id
+            && let Some(n) = state.config.read().await.agents.iter().find(|n| n.id == id)
+        {
+            return Ok(n.clone());
+        }
+    }
+    let node = AgentNodeConfig {
+        id: Uuid::new_v4().to_string(),
+        name: name.to_string(),
+        account_id: Some(account_id.to_string()),
+        token: hex::encode(crate::crypto::random_bytes::<24>()),
+        created_at: Utc::now().to_rfc3339(),
+    };
+    let mut cfg = state.config.write().await;
+    cfg.agents.push(node.clone());
+    save(state, &cfg).await?;
+    Ok(node)
+}
+
+impl AgentHub {
+    /// Online agent whose machine reports this public IP.
+    pub async fn online_by_ip(&self, ip: &str) -> Option<String> {
+        let map = self.live.read().await;
+        map.iter()
+            .find(|(_, a)| a.metrics.public_ip.as_deref() == Some(ip) && a.last_seen.elapsed() <= ONLINE_WINDOW)
+            .map(|(id, _)| id.clone())
+    }
+
+    pub async fn is_online(&self, agent_id: &str) -> bool {
+        self.live.read().await.get(agent_id).is_some_and(|a| a.last_seen.elapsed() <= ONLINE_WINDOW)
+    }
+
+    /// Run a shell command as root on an agent: (exit code, stdout, stderr).
+    pub async fn exec(&self, agent_id: &str, command: &str, timeout_sec: u64) -> Result<(i32, String, String)> {
+        let task = AgentTask::Exec { req_id: Uuid::new_v4().to_string(), command: command.to_string(), timeout_sec };
+        match self.dispatch(agent_id, task, Duration::from_secs(timeout_sec + 10)).await? {
+            AgentTaskResult::Exec { error: Some(e), .. } => Err(anyhow!(e)),
+            AgentTaskResult::Exec { exit_code, stdout, stderr, .. } => Ok((exit_code, stdout, stderr)),
+            _ => Err(anyhow!("Agent 返回类型错误")),
+        }
+    }
+}
+
 async fn create_agent(State(state): State<AppState>, Json(req): Json<CreateAgentReq>) -> ApiResult<Value> {
     let name = req.name.trim().to_string();
     if name.is_empty() {
@@ -418,10 +519,8 @@ async fn create_agent(State(state): State<AppState>, Json(req): Json<CreateAgent
         .unwrap_or("https://YOUR_PANEL_URL");
     let no_exec = if req.allow_exec { "" } else { " --no-exec" };
     let run_cmd = format!("oci-pilot agent --server '{}' --token '{}'{}", srv, token, no_exec);
-    let install_cmd = format!(
-        "ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSL \"https://github.com/xirichuyi/oci-pilot/releases/latest/download/oci-pilot-linux-${{ARCH}}.tar.gz\" | tar -xzf - -C /usr/local/bin oci-pilot && chmod +x /usr/local/bin/oci-pilot && cat >/etc/systemd/system/oci-pilot-agent.service <<'EOF'\n[Unit]\nDescription=OCI Pilot Agent\nAfter=network-online.target\nWants=network-online.target\n[Service]\nExecStart=/usr/local/bin/oci-pilot agent --server {srv} --token {token}{no_exec}\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\nEOF\nsystemctl daemon-reload && systemctl enable --now oci-pilot-agent"
-    );
-    let cloud_init = format!("#!/bin/bash\nset -e\n{}\n", install_cmd);
+    let install_cmd = format!("bash <<'OCIPILOT'\n{}OCIPILOT", install_script(srv, &token, req.allow_exec));
+    let cloud_init = format!("#!/bin/bash\n{}", install_script(srv, &token, req.allow_exec));
     Ok(Json(json!({
         "id": node.id,
         "name": node.name,
@@ -771,6 +870,15 @@ mod tests {
         assert!(hub.pending.lock().await.contains_key("r1"));
         hub.complete("a", "r1", res()).await;
         assert!(matches!(rx.try_recv(), Ok(AgentTaskResult::Exec { exit_code: 0, .. })));
+    }
+
+    #[test]
+    fn server_url_must_be_reachable() {
+        assert_eq!(public_server_url(Some("https://oci.example.com/")).unwrap(), "https://oci.example.com");
+        for bad in ["http://127.0.0.1:8088", "http://localhost", "http://192.168.1.5", "http://172.20.0.1", "ftp://x", ""] {
+            assert!(public_server_url(Some(bad)).is_err(), "{bad}");
+        }
+        assert!(public_server_url(Some("http://172.32.0.1")).is_ok());
     }
 
     #[tokio::test]

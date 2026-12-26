@@ -27,7 +27,7 @@ RUN touch src/main.rs && cargo build --release --locked
 # ---------- 3. runtime ----------
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl tzdata \
+    && apt-get install -y --no-install-recommends ca-certificates curl tzdata openssh-client \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=server /src/target/release/oci-pilot /usr/local/bin/oci-pilot

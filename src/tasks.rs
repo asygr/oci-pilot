@@ -393,10 +393,91 @@ impl TaskManager {
         Ok(view)
     }
 
+    /// Run a one-off job (no resume after a restart) as a task with logs, e.g. installing an
+    /// agent or reinstalling an OS. Refuses a second RUNNING job of the same kind on the same instance.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_job<F, Fut>(&self, kind: &str, title: String, acc: &AccountConfig, region: String, params: Value, notify_cfg: NotifyConfig, f: F) -> Result<TaskView>
+    where
+        F: FnOnce(TaskCtx) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Value>> + Send + 'static,
+    {
+        let inst = params.get("instance_id").and_then(Value::as_str).map(String::from);
+        let busy = self.tasks.read().await.values().any(|e| {
+            e.view.status == "RUNNING" && e.view.kind == kind && inst.is_some() && e.view.params.get("instance_id").and_then(Value::as_str) == inst.as_deref()
+        });
+        anyhow::ensure!(!busy, "这台实例已有一个同类任务在进行中");
+        let id = Uuid::new_v4().to_string();
+        let view = TaskView {
+            id: id.clone(),
+            kind: kind.into(),
+            title,
+            account_id: acc.id.clone(),
+            account_name: acc.label(),
+            region,
+            status: "RUNNING".into(),
+            attempts: 0,
+            started_at: Utc::now().to_rfc3339(),
+            finished_at: None,
+            next_run_at: None,
+            last_error: None,
+            result: Value::Null,
+            params,
+            logs: vec![],
+        };
+        self.tasks.write().await.insert(id.clone(), Entry { view: view.clone(), handle: None });
+        self.persist().await;
+        let me = self.clone();
+        let id2 = id.clone();
+        let handle = tokio::spawn(async move {
+            let res = f(TaskCtx { mgr: me.clone(), id: id2.clone() }).await;
+            let ok = res.is_ok();
+            me.update(&id2, |t| {
+                t.finished_at = Some(Utc::now().to_rfc3339());
+                match res {
+                    Ok(v) => {
+                        t.status = "SUCCEEDED".into();
+                        t.result = v;
+                    }
+                    Err(e) => {
+                        t.status = "FAILED".into();
+                        t.last_error = Some(format!("{:#}", e));
+                        push_log(t, format!("❌ {:#}", e));
+                    }
+                }
+            })
+            .await;
+            me.persist().await;
+            if let Some(v) = me.get(&id2).await {
+                let _ = notify::send_notification(
+                    &notify_cfg,
+                    &format!("{}{}", v.title, if ok { " 完成" } else { " 失败" }),
+                    &v.logs.last().cloned().unwrap_or_default(),
+                )
+                .await;
+            }
+        });
+        if let Some(e) = self.tasks.write().await.get_mut(&id) {
+            e.handle = Some(handle);
+        }
+        Ok(view)
+    }
+
     async fn log(&self, id: &str, msg: impl Into<String>) {
         let m = msg.into();
         self.update(id, |t| push_log(t, m)).await;
         self.persist().await;
+    }
+}
+
+/// Handle a job uses to write to its task log.
+pub struct TaskCtx {
+    mgr: TaskManager,
+    id: String,
+}
+
+impl TaskCtx {
+    pub async fn log(&self, msg: impl Into<String>) {
+        self.mgr.log(&self.id, msg).await;
     }
 }
 

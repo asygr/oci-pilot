@@ -33,6 +33,7 @@ import { BillingPage } from './pages/monitoring/BillingPage'
 import { DdnsPage } from './pages/automation/DdnsPage'
 import { WorkflowsPage } from './pages/automation/WorkflowsPage'
 import { EmptyState } from './ui/bits'
+import { PageErrorBoundary } from './ui/ErrorBoundary'
 import { ToastProvider } from './ui/toast'
 
 function Page({ route }: { route: Route }) {
@@ -121,7 +122,9 @@ function Console() {
 
   return (
     <Shell route={route} onOpenPalette={() => setPalette(true)}>
-      <Page route={route} />
+      <PageErrorBoundary resetKey={route.path}>
+        <Page route={route} />
+      </PageErrorBoundary>
       <CommandPalette open={palette} onClose={() => setPalette(false)} />
     </Shell>
   )

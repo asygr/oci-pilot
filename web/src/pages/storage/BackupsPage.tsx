@@ -104,7 +104,7 @@ export function BackupsPage({ route }: { route: Route }) {
     { id: 'created', header: '创建时间', sortValue: (r) => r.time_created, cell: (r) => <span className="text-ink-2">{fmtTime(r.time_created)}</span> },
   ]
 
-  const policies = (pol.data ?? []).filter(
+  const policies = (Array.isArray(pol.data) ? pol.data : []).filter(
     (p) => ids.includes(p.account_id) && (accFilter === 'ALL' || p.account_id === accFilter),
   )
 

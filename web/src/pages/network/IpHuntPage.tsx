@@ -22,7 +22,7 @@ const STATUS: Record<TaskView['status'], { label: string; tone: 'info' | 'good' 
 }
 const statusOf = (t: TaskView) =>
   t.kind === 'IP_HUNT' && t.status === 'SUCCEEDED' ? { label: '已命中', tone: 'good' as const } : t.kind === 'IP_HUNT' && t.status === 'FAILED' ? { label: '未命中', tone: 'bad' as const } : STATUS[t.status]
-const KIND: Record<TaskView['kind'], string> = { IP_HUNT: '刷 IP', RESCUE: '进入救援', RESCUE_EXIT: '结束救援' }
+const KIND: Record<TaskView['kind'], string> = { IP_HUNT: '刷 IP', RESCUE: '进入救援', RESCUE_EXIT: '结束救援', AGENT_INSTALL: '安装 Agent', REINSTALL: 'DD 重装' }
 
 /** A RESCUE task whose boot volume is still on the helper (no later successful exit). */
 export function openRescue(tasks: TaskView[], t: TaskView) {
@@ -36,7 +36,7 @@ export function IpHuntPage({ route }: { route: Route }) {
   const now = useNow(1000)
   const q = route.query.get('q') ?? ''
   const kind = route.query.get('kind') ?? (route.path.startsWith('/network/ip-hunt') ? 'IP_HUNT' : '')
-  const [view, setView] = useState<string | null>(null)
+  const [view, setView] = useState<string | null>(route.query.get('view'))
   const [create, setCreate] = useState(false)
   const [del, setDel] = useState<TaskView | null>(null)
 
@@ -91,7 +91,7 @@ export function IpHuntPage({ route }: { route: Route }) {
         </div>
       ),
     },
-    { id: 'kind', header: '类型', sortValue: (t) => t.kind, cell: (t) => <Badge tone={t.kind === 'IP_HUNT' ? 'info' : 'warn'}>{KIND[t.kind]}</Badge> },
+    { id: 'kind', header: '类型', sortValue: (t) => t.kind, cell: (t) => <Badge tone={t.kind === 'IP_HUNT' ? 'info' : t.kind === 'AGENT_INSTALL' ? 'neutral' : 'warn'}>{KIND[t.kind] ?? t.kind}</Badge> },
     {
       id: 'status',
       header: '状态',
@@ -111,8 +111,13 @@ export function IpHuntPage({ route }: { route: Route }) {
       cell: (t) =>
         t.kind === 'IP_HUNT' ? (
           <span className="mono text-[12px]">{(t.params.cidrs ?? []).join(', ')}</span>
-        ) : (
+        ) : t.kind.startsWith('RESCUE') ? (
           <span className="text-[12px] text-ink-2">救援机 {t.params.helper_name}</span>
+        ) : (
+          <span className="text-[12px] text-ink-2">
+            {t.kind === 'REINSTALL' ? `${t.params.os} · ` : ''}
+            <span className="mono">{t.params.ip}</span>
+          </span>
         ),
     },
     { id: 'attempts', header: '进度', align: 'right', sortValue: (t) => t.attempts, cell: (t) => (t.kind === 'IP_HUNT' ? `${t.attempts} / ${t.params.max_attempts}` : '—') },
@@ -193,6 +198,8 @@ export function IpHuntPage({ route }: { route: Route }) {
                   ['', '全部'],
                   ['IP_HUNT', '刷 IP'],
                   ['RESCUE', '救援'],
+                  ['REINSTALL', 'DD 重装'],
+                  ['AGENT_INSTALL', 'Agent'],
                 ].map(([k, l]) => (
                   <button key={k} type="button" aria-pressed={kind === k} onClick={() => setQuery({ kind: k || null })}>
                     {l}
@@ -234,7 +241,15 @@ export function IpHuntPage({ route }: { route: Route }) {
                       { k: '进度', v: `${current.attempts} / ${current.params.max_attempts}，间隔 ${current.params.interval_sec}s` },
                       { k: '最新 IP', v: current.result?.ip ? <span className="mono">{current.result.ip}{current.result.hit ? `（命中 ${current.result.hit}）` : ''}</span> : '—' },
                     ]
-                  : [{ k: '救援机', v: current.params.helper_name || '—' }]),
+                  : current.kind === 'REINSTALL'
+                    ? [
+                        { k: '新系统', v: current.params.os },
+                        { k: '登录', v: <span className="mono">ssh -p {current.params.ssh_port} root@{current.params.ip}</span> },
+                        { k: '密钥', v: `${current.params.key_name}${current.params.key_generated ? '（新生成，可在 安全与备份 › SSH 密钥 导出私钥）' : ''}` },
+                      ]
+                    : current.kind === 'AGENT_INSTALL'
+                      ? [{ k: '公网 IP', v: <span className="mono">{current.params.ip}</span> }]
+                      : [{ k: '救援机', v: current.params.helper_name || '—' }]),
                 { k: '开始时间', v: fmtTime(current.started_at) },
                 ...(current.last_error ? [{ k: '最近错误', v: <span className="text-bad">{current.last_error}</span> }] : []),
               ]}

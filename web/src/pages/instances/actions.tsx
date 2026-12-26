@@ -8,6 +8,7 @@ import { ConfirmDialog, Dialog } from '../../ui/overlay'
 import { Field } from '../../ui/bits'
 import { useToast } from '../../ui/toast'
 import { useExtraActions } from './actions2'
+import { useRemoteActions } from './RemoteActions'
 import { useApp } from '../../app/store'
 import { Select } from '../../ui/Select'
 
@@ -57,6 +58,7 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
   const [bindId, setBindId] = useState('')
 
   const extra = useExtraActions(onChanged)
+  const remote = useRemoteActions()
 
   const mark = (id: string, on: boolean) =>
     setBusy((prev) => {
@@ -186,6 +188,7 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
       { section: '维护' },
       { label: '调整配置', icon: Sliders, disabled: b || !inst.shape.includes('Flex'), hint: inst.shape.includes('Flex') ? undefined : '仅 Flex 规格可调整', onSelect: () => openResize(inst) },
       { label: '重装系统（保留 IP）', icon: RotateCcw, disabled: b, onSelect: () => openReinstall(inst) },
+      ...remote.items(inst, b),
       // Lite edition: the advanced maintenance tools stay out of the menu.
       ...(full ? [{ label: '串口控制台', icon: Terminal, disabled: b, onSelect: () => openConsole(inst) }, ...extra.items(inst, b)] : []),
       'sep',
@@ -304,6 +307,7 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
   const dialogs = (
     <>
       {extra.dialogs}
+      {remote.dialogs}
       <ConfirmDialog
         open={Boolean(powerConfirm)}
         title={`${POWER_LABEL[powerConfirm?.action ?? ''] ?? ''}实例`}

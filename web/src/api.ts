@@ -144,7 +144,7 @@ export interface PublicIpInfo {
 
 export interface TaskView {
   id: string
-  kind: 'IP_HUNT' | 'RESCUE' | 'RESCUE_EXIT'
+  kind: 'IP_HUNT' | 'RESCUE' | 'RESCUE_EXIT' | 'AGENT_INSTALL' | 'REINSTALL'
   title: string
   account_id: string
   account_name: string
@@ -165,6 +165,12 @@ export interface TaskView {
     mode?: 'enter' | 'exit'
     helper_id?: string
     helper_name?: string
+    /** AGENT_INSTALL / REINSTALL */
+    ip?: string
+    os?: string
+    ssh_port?: number
+    key_name?: string
+    key_generated?: boolean
   }
   logs: string[]
 }
