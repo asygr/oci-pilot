@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { CheckCircle2, ChevronDown, Copy, Cpu, Crosshair, HardDriveDownload, LifeBuoy, ListChecks, Plus, RefreshCw, Square, Trash2, Undo2 } from 'lucide-react'
+import { CheckCircle2, ChevronDown, Copy, Cpu, Crosshair, HardDriveDownload, KeyRound, LifeBuoy, ListChecks, Plus, RefreshCw, Square, Trash2, Undo2 } from 'lucide-react'
 import { api2 } from '../../api2'
 import { api, FleetInstance, TaskView } from '../../api'
 import { useApp } from '../../app/store'
@@ -25,11 +25,11 @@ const STATUS: Record<TaskView['status'], { label: string; tone: 'info' | 'good' 
 }
 const statusOf = (t: TaskView) =>
   t.kind === 'IP_HUNT' && t.status === 'SUCCEEDED' ? { label: '已命中', tone: 'good' as const } : t.kind === 'IP_HUNT' && t.status === 'FAILED' ? { label: '未命中', tone: 'bad' as const } : STATUS[t.status]
-const KIND: Record<TaskView['kind'], string> = { IP_HUNT: '刷 IP', RESCUE: '进入救援', RESCUE_EXIT: '结束救援', AGENT_INSTALL: '安装 Agent', REINSTALL: 'DD 重装' }
+const KIND: Record<TaskView['kind'], string> = { IP_HUNT: '刷 IP', RESCUE: '进入救援', RESCUE_EXIT: '结束救援', RESCUE_KEY: '写入新密钥', AGENT_INSTALL: '安装 Agent', REINSTALL: 'DD 重装' }
 
-/** A RESCUE task whose boot volume is still on the helper (no later successful exit). */
+/** A task that left the boot volume off its instance (no later successful exit). A failed or stopped one counts too. */
 export function openRescue(tasks: TaskView[], t: TaskView) {
-  if (t.kind !== 'RESCUE' || t.status !== 'SUCCEEDED' || !t.result?.boot_volume_id) return false
+  if ((t.kind !== 'RESCUE' && t.kind !== 'RESCUE_KEY') || t.status === 'RUNNING' || !t.result?.boot_volume_id) return false
   return !tasks.some((x) => x.kind === 'RESCUE_EXIT' && x.params.instance_id === t.params.instance_id && x.started_at > t.started_at && x.status !== 'FAILED')
 }
 
@@ -52,6 +52,7 @@ export function IpHuntPage({ route }: { route: Route }) {
   const newItems: MenuItem[] = [
     { label: '定向刷 IP', icon: Crosshair, hint: '反复换临时公网 IP，直到落入指定网段', onSelect: () => setCreate(true) },
     { label: '安装 Agent', icon: Cpu, hint: '给已有实例装上监控 Agent', onSelect: () => setPick('agent') },
+    { label: '找回登录（私钥丢了）', icon: KeyRound, hint: '写入一把新密钥，数据保留，需停机几分钟', onSelect: () => setPick('key') },
     { label: 'DD 重装系统', icon: HardDriveDownload, hint: '用 DD 脚本重装成其他系统', onSelect: () => setPick('dd') },
     { label: '救援模式', icon: LifeBuoy, hint: '把引导卷挂到另一台机器修复', onSelect: () => setPick('rescue') },
   ]
@@ -279,7 +280,7 @@ export function IpHuntPage({ route }: { route: Route }) {
                       ]
                     : current.kind === 'AGENT_INSTALL'
                       ? [{ k: '公网 IP', v: <span className="mono">{current.params.ip}</span> }]
-                      : [{ k: '救援机', v: current.params.helper_name || '—' }]),
+                      : [{ k: current.kind === 'RESCUE_KEY' ? '辅助机' : '救援机', v: current.params.helper_name || '—' }]),
                 { k: '开始时间', v: fmtTime(current.started_at) },
                 ...(current.last_error ? [{ k: '最近错误', v: <span className="text-bad">{current.last_error}</span> }] : []),
               ]}
@@ -420,8 +421,8 @@ function NewHuntDialog({ open, onClose, onDone }: { open: boolean; onClose: () =
   )
 }
 
-type PickKind = 'agent' | 'dd' | 'rescue'
-const PICK_TITLE: Record<PickKind, string> = { agent: '安装 Agent', dd: 'DD 重装系统', rescue: '救援模式' }
+type PickKind = 'agent' | 'key' | 'dd' | 'rescue'
+const PICK_TITLE: Record<PickKind, string> = { agent: '安装 Agent', key: '找回登录', dd: 'DD 重装系统', rescue: '救援模式' }
 
 /** Step one of a task started from this page: choose the instance, then the usual dialog opens. */
 function PickInstanceDialog({ kind, onClose, onPick }: { kind: PickKind | null; onClose: () => void; onPick: (i: FleetInstance) => void }) {

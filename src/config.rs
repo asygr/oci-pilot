@@ -112,6 +112,7 @@ impl AccountConfig {
             trial_days_left: self.trial_days_left(),
             use_agent_proxy: !self.agent_proxy_off,
             agent_online_ip: None,
+            egress: None,
         }
     }
 }
@@ -140,6 +141,8 @@ pub struct AccountSummary {
     pub use_agent_proxy: bool,
     #[serde(default)]
     pub agent_online_ip: Option<String>,
+    /// How its latest API request left (filled in by the API layer).
+    pub egress: Option<crate::oci::Egress>,
 }
 
 /// Hide proxy credentials: socks5://user:pass@host:1080 -> socks5://user:***@host:1080
@@ -275,9 +278,23 @@ pub struct AppConfig {
     pub automation: AutomationConfig,
     #[serde(default)]
     pub agents: Vec<AgentNodeConfig>,
+    /// Logins that worked, one per instance (see logins.rs).
+    #[serde(default)]
+    pub instance_logins: Vec<InstanceLogin>,
     /// Proxies handed out automatically to accounts that have none (see proxypool.rs).
     #[serde(default)]
     pub proxy_pool: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstanceLogin {
+    pub instance_id: String,
+    pub account_id: String,
+    /// Key in the library (which holds the sealed private key).
+    pub key_id: String,
+    pub user: String,
+    pub port: u16,
+    pub verified_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,6 +305,9 @@ pub struct AgentNodeConfig {
     pub account_id: Option<String>,
     pub token: String,
     pub created_at: String,
+    /// The instance it runs on: set when installed from the panel, corrected by what it reports.
+    #[serde(default)]
+    pub instance_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

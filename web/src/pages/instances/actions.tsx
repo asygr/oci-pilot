@@ -15,7 +15,7 @@ import { Select } from '../../ui/Select'
 export const instPath = (i: { account_id: string; id: string }) =>
   `/compute/instances/${encodeURIComponent(i.account_id)}/${encodeURIComponent(i.id)}`
 
-export const sshCmd = (i: FleetInstance) => `ssh ubuntu@${i.public_ip}`
+export const sshCmd = (i: FleetInstance, l?: { user: string; port: number }) => `ssh ${l && l.port !== 22 ? `-p ${l.port} ` : ''}${l?.user ?? 'ubuntu'}@${i.public_ip}`
 
 const POWER_LABEL: Record<string, string> = { START: '启动', SOFTSTOP: '停止', STOP: '强制断电', SOFTRESET: '重启', RESET: '强制重启' }
 
@@ -558,5 +558,5 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
     </>
   )
 
-  return { menu, dialogs, isBusy, power, changeIp, enableIpv6, openResize, openReinstall, openConsole, openTerminate, askPower: (list: FleetInstance[], action: string) => setPowerConfirm({ list, action }) }
+  return { menu, dialogs, installAgents: (list: FleetInstance[]) => remote.openMany('agent', list), isBusy, power, changeIp, enableIpv6, openResize, openReinstall, openConsole, openTerminate, askPower: (list: FleetInstance[], action: string) => setPowerConfirm({ list, action }) }
 }

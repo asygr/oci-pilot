@@ -171,6 +171,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::sshkeys::routes())
         .merge(crate::proxypool::routes())
         .merge(crate::reinstall::routes())
+        .merge(crate::logins::routes())
+        .merge(crate::keyinject::routes())
         .merge(crate::agent::admin_routes())
         .layer(middleware::from_fn_with_state(state.clone(), crate::cache::cache_middleware))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
@@ -247,6 +249,7 @@ async fn list_accounts(State(state): State<AppState>) -> ApiResult<Vec<AccountSu
     };
     for a in &mut out {
         a.agent_online_ip = crate::agent::hub().online_ip_for_account(&a.id).await;
+        a.egress = crate::oci::last_egress(&a.id);
     }
     Ok(Json(out))
 }
@@ -433,6 +436,7 @@ async fn delete_account(State(state): State<AppState>, Path(id): Path<String>) -
     }
     let mut cfg = state.config.write().await;
     cfg.accounts.retain(|a| a.id != id);
+    cfg.instance_logins.retain(|l| l.account_id != id);
     // Drop automation bound to the account. A workflow limited to it alone is disabled rather than
     // left with an empty account list, which would mean "all accounts".
     cfg.automation.snapshots.retain(|p| p.account_id != id);
@@ -1449,8 +1453,18 @@ async fn backup_import(State(state): State<AppState>, Json(req): Json<ImportReq>
     let mut cfg = state.config.write().await;
     let replace = req.mode.as_deref() == Some("replace");
     let keys_before = cfg.ssh_keys.len();
+    let bodies: HashMap<String, String> = incoming.ssh_keys.iter().map(|k| (k.id.clone(), sshkeys::key_body(&k.public_key))).collect();
     sshkeys::merge(&mut cfg, incoming.ssh_keys, incoming.default_ssh_key_id, replace);
     let ssh_keys_added = cfg.ssh_keys.len() - keys_before;
+    for mut l in incoming.instance_logins {
+        let here = bodies.get(&l.key_id).and_then(|b| cfg.ssh_keys.iter().find(|k| &sshkeys::key_body(&k.public_key) == b)).map(|k| k.id.clone());
+        if let Some(id) = here
+            && !cfg.instance_logins.iter().any(|x| x.instance_id == l.instance_id)
+        {
+            l.key_id = id;
+            cfg.instance_logins.push(l);
+        }
+    }
     for p in incoming.proxy_pool {
         if !cfg.proxy_pool.contains(&p) {
             cfg.proxy_pool.push(p);
@@ -2306,14 +2320,11 @@ fn spawn_monitor(state: AppState) {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// axum panics on conflicting routes only when the router is built; build it in a test.
-    #[test]
-    fn routes_do_not_conflict() {
-        let dir = std::env::temp_dir().join(format!("oci-pilot-routes-{}", uuid::Uuid::new_v4()));
-        let state = AppState {
+    pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
+        AppState {
             config_path: dir.join("config.json"),
             config: Arc::new(RwLock::new(AppConfig::default())),
             grabber: GrabberManager::default(),
@@ -2322,8 +2333,14 @@ mod tests {
             pending_totp: Arc::new(Mutex::new(None)),
             cache: crate::cache::ApiCache::load(dir.join("cache.json")),
             health_history: crate::health_history::HealthHistoryStore::load(dir.join("health_history.json")),
-        };
-        let _ = build_router(state);
+        }
+    }
+
+    /// axum panics on conflicting routes only when the router is built; build it in a test.
+    #[test]
+    fn routes_do_not_conflict() {
+        let dir = std::env::temp_dir().join(format!("oci-pilot-routes-{}", uuid::Uuid::new_v4()));
+        let _ = build_router(test_state(&dir));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

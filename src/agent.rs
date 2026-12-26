@@ -46,6 +46,12 @@ pub struct AgentMetrics {
     pub net_tx_bytes: u64,
     pub uptime_sec: u64,
     pub version: String,
+    /// OCID from the instance metadata service; None off OCI or with an older agent.
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    /// Started with --no-exec.
+    #[serde(default)]
+    pub exec_off: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +108,7 @@ pub struct AgentView {
     pub online: bool,
     pub last_seen_at: Option<String>,
     pub metrics: Option<AgentMetrics>,
+    pub instance_id: Option<String>,
 }
 
 // ============================================================
@@ -253,7 +260,14 @@ impl AgentHub {
             headers,
             body,
         };
-        match self.dispatch(&agent_id, task, Duration::from_secs(40)).await {
+        // Reads can be repeated another way, so they do not wait long for a silent agent.
+        let wait = Duration::from_secs(if method == "GET" { 12 } else { 40 });
+        let started = Instant::now();
+        let res = self.dispatch(&agent_id, task, wait).await;
+        if res.is_err() && started.elapsed() >= wait {
+            self.mark_silent(&agent_id, started).await;
+        }
+        match res {
             Ok(AgentTaskResult::HttpProxy { status, body, next_page, error }) => {
                 if let Some(err) = error {
                     Some(Err(anyhow!("Agent 代理请求失败: {}", err)))
@@ -263,6 +277,17 @@ impl AgentHub {
             }
             Ok(_) => Some(Err(anyhow!("Agent 返回类型不匹配"))),
             Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// Treat an agent that did not answer as offline until it is heard from again, so that the
+    /// next requests do not wait for it too.
+    async fn mark_silent(&self, agent_id: &str, since: Instant) {
+        if let Some(a) = self.live.write().await.get_mut(agent_id)
+            && a.last_seen < since
+            && let Some(t) = Instant::now().checked_sub(ONLINE_WINDOW + Duration::from_secs(1))
+        {
+            a.last_seen = t;
         }
     }
 
@@ -315,6 +340,13 @@ async fn agent_heartbeat(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid agent token" }))).into_response();
     };
     crate::agent_history::record(&node.id, &metrics);
+    if let Some(iid) = metrics.instance_id.as_ref().filter(|i| node.instance_id.as_ref() != Some(i)) {
+        let mut cfg = state.config.write().await;
+        if let Some(n) = cfg.agents.iter_mut().find(|n| n.id == node.id) {
+            n.instance_id = Some(iid.clone());
+        }
+        let _ = save(&state, &cfg).await;
+    }
     hub().upsert_heartbeat(&node.id, node.account_id, metrics).await;
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
@@ -368,6 +400,7 @@ async fn list_agents(State(state): State<AppState>) -> ApiResult<Vec<AgentView>>
                 account_name: n.account_id.as_ref().and_then(|id| acc_names.get(id).cloned()),
                 account_id: n.account_id,
                 created_at: n.created_at,
+                instance_id: l.and_then(|x| x.metrics.instance_id.clone()).or(n.instance_id),
                 online,
                 last_seen_at: l.map(|x| x.last_seen_iso.clone()),
                 metrics: l.map(|x| x.metrics.clone()),
@@ -384,6 +417,9 @@ struct CreateAgentReq {
     account_id: Option<String>,
     #[serde(default)]
     server_url: Option<String>,
+    /// Install on this instance: reuses its node instead of adding another.
+    #[serde(default)]
+    instance_id: Option<String>,
     /// false = the agent is installed with --no-exec (no remote shell from the panel)
     #[serde(default = "yes")]
     allow_exec: bool,
@@ -445,37 +481,60 @@ pub fn public_server_url(raw: Option<&str>) -> Result<String> {
 
 /// Reuse the node that last reported from `ip` (so a reinstalled machine keeps its entry),
 /// otherwise register a new one bound to `account_id`.
-pub async fn ensure_node(state: &AppState, name: &str, account_id: &str, ip: Option<&str>) -> Result<AgentNodeConfig> {
-    if let Some(ip) = ip {
-        let id = {
-            let live = hub().live.read().await;
-            live.iter().find(|(_, a)| a.metrics.public_ip.as_deref() == Some(ip)).map(|(id, _)| id.clone())
-        };
-        if let Some(id) = id
-            && let Some(n) = state.config.read().await.agents.iter().find(|n| n.id == id)
-        {
-            return Ok(n.clone());
-        }
-    }
-    let node = AgentNodeConfig {
-        id: Uuid::new_v4().to_string(),
-        name: name.to_string(),
-        account_id: Some(account_id.to_string()),
-        token: hex::encode(crate::crypto::random_bytes::<24>()),
-        created_at: Utc::now().to_rfc3339(),
-    };
+pub async fn ensure_node(state: &AppState, name: &str, account_id: &str, instance_id: &str, ip: &str) -> Result<AgentNodeConfig> {
+    let live = hub().live.read().await.iter().find(|(_, a)| a.runs_on(instance_id, ip)).map(|(id, _)| id.clone());
     let mut cfg = state.config.write().await;
-    cfg.agents.push(node.clone());
+    let at = cfg
+        .agents
+        .iter()
+        .position(|n| live.as_ref() == Some(&n.id))
+        .or_else(|| cfg.agents.iter().position(|n| n.instance_id.as_deref() == Some(instance_id)));
+    let node = match at {
+        Some(i) => {
+            cfg.agents[i].instance_id = Some(instance_id.to_string());
+            cfg.agents[i].account_id.get_or_insert_with(|| account_id.to_string());
+            cfg.agents[i].clone()
+        }
+        None => {
+            let n = AgentNodeConfig {
+                id: Uuid::new_v4().to_string(),
+                name: name.to_string(),
+                account_id: Some(account_id.to_string()),
+                token: hex::encode(crate::crypto::random_bytes::<24>()),
+                created_at: Utc::now().to_rfc3339(),
+                instance_id: Some(instance_id.to_string()),
+            };
+            cfg.agents.push(n.clone());
+            n
+        }
+    };
     save(state, &cfg).await?;
     Ok(node)
 }
 
+impl LiveAgent {
+    /// Is this the agent on that instance? The OCID it reports decides; the public IP is only
+    /// used for agents that report none, since IPs move between machines.
+    fn runs_on(&self, instance_id: &str, ip: &str) -> bool {
+        match self.metrics.instance_id.as_deref() {
+            Some(i) => i == instance_id,
+            None => !ip.is_empty() && self.metrics.public_ip.as_deref() == Some(ip),
+        }
+    }
+}
+
 impl AgentHub {
-    /// Online agent whose machine reports this public IP.
-    pub async fn online_by_ip(&self, ip: &str) -> Option<String> {
+    /// Online agent on this instance.
+    pub async fn online_for(&self, instance_id: &str, ip: &str) -> Option<String> {
+        let map = self.live.read().await;
+        map.iter().find(|(_, a)| a.runs_on(instance_id, ip) && a.last_seen.elapsed() <= ONLINE_WINDOW).map(|(id, _)| id.clone())
+    }
+
+    /// Same, but only one that accepts commands.
+    pub async fn exec_agent_for(&self, instance_id: &str, ip: &str) -> Option<String> {
         let map = self.live.read().await;
         map.iter()
-            .find(|(_, a)| a.metrics.public_ip.as_deref() == Some(ip) && a.last_seen.elapsed() <= ONLINE_WINDOW)
+            .find(|(_, a)| !a.metrics.exec_off && a.runs_on(instance_id, ip) && a.last_seen.elapsed() <= ONLINE_WINDOW)
             .map(|(id, _)| id.clone())
     }
 
@@ -496,6 +555,8 @@ impl AgentHub {
 
 #[derive(Deserialize)]
 struct MetricsQ {
+    #[serde(default)]
+    instance: String,
     #[serde(default = "d_range")]
     range: String,
 }
@@ -503,12 +564,12 @@ fn d_range() -> String {
     "24h".into()
 }
 
-/// Monitoring for an instance from the agent on it (matched by public IP): live values,
+/// Monitoring for an instance from the agent on it (matched by OCID, or by public IP for agents that report none): live values,
 /// history, and the 7-day P95 that Oracle's idle reclaim rule looks at.
 async fn metrics_by_ip(State(state): State<AppState>, Path(ip): Path<String>, Query(q): Query<MetricsQ>) -> ApiResult<Value> {
     let (id, online, last_seen, m) = {
         let live = hub().live.read().await;
-        match live.iter().filter(|(_, a)| a.metrics.public_ip.as_deref() == Some(ip.as_str())).max_by_key(|(_, a)| a.last_seen) {
+        match live.iter().filter(|(_, a)| a.runs_on(&q.instance, &ip)).max_by_key(|(_, a)| a.last_seen) {
             Some((id, a)) => (id.clone(), a.last_seen.elapsed() <= ONLINE_WINDOW, a.last_seen_iso.clone(), a.metrics.clone()),
             None => return Ok(Json(json!({ "agent": null }))),
         }
@@ -548,19 +609,24 @@ async fn create_agent(State(state): State<AppState>, Json(req): Json<CreateAgent
         return Err(ApiError(anyhow!("节点名称不能为空")));
     }
     let account_id = req.account_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let token = hex::encode(crate::crypto::random_bytes::<24>());
-    let node = AgentNodeConfig {
-        id: Uuid::new_v4().to_string(),
-        name: name.clone(),
-        account_id: account_id.clone(),
-        token: token.clone(),
-        created_at: Utc::now().to_rfc3339(),
+    let node = match (&req.instance_id, &account_id) {
+        (Some(iid), Some(acc)) if iid.starts_with("ocid1.instance.") => ensure_node(&state, &name, acc, iid, "").await?,
+        _ => {
+            let n = AgentNodeConfig {
+                id: Uuid::new_v4().to_string(),
+                name: name.clone(),
+                account_id: account_id.clone(),
+                token: hex::encode(crate::crypto::random_bytes::<24>()),
+                created_at: Utc::now().to_rfc3339(),
+                instance_id: None,
+            };
+            let mut cfg = state.config.write().await;
+            cfg.agents.push(n.clone());
+            save(&state, &cfg).await?;
+            n
+        }
     };
-    {
-        let mut cfg = state.config.write().await;
-        cfg.agents.push(node.clone());
-        save(&state, &cfg).await?;
-    }
+    let token = node.token.clone();
     let srv = req
         .server_url
         .as_deref()
@@ -658,7 +724,11 @@ pub async fn run_agent(server: String, token: String, no_exec: bool) -> Result<(
         tokio::spawn(async move {
             let mut cached_ip: Option<String> = None;
             let mut ip_tick: u64 = 0;
+            let mut instance_id: Option<String> = None;
             loop {
+                if instance_id.is_none() && ip_tick < 5 {
+                    instance_id = own_instance_id().await;
+                }
                 if (ip_tick.is_multiple_of(30) || cached_ip.is_none())
                     && let Ok(r) = http.get("https://api.ipify.org").timeout(Duration::from_secs(5)).send().await
                     && let Ok(ip) = r.text().await
@@ -667,7 +737,7 @@ pub async fn run_agent(server: String, token: String, no_exec: bool) -> Result<(
                     cached_ip = Some(ip.trim().to_string());
                 }
                 ip_tick = ip_tick.wrapping_add(1);
-                let metrics = collect_metrics(cached_ip.clone()).await;
+                let metrics = AgentMetrics { instance_id: instance_id.clone(), exec_off: no_exec, ..collect_metrics(cached_ip.clone()).await };
                 let _ = http
                     .post(format!("{}/api/agent/heartbeat", base))
                     .header("Authorization", &auth)
@@ -805,6 +875,14 @@ async fn execute_task(http: &reqwest::Client, task: AgentTask, no_exec: bool) ->
     }
 }
 
+/// OCID of the instance this runs on, from Oracle's metadata service.
+async fn own_instance_id() -> Option<String> {
+    let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().ok()?;
+    let r = http.get("http://169.254.169.254/opc/v2/instance/id").header("Authorization", "Bearer Oracle").send().await.ok()?;
+    let id = r.error_for_status().ok()?.text().await.ok()?.trim().to_string();
+    id.starts_with("ocid1.instance.").then_some(id)
+}
+
 async fn collect_metrics(public_ip: Option<String>) -> AgentMetrics {
     let cpu_pct = sample_cpu_pct().await;
     let (mem_used_mb, mem_total_mb) = read_mem_mb();
@@ -835,6 +913,7 @@ async fn collect_metrics(public_ip: Option<String>) -> AgentMetrics {
         net_tx_bytes,
         uptime_sec,
         version: env!("CARGO_PKG_VERSION").to_string(),
+        ..Default::default()
     }
 }
 
@@ -924,6 +1003,23 @@ mod tests {
         assert!(hub.pending.lock().await.contains_key("r1"));
         hub.complete("a", "r1", res()).await;
         assert!(matches!(rx.try_recv(), Ok(AgentTaskResult::Exec { exit_code: 0, .. })));
+    }
+
+    #[tokio::test]
+    async fn agents_are_matched_by_instance_before_ip() {
+        let hub = AgentHub { live: RwLock::new(HashMap::new()), pending: Mutex::new(HashMap::new()) };
+        let m = |iid: Option<&str>, ip: &str, off| AgentMetrics { instance_id: iid.map(String::from), public_ip: Some(ip.into()), exec_off: off, ..Default::default() };
+        hub.upsert_heartbeat("new", None, m(Some("ocid1.instance.a"), "1.1.1.1", true)).await;
+        hub.upsert_heartbeat("old", None, m(None, "2.2.2.2", false)).await;
+        // a changed IP does not lose the machine
+        assert_eq!(hub.online_for("ocid1.instance.a", "9.9.9.9").await.as_deref(), Some("new"));
+        // another instance that got its old IP is not mistaken for it
+        assert_eq!(hub.online_for("ocid1.instance.b", "1.1.1.1").await, None);
+        // agents that report no OCID still match by IP
+        assert_eq!(hub.online_for("ocid1.instance.c", "2.2.2.2").await.as_deref(), Some("old"));
+        assert_eq!(hub.online_for("ocid1.instance.c", "").await, None);
+        // --no-exec agents are not used to run things
+        assert_eq!(hub.exec_agent_for("ocid1.instance.a", "").await, None);
     }
 
     #[test]

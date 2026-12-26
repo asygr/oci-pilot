@@ -64,6 +64,31 @@ fn limiter_for(account_id: &str) -> Arc<Semaphore> {
         .clone()
 }
 
+/// The way an account's latest API request went out.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Egress {
+    /// "agent" | "proxy" | "direct"
+    pub via: String,
+    pub at: String,
+    /// Why the agent was skipped, when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+fn egress_map() -> &'static Mutex<HashMap<String, Egress>> {
+    static M: OnceLock<Mutex<HashMap<String, Egress>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+pub fn last_egress(account_id: &str) -> Option<Egress> {
+    egress_map().lock().unwrap().get(account_id).cloned()
+}
+
+fn note_egress(account_id: &str, via: &str, note: Option<String>) {
+    let e = Egress { via: via.into(), at: chrono::Utc::now().to_rfc3339(), note };
+    egress_map().lock().unwrap().insert(account_id.to_string(), e);
+}
+
 pub fn build_http(proxy: Option<&str>, timeout_secs: u64) -> Result<reqwest::Client> {
     let mut b = reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs));
     if let Some(p) = proxy.map(str::trim).filter(|p| !p.is_empty()) {
@@ -225,7 +250,9 @@ impl OciClient {
 
         let url = format!("https://{}{}", host, path_and_query);
 
-        // Go out through this account's online Agent, if it has one (else the proxy, else direct).
+        // Go out through this account's online Agent, if it has one; else its proxy; direct only
+        // when it has no proxy (a proxy is set to keep the panel's own IP out of it).
+        let mut agent_err = None;
         if !self.account.agent_proxy_off {
             let mut hdrs = vec![
                 ("date".to_string(), date.clone()),
@@ -243,15 +270,18 @@ impl OciClient {
                 .proxy_for_account(&self.account.id, method.as_str(), &url, hdrs, body_str)
                 .await
             {
-                let (status, text, next_page) = proxied?;
-                let ok = (200..300).contains(&status);
-                let json = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
-                return Ok(OciResponse {
-                    status,
-                    ok,
-                    body: json,
-                    next_page,
-                });
+                match proxied {
+                    Ok((status, text, next_page)) => {
+                        note_egress(&self.account.id, "agent", None);
+                        let ok = (200..300).contains(&status);
+                        let json = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
+                        return Ok(OciResponse { status, ok, body: json, next_page });
+                    }
+                    // Reads are safe to repeat. A write may already have reached OCI: sending it
+                    // again could launch a second instance, so that error goes to the caller.
+                    Err(e) if method == Method::GET => agent_err = Some(format!("{:#}", e)),
+                    Err(e) => return Err(e),
+                }
             }
         }
 
@@ -271,6 +301,8 @@ impl OciClient {
         }
 
         let resp = req.send().await.with_context(|| format!("OCI HTTP {}", url))?;
+        let proxied = self.account.proxy.as_deref().is_some_and(|p| !p.trim().is_empty());
+        note_egress(&self.account.id, if proxied { "proxy" } else { "direct" }, agent_err);
         let status = resp.status().as_u16();
         let next_page = resp.headers().get("opc-next-page").and_then(|v| v.to_str().ok()).map(String::from);
         let ok = resp.status().is_success();

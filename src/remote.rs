@@ -98,17 +98,38 @@ fn which(bin: &str) -> Option<std::path::PathBuf> {
     std::env::var_os("PATH")?.to_str()?.split(':').map(|d| std::path::Path::new(d).join(bin)).find(|p| p.is_file())
 }
 
-/// Run as root on the instance at `ip`: via its online agent if there is one, else over SSH.
-pub async fn run_on_instance(ip: &str, ssh: Option<&Ssh>, script: &str, timeout: Duration) -> Result<(String, Output)> {
-    if let Some(agent) = crate::agent::hub().online_by_ip(ip).await {
-        // The agent runs `sh -c`; hand the script to bash as a quoted heredoc.
-        let cmd = format!("bash <<'OCIPILOT_SCRIPT'\n{}\nOCIPILOT_SCRIPT", script);
-        let (code, out, err) = crate::agent::hub().exec(&agent, &cmd, timeout.as_secs()).await?;
-        return Ok(("Agent".into(), Output { user: "root".into(), code, text: format!("{}{}", out, err) }));
+/// The key was refused, as opposed to the machine not answering.
+pub fn is_rejected(e: &anyhow::Error) -> bool {
+    let s = e.to_string();
+    s.starts_with("私钥登录被拒绝") || s.contains("才能 sudo")
+}
+
+/// A working way to run root commands on a machine (see logins::reach).
+pub enum Via {
+    /// Agent id
+    Agent(String),
+    Ssh(Ssh),
+}
+
+impl Via {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Via::Agent(_) => "Agent",
+            Via::Ssh(_) => "SSH",
+        }
     }
-    let ssh = ssh.ok_or_else(|| anyhow!("这台机器没有在线的 Agent，也没有可用的 SSH 私钥"))?;
-    let out = ssh_run(ssh, script, timeout).await?;
-    Ok((format!("SSH（{}）", out.user), out))
+}
+
+pub async fn run_via(via: &Via, script: &str, timeout: Duration) -> Result<Output> {
+    match via {
+        Via::Agent(agent) => {
+            // The agent runs `sh -c`; hand the script to bash as a quoted heredoc.
+            let cmd = format!("bash <<'OCIPILOT_SCRIPT'\n{}\nOCIPILOT_SCRIPT", script);
+            let (code, out, err) = crate::agent::hub().exec(agent, &cmd, timeout.as_secs()).await?;
+            Ok(Output { user: "root".into(), code, text: format!("{}{}", out, err) })
+        }
+        Via::Ssh(ssh) => ssh_run(ssh, script, timeout).await,
+    }
 }
 
 #[cfg(test)]

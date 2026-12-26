@@ -325,10 +325,7 @@ impl TaskManager {
         } else {
             anyhow::ensure!(p.boot_volume_id.is_some() && p.attachment_id.is_some(), "缺少救援记录（引导卷 / 挂载 ID）");
         }
-        let busy = self.tasks.read().await.values().any(|e| {
-            e.view.status == "RUNNING" && e.view.kind.starts_with("RESCUE") && e.view.params.get("instance_id").and_then(Value::as_str) == Some(&p.instance_id)
-        });
-        anyhow::ensure!(!busy, "这台实例已有正在进行的救援任务");
+        anyhow::ensure!(!self.rescue_running(&p.instance_id).await, "这台实例已有正在进行的救援任务");
         let id = Uuid::new_v4().to_string();
         let view = TaskView {
             id: id.clone(),
@@ -355,7 +352,7 @@ impl TaskManager {
             let res = async {
                 let c = OciClient::new(acc.clone())?.with_region(&region);
                 if p.mode == "enter" {
-                    rescue_enter(&me, &id2, &c, &p).await
+                    rescue_enter(&me, &id2, &c, &p, true).await
                 } else {
                     rescue_exit(&me, &id2, &c, &p).await
                 }
@@ -475,7 +472,46 @@ pub struct TaskCtx {
     id: String,
 }
 
+impl TaskManager {
+    /// Is the boot volume of this instance being moved around right now?
+    pub async fn rescue_running(&self, instance_id: &str) -> bool {
+        self.tasks.read().await.values().any(|e| {
+            e.view.status == "RUNNING" && e.view.kind.starts_with("RESCUE") && e.view.params.get("instance_id").and_then(Value::as_str) == Some(instance_id)
+        })
+    }
+
+    /// Recorded as soon as it is known, so 「结束救援」 can put the disk back even if the task
+    /// dies half-way (error, stopped by the user, panel restart).
+    async fn set_result(&self, id: &str, v: Value) {
+        self.update(id, |t| t.result = v).await;
+        self.persist().await;
+    }
+}
+
 impl TaskCtx {
+    pub async fn rescue_enter(&self, c: &OciClient, p: &RescueParams) -> Result<()> {
+        rescue_enter(&self.mgr, &self.id, c, p, false).await.map(|_| ())
+    }
+
+    /// Undo `rescue_enter`, however far it got, and boot the instance.
+    pub async fn rescue_restore(&self, c: &OciClient, p: &RescueParams) -> Result<()> {
+        let r = self.mgr.get(&self.id).await.map(|t| t.result).unwrap_or_default();
+        let field = |k: &str| r.get(k).and_then(Value::as_str).map(String::from);
+        if field("boot_volume_id").is_none() {
+            // Failed before the disk was touched: the machine may just be stopped.
+            let st = state_of(&blockstore::get_instance(c, &p.instance_id).await?);
+            if st != "RUNNING" {
+                stop_and_wait(&self.mgr, &self.id, c, &p.instance_id, &p.instance_name).await?;
+                compute::instance_action(c, &p.instance_id, "START").await?;
+            }
+            return Ok(());
+        }
+        let p = RescueParams { mode: "exit".into(), boot_volume_id: field("boot_volume_id"), attachment_id: field("attachment_id"), ..p.clone() };
+        rescue_exit(&self.mgr, &self.id, c, &p).await?;
+        self.mgr.set_result(&self.id, serde_json::json!({ "restored": true })).await;
+        Ok(())
+    }
+
     pub async fn log(&self, msg: impl Into<String>) {
         self.mgr.log(&self.id, msg).await;
     }
@@ -537,7 +573,7 @@ async fn stop_and_wait(me: &TaskManager, id: &str, c: &OciClient, inst: &str, na
     Ok(())
 }
 
-async fn rescue_enter(me: &TaskManager, id: &str, c: &OciClient, p: &RescueParams) -> Result<Value> {
+async fn rescue_enter(me: &TaskManager, id: &str, c: &OciClient, p: &RescueParams, manual: bool) -> Result<Value> {
     let target = blockstore::get_instance(c, &p.instance_id).await?;
     let helper = blockstore::get_instance(c, &p.helper_id).await?;
     let ad = target.get("availabilityDomain").and_then(Value::as_str).unwrap_or("").to_string();
@@ -553,6 +589,8 @@ async fn rescue_enter(me: &TaskManager, id: &str, c: &OciClient, p: &RescueParam
     let att = blockstore::boot_attachment_of(c, &p.instance_id, &ad).await?;
     let bv = att.get("bootVolumeId").and_then(Value::as_str).unwrap_or("").to_string();
     let att_id = att.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let result = |va: &str| serde_json::json!({ "boot_volume_id": bv, "attachment_id": va, "helper_id": p.helper_id, "helper_name": p.helper_name });
+    me.set_result(id, result("")).await;
     me.log(id, format!("分离引导卷 {}", &bv[bv.len().saturating_sub(10)..])).await;
     blockstore::detach_boot_volume(c, &att_id).await?;
     wait_for("引导卷分离", 300, || async { Ok(state_of(&blockstore::get_boot_attachment(c, &att_id).await?) == "DETACHED") }).await?;
@@ -561,30 +599,41 @@ async fn rescue_enter(me: &TaskManager, id: &str, c: &OciClient, p: &RescueParam
     me.log(id, format!("把引导卷作为数据盘挂到救援机 {}", p.helper_name)).await;
     let va = blockstore::attach_volume(c, &p.helper_id, &bv, false).await?;
     let va_id = va.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    me.set_result(id, result(&va_id)).await;
     wait_for("挂载到救援机", 300, || async { Ok(state_of(&blockstore::get_volume_attachment(c, &va_id).await?) == "ATTACHED") }).await?;
+    if !manual {
+        me.log(id, "已挂载").await;
+        return Ok(result(&va_id));
+    }
     me.log(
         id,
         "✅ 已挂载。SSH 登录救援机后执行 lsblk 找到新磁盘（通常是 /dev/sdb），例如：sudo mkdir -p /mnt/rescue && sudo mount /dev/sdb1 /mnt/rescue。修复完成后先 umount，再在面板点「结束救援」",
     )
     .await;
-    Ok(serde_json::json!({ "boot_volume_id": bv, "attachment_id": va_id, "helper_id": p.helper_id, "helper_name": p.helper_name }))
+    Ok(result(&va_id))
 }
 
 async fn rescue_exit(me: &TaskManager, id: &str, c: &OciClient, p: &RescueParams) -> Result<Value> {
     let bv = p.boot_volume_id.clone().unwrap_or_default();
     let va_id = p.attachment_id.clone().unwrap_or_default();
-    me.log(id, format!("从救援机 {} 卸载磁盘（请确认已在救援机内 umount）", p.helper_name)).await;
-    let cur = blockstore::get_volume_attachment(c, &va_id).await;
-    if cur.as_ref().map(|v| state_of(v) != "DETACHED").unwrap_or(false) {
-        blockstore::detach_volume(c, &va_id).await?;
-        wait_for("从救援机卸载", 300, || async { Ok(state_of(&blockstore::get_volume_attachment(c, &va_id).await?) == "DETACHED") }).await?;
+    // Empty when the volume never got as far as the helper.
+    if !va_id.is_empty() {
+        me.log(id, format!("从救援机 {} 卸载磁盘（请确认已在救援机内 umount）", p.helper_name)).await;
+        let cur = blockstore::get_volume_attachment(c, &va_id).await;
+        if cur.as_ref().map(|v| state_of(v) != "DETACHED").unwrap_or(false) {
+            blockstore::detach_volume(c, &va_id).await?;
+            wait_for("从救援机卸载", 300, || async { Ok(state_of(&blockstore::get_volume_attachment(c, &va_id).await?) == "DETACHED") }).await?;
+        }
+        me.log(id, "已从救援机卸载").await;
     }
-    me.log(id, "已从救援机卸载").await;
     stop_and_wait(me, id, c, &p.instance_id, &p.instance_name).await?;
-    me.log(id, "把引导卷装回原实例").await;
-    let ba = blockstore::attach_boot_volume(c, &p.instance_id, &bv).await?;
-    let ba_id = ba.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-    wait_for("引导卷装回", 300, || async { Ok(state_of(&blockstore::get_boot_attachment(c, &ba_id).await?) == "ATTACHED") }).await?;
+    let ad = blockstore::get_instance(c, &p.instance_id).await?.get("availabilityDomain").and_then(Value::as_str).unwrap_or("").to_string();
+    if blockstore::boot_attachment_of(c, &p.instance_id, &ad).await.is_err() {
+        me.log(id, "把引导卷装回原实例").await;
+        let ba = blockstore::attach_boot_volume(c, &p.instance_id, &bv).await?;
+        let ba_id = ba.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        wait_for("引导卷装回", 300, || async { Ok(state_of(&blockstore::get_boot_attachment(c, &ba_id).await?) == "ATTACHED") }).await?;
+    }
     me.log(id, "引导卷已装回，正在开机").await;
     compute::instance_action(c, &p.instance_id, "START").await?;
     me.log(id, "✅ 已发送开机指令，救援结束").await;

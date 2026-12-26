@@ -314,6 +314,17 @@ export function AccountDetail({ accountId }: { accountId: string }) {
               { k: '主区域', v: acc.home_region || acc.region },
               { k: '已订阅区域', v: (acc.subscribed_regions?.length ? acc.subscribed_regions : [acc.region]).join('、') },
               { k: '出口代理', v: acc.proxy ? <span className="mono">{acc.proxy}</span> : '直连' },
+              {
+                k: '当前出口',
+                v: acc.egress ? (
+                  <span title={fmtTime(acc.egress.at)}>
+                    {acc.egress.via === 'agent' ? `Agent${acc.agent_online_ip ? ` ${acc.agent_online_ip}` : ''}` : acc.egress.via === 'proxy' ? '代理' : '面板直连'}
+                    {acc.egress.note && <span className="text-warn">（Agent 没走通，已改用{acc.egress.via === 'proxy' ? '代理' : '直连'}：{acc.egress.note}）</span>}
+                  </span>
+                ) : (
+                  '还没有请求'
+                ),
+              },
               ...(acc.note ? [{ k: '备注', v: acc.note }] : []),
               { k: '用户 OCID', v: <Copyable value={acc.user} label="用户 OCID" truncate={36} /> },
               { k: '租户 OCID', v: <Copyable value={acc.tenancy} label="租户 OCID" truncate={36} /> },

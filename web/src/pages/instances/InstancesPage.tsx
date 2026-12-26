@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ChevronDown, Copy, Download, Globe, Play, Plus, Power, RefreshCw, Rocket, Server, Square } from 'lucide-react'
+import { ChevronDown, Copy, Cpu, Download, Globe, Play, Plus, Power, RefreshCw, Rocket, Server, Square } from 'lucide-react'
 import { api, FleetInstance } from '../../api'
 import { useApp } from '../../app/store'
 import { fmtTime, shortAd, STATE_LABEL, stateTone, TRANSITIONAL } from '../../lib/format'
@@ -9,6 +9,7 @@ import { BulkBar, Copyable, EmptyState, ErrorsBanner, FilterGroup, FilterPanel, 
 import { Column, DataTable } from '../../ui/DataTable'
 import { Menu } from '../../ui/Menu'
 import { useToast } from '../../ui/toast'
+import { ACCESS_LABEL, AccessBadge, AccessState, useAccess } from './access'
 import { instPath, useInstanceActions } from './actions'
 import { CreateInstanceDrawer } from './CreateInstanceDrawer'
 
@@ -29,6 +30,7 @@ export function InstancesPage({ route }: { route: Route }) {
   const [regions, setRegions] = useState<string[]>([])
   const [accs, setAccs] = useState<string[]>([])
   const [shapes, setShapes] = useState<string[]>([])
+  const [reach, setReach] = useState<string[]>([])
   const [selected, setSelected] = useState<string[]>([])
 
   const { rows, errors, loading, progress, reload } = useFanout<FleetInstance>(
@@ -59,8 +61,10 @@ export function InstancesPage({ route }: { route: Route }) {
   useInterval(() => reload(), transitional ? 5000 : null)
 
   const actions = useInstanceActions(reload)
+  const access = useAccess()
+  const accessOf = (i: FleetInstance) => access.of(i).state
 
-  const filtered = useMemo(() => {
+  const matching = useMemo(() => {
     const term = q.trim().toLowerCase()
     return rows.filter((i) => {
       if (states.length && !states.includes(i.lifecycle_state)) return false
@@ -73,8 +77,10 @@ export function InstancesPage({ route }: { route: Route }) {
         .includes(term)
     })
   }, [rows, q, states, regions, accs, shapes])
+  const filtered = reach.length ? matching.filter((i) => reach.includes(accessOf(i))) : matching
 
   const selectedRows = filtered.filter((i) => selected.includes(keyOf(i)))
+  const toInstall = selectedRows.filter((i) => i.lifecycle_state === 'RUNNING' && i.public_ip && accessOf(i) !== 'agent')
   const exportRows = selectedRows.length ? selectedRows : filtered
 
   const exportSsh = () => {
@@ -83,7 +89,8 @@ export function InstancesPage({ route }: { route: Route }) {
     const text = withIp
       .map((i) => {
         const alias = `${i.tenancy_name || i.account_name}-${i.display_name}`.replace(/[^a-zA-Z0-9_-]/g, '-')
-        return `Host ${alias}\n  HostName ${i.public_ip}\n  User ubuntu\n  # ${i.region} · ${i.shape}`
+        const l = access.of(i).login
+        return `Host ${alias}\n  HostName ${i.public_ip}\n  User ${l?.user ?? 'ubuntu'}\n${l && l.port !== 22 ? `  Port ${l.port}\n` : ''}  # ${i.region} · ${i.shape}`
       })
       .join('\n\n')
     copyText(text).then(() => toast(`已复制 ${withIp.length} 台实例的 ~/.ssh/config`))
@@ -119,6 +126,7 @@ export function InstancesPage({ route }: { route: Route }) {
       ),
     },
     { id: 'state', header: '状态', sortValue: (i) => i.lifecycle_state, cell: (i) => <StateBadge state={i.lifecycle_state} /> },
+    { id: 'access', header: '接入', sortValue: (i) => ACCESS_LABEL[accessOf(i)], cell: (i) => <AccessBadge state={accessOf(i)} /> },
     {
       id: 'account',
       header: '账号',
@@ -167,7 +175,7 @@ export function InstancesPage({ route }: { route: Route }) {
     { id: 'ocid', header: 'OCID', hidden: true, cell: (i) => <Copyable value={i.id} label="OCID" truncate={20} /> },
   ]
 
-  const anyFilter = states.length + regions.length + accs.length + shapes.length > 0
+  const anyFilter = states.length + regions.length + accs.length + shapes.length + reach.length > 0
 
   return (
     <>
@@ -243,6 +251,7 @@ export function InstancesPage({ route }: { route: Route }) {
               setRegions([])
               setAccs([])
               setShapes([])
+              setReach([])
             }}
           >
             <FilterGroup
@@ -259,6 +268,7 @@ export function InstancesPage({ route }: { route: Route }) {
                 options={facet(rows, (i) => i.account_id).map(([id, n]) => ({ id, label: accountName(id), count: n }))}
               />
             )}
+            <FilterGroup title="接入" value={reach} onChange={setReach} options={facet(rows, accessOf).map(([id, n]) => ({ id, label: ACCESS_LABEL[id as AccessState], count: n }))} />
             <FilterGroup title="区域" value={regions} onChange={setRegions} options={facet(rows, (i) => i.region).map(([id, n]) => ({ id, label: id, count: n }))} />
             <FilterGroup title="规格" value={shapes} onChange={setShapes} options={facet(rows, (i) => i.shape).map(([id, n]) => ({ id, label: id.replace('VM.Standard.', ''), count: n }))} />
           </FilterPanel>
@@ -280,6 +290,11 @@ export function InstancesPage({ route }: { route: Route }) {
                 <>
                   <SearchInput value={q} onChange={(v) => setQuery({ q: v })} placeholder="名称、IP、租户、规格、OCID…" width={280} />
                   <BulkBar count={selectedRows.length} onClear={() => setSelected([])}>
+                    {toInstall.length > 0 && (
+                      <button className="btn btn-sm" onClick={() => actions.installAgents(toInstall)}>
+                        <Cpu /> 安装 Agent（{toInstall.length}）
+                      </button>
+                    )}
                     <button className="btn btn-sm" onClick={() => actions.power(selectedRows.filter((i) => i.lifecycle_state === 'STOPPED'), 'START')}>
                       <Play /> 启动
                     </button>

@@ -62,8 +62,20 @@ fn public_from_private(pem: &str, comment: &str) -> Result<String> {
 }
 
 /// Algorithm + key data, i.e. the line without its comment.
-fn key_body(line: &str) -> String {
+pub fn key_body(line: &str) -> String {
     line.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+}
+
+/// Is this a private key the panel can log in with? Says so when it is the public half.
+pub fn check_private(text: &str) -> Result<()> {
+    if !text.contains("PRIVATE KEY") {
+        ensure!(
+            !["ssh-", "ecdsa-", "sk-"].iter().any(|p| text.trim_start().starts_with(p)) && !text.contains("PUBLIC KEY"),
+            "这是公钥，登录机器需要对应的私钥（通常是不带 .pub 的那个文件，或创建实例时下载的 .key 文件）"
+        );
+        bail!("这不是私钥：内容应以 -----BEGIN … PRIVATE KEY----- 开头");
+    }
+    public_from_private(text, "").map(|_| ())
 }
 
 /// Light check for a pasted public key (may be several authorized_keys lines with options).
@@ -95,7 +107,7 @@ pub fn generate(name: &str) -> Result<SshKey> {
 }
 
 /// Keep a private key that was pasted for a one-off login, so machines launched with the same
-/// key match it from now on. Fills in the private half of a public-only entry; returns its name.
+/// key match it from now on. Fills in the private half of a public-only entry; returns its id.
 pub fn remember_private(cfg: &mut AppConfig, pem: &str, name: &str) -> Result<String> {
     let public = public_from_private(pem, "oci-pilot")?;
     let body = key_body(&public);
@@ -103,10 +115,12 @@ pub fn remember_private(cfg: &mut AppConfig, pem: &str, name: &str) -> Result<St
         if k.private_key.is_empty() {
             k.private_key = pem.trim().to_string() + "\n";
         }
-        return Ok(k.name.clone());
+        return Ok(k.id.clone());
     }
-    cfg.ssh_keys.push(build(name, public, pem.trim().to_string() + "\n", "imported"));
-    Ok(name.to_string())
+    let key = build(name, public, pem.trim().to_string() + "\n", "imported");
+    let id = key.id.clone();
+    cfg.ssh_keys.push(key);
+    Ok(id)
 }
 
 /// Merge keys from a backup. Never drops local keys: a lost private key means a lost machine.
@@ -402,6 +416,7 @@ async fn remove(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult
         return Err(ApiError(anyhow!("它是这些账号的默认密钥，请先在账号「编辑」里更换：{}", used.join("、"))));
     }
     cfg.ssh_keys.retain(|k| k.id != id);
+    cfg.instance_logins.retain(|l| l.key_id != id);
     if cfg.default_ssh_key_id.as_ref() == Some(&id) {
         cfg.default_ssh_key_id = None;
     }
@@ -434,17 +449,18 @@ mod tests {
         let mut cfg = AppConfig::default();
         let k = generate("x").unwrap();
         // first time: a new imported entry, with the public half derived
-        assert_eq!(remember_private(&mut cfg, &k.private_key, "m1 的登录密钥").unwrap(), "m1 的登录密钥");
+        let id = remember_private(&mut cfg, &k.private_key, "m1 的登录密钥").unwrap();
         assert_eq!(cfg.ssh_keys.len(), 1);
+        assert_eq!((cfg.ssh_keys[0].id.as_str(), cfg.ssh_keys[0].name.as_str()), (id.as_str(), "m1 的登录密钥"));
         assert_eq!(key_body(&cfg.ssh_keys[0].public_key), key_body(&k.public_key));
         assert_eq!(cfg.ssh_keys[0].source, "imported");
         // same key again (pasted for another machine): no duplicate
-        remember_private(&mut cfg, &k.private_key, "m2 的登录密钥").unwrap();
+        assert_eq!(remember_private(&mut cfg, &k.private_key, "m2 的登录密钥").unwrap(), id);
         assert_eq!(cfg.ssh_keys.len(), 1);
         // a public-only entry gets its private half filled in
         let other = generate("y").unwrap();
         cfg.ssh_keys.push(SshKey { private_key: String::new(), ..other.clone() });
-        assert_eq!(remember_private(&mut cfg, &other.private_key, "z").unwrap(), "y");
+        assert_eq!(remember_private(&mut cfg, &other.private_key, "z").unwrap(), other.id);
         assert_eq!(cfg.ssh_keys.len(), 2);
         assert!(!cfg.ssh_keys[1].private_key.is_empty());
         assert!(remember_private(&mut cfg, "not a key", "w").is_err());

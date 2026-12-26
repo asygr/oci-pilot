@@ -17,6 +17,8 @@ mod agent_history;
 mod proxypool;
 mod reinstall;
 mod remote;
+mod logins;
+mod keyinject;
 mod tasks;
 mod grabber;
 mod notify;

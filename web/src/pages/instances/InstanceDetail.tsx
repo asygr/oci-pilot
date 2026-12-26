@@ -9,6 +9,7 @@ import { href } from '../../lib/router'
 import { Copyable, CopyButton, EmptyState, ErrorBanner, KV, Section, StateBadge, Tabs } from '../../ui/bits'
 import { Menu } from '../../ui/Menu'
 import { findKey, useKeyExport, useSshKeys } from '../../ui/SshKeySelect'
+import { LoginCard, useAccess } from './access'
 import { sshCmd, useInstanceActions } from './actions'
 import { MonitorTab } from './MonitorTab'
 import { VnicTab } from './VnicTab'
@@ -28,6 +29,7 @@ export function InstanceDetail({ accountId, instanceId }: { accountId: string; i
 
   const inst = data
   const sshKeys = useSshKeys()
+  const access = useAccess()
   const exportKey = useKeyExport()
   const sshKey = findKey(sshKeys.data ?? [], inst?.ssh_authorized_keys)
   useCrumb(inst?.display_name ?? null)
@@ -216,10 +218,10 @@ export function InstanceDetail({ accountId, instanceId }: { accountId: string; i
             {inst.public_ip ? (
               <div className="space-y-3">
                 <div className="flex items-center gap-2 rounded-md border border-line bg-surface-2 px-3 py-2">
-                  <code className="mono min-w-0 flex-1 truncate">{sshCmd(inst)}</code>
-                  <CopyButton text={sshCmd(inst)} label="SSH 命令" />
+                  <code className="mono min-w-0 flex-1 truncate">{sshCmd(inst, access.of(inst).login)}</code>
+                  <CopyButton text={sshCmd(inst, access.of(inst).login)} label="SSH 命令" />
                 </div>
-                <p className="text-[12px] text-ink-3">默认用户：Ubuntu 镜像为 ubuntu，Oracle Linux 为 opc。</p>
+                <p className="text-[12px] text-ink-3">{access.of(inst).login ? '用户和端口取自上次登录成功的记录。' : '默认用户：Ubuntu 镜像为 ubuntu，Oracle Linux 为 opc。'}</p>
               </div>
             ) : (
               <p className="text-ink-3">这台实例没有公网 IPv4。</p>
@@ -236,6 +238,7 @@ export function InstanceDetail({ accountId, instanceId }: { accountId: string; i
               )}
             </div>
           </Section>
+          <LoginCard inst={inst} access={access} />
           <Section title="串口控制台">
             <p className="mb-3 text-ink-2">SSH 失联、防火墙或网络配置出错时，可通过串口直接进入系统终端救援。</p>
             <button className="btn" disabled={busy} onClick={() => actions.openConsole(inst)}>

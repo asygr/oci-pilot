@@ -62,6 +62,24 @@ export interface InstanceMetrics {
 }
 
 /** Monitoring from the oci-pilot agent on an instance (matched by public IP). */
+/** Empty = let the panel work it out from the bound login and the key library. */
+export interface LoginReq {
+  key_id?: string
+  private_key?: string
+  username?: string
+  port?: number
+}
+
+export interface InstanceLogin {
+  instance_id: string
+  account_id: string
+  key_id: string
+  key_name?: string | null
+  user: string
+  port: number
+  verified_at: string
+}
+
 export interface AgentMonitor {
   agent: { id: string; name: string; online: boolean; last_seen_at: string; metrics: AgentMetrics } | null
   interval_sec: number
@@ -292,7 +310,8 @@ export const api2 = {
     req<InstanceMetrics>(withQ(`/accounts/${id}/instances/${inst}/metrics`, rq(region), `range=${range}`, vnic ? `vnic_id=${enc(vnic)}` : '')),
   idleCheck: (id: string, inst: string, region: string, shape: string) =>
     req<IdleCheck>(withQ(`/accounts/${id}/instances/${inst}/idle-check`, rq(region), `shape=${enc(shape)}`)),
-  agentMetrics: (ip: string, range: string) => req<AgentMonitor>(withQ(`/agents/by-ip/${enc(ip)}/metrics`, `range=${range}`)),
+  agentMetrics: (iid: string, ip: string, range: string) =>
+    req<AgentMonitor>(withQ(`/agents/by-ip/${enc(ip || '-')}/metrics`, `range=${range}`, `instance=${enc(iid)}`)),
   enableMonitoring: (id: string, inst: string, region: string) => req(withQ(`/accounts/${id}/instances/${inst}/enable-monitoring`, rq(region)), post()),
   accountEgress: (id: string, region?: string) => req<EgressReport[]>(withQ(`/accounts/${id}/egress`, rq(region))),
   fleetEgress: () => req<FleetEgress[]>('/fleet/egress'),
@@ -353,8 +372,15 @@ export const api2 = {
     attachment_id?: string
   }) => req('/tasks/rescue', post(p)),
 
+  // logins bound to instances
+  listLogins: () => req<InstanceLogin[]>('/instance-logins'),
+  testLogin: (id: string, iid: string, region: string, p: LoginReq) => req<InstanceLogin>(withQ(`/accounts/${id}/instances/${iid}/login`, rq(region)), post(p)),
+  unbindLogin: (id: string, iid: string) => req(`/accounts/${id}/instances/${iid}/login`, del()),
+  injectKey: (id: string, iid: string, region: string, p: { helper_id: string; login?: LoginReq; install_agent: boolean; server_url: string; confirm: string }) =>
+    req<TaskView>(withQ(`/accounts/${id}/instances/${iid}/key-inject`, rq(region)), post(p)),
+
   // install agent / reinstall OS on an existing instance (background tasks)
-  installAgentOn: (id: string, iid: string, region: string, p: { server_url: string; key_id?: string; private_key?: string; save_key?: boolean }) =>
+  installAgentOn: (id: string, iid: string, region: string, p: { server_url: string } & LoginReq) =>
     req<TaskView>(withQ(`/accounts/${id}/instances/${iid}/agent-install`, rq(region)), post(p)),
   reinstallOs: (
     id: string,
@@ -372,7 +398,7 @@ export const api2 = {
       ssh_port: number
       install_agent: boolean
       confirm: string
-      login: { key_id?: string; private_key?: string; save_key?: boolean }
+      login: LoginReq
     },
   ) => req<TaskView>(withQ(`/accounts/${id}/instances/${iid}/dd`, rq(region)), post(p)),
 

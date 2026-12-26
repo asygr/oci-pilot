@@ -102,7 +102,7 @@ export function SshKeysSection() {
                     <td>
                       <Copyable value={k.fingerprint} label="指纹" truncate={26} />
                     </td>
-                    <td>{k.has_private_key ? <Badge tone="good">已保存</Badge> : <Badge>仅公钥</Badge>}</td>
+                    <td>{k.has_private_key ? <Badge tone="good">已保存</Badge> : <Badge>只有公钥，不能登录</Badge>}</td>
                     <td className="whitespace-nowrap text-ink-2">{fmtTime(k.created_at)}</td>
                     <td className="whitespace-nowrap text-right">
                       {!k.is_default && (

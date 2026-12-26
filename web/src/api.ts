@@ -20,6 +20,8 @@ export interface AccountSummary {
   trial_days_left?: number | null
   use_agent_proxy?: boolean
   agent_online_ip?: string | null
+  /** How the latest API request left the panel; note = why the agent was skipped. */
+  egress?: { via: 'agent' | 'proxy' | 'direct'; at: string; note?: string } | null
 }
 
 export interface AgentMetrics {
@@ -36,6 +38,8 @@ export interface AgentMetrics {
   net_tx_bytes: number
   uptime_sec: number
   version: string
+  instance_id?: string | null
+  exec_off?: boolean
 }
 
 export interface AgentView {
@@ -47,6 +51,7 @@ export interface AgentView {
   online: boolean
   last_seen_at?: string | null
   metrics?: AgentMetrics | null
+  instance_id?: string | null
 }
 
 export interface AgentExecResult {
@@ -144,7 +149,7 @@ export interface PublicIpInfo {
 
 export interface TaskView {
   id: string
-  kind: 'IP_HUNT' | 'RESCUE' | 'RESCUE_EXIT' | 'AGENT_INSTALL' | 'REINSTALL'
+  kind: 'IP_HUNT' | 'RESCUE' | 'RESCUE_EXIT' | 'RESCUE_KEY' | 'AGENT_INSTALL' | 'REINSTALL'
   title: string
   account_id: string
   account_name: string
@@ -611,7 +616,7 @@ export const api = {
   cacheClear: () => req<{ ok: boolean }>('/cache/clear', post()),
   // agents
   listAgents: () => req<AgentView[]>('/agents'),
-  createAgent: (p: { name: string; account_id?: string; server_url?: string; allow_exec?: boolean }) =>
+  createAgent: (p: { name: string; account_id?: string; server_url?: string; allow_exec?: boolean; instance_id?: string }) =>
     req<{ id: string; name: string; account_id?: string | null; token: string; run_cmd: string; install_cmd: string; cloud_init: string }>('/agents', post(p)),
   deleteAgent: (id: string) => req(`/agents/${id}`, { method: 'DELETE' }),
   execAgent: (id: string, command: string, timeout_sec = 30) => req<AgentExecResult>(`/agents/${id}/exec`, post({ command, timeout_sec })),

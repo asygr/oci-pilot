@@ -203,6 +203,7 @@ mod tests {
             net_tx_bytes: 0,
             uptime_sec: 1,
             version: "x".into(),
+            ..Default::default()
         }
     }
 

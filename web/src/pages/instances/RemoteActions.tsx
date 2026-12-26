@@ -1,15 +1,17 @@
 import { useEffect, useState } from 'react'
-import { Cpu, HardDriveDownload } from 'lucide-react'
+import { Cpu, HardDriveDownload, KeyRound } from 'lucide-react'
 import { api, FleetInstance, SshKeyInfo } from '../../api'
 import { api2 } from '../../api2'
-import { errMsg } from '../../lib/hooks'
+import { shortAd } from '../../lib/format'
+import { asArray, errMsg } from '../../lib/hooks'
 import { href, navigate } from '../../lib/router'
 import { MenuItem } from '../../ui/Menu'
 import { Field } from '../../ui/bits'
 import { Dialog } from '../../ui/overlay'
 import { Select } from '../../ui/Select'
-import { findKey } from '../../ui/SshKeySelect'
 import { useToast } from '../../ui/toast'
+import { useAccountInstances } from '../network/ReservedIpsPage'
+import { ACCESS_LABEL, InstallCommand, LoginFields, loginIncomplete, loginPayload, LoginValue, NO_LOGIN, useAccess } from './access'
 // Same file the backend validates against (src/reinstall.rs).
 import catalog from '../../../../src/reinstall_systems.json'
 
@@ -21,96 +23,20 @@ const WIN_IMAGES: { name: string; arm64: boolean }[] = catalog.windows.images
 const WIN_LANGS: { key: string; name: string }[] = catalog.windows.langs
 const isArm = (shape: string) => /\.A\d/.test(shape)
 
-type Mode = 'agent' | 'dd'
+type Mode = 'agent' | 'dd' | 'key'
+type How = 'ssh' | 'cmd'
 
-/** How the panel logs in to the machine as it is now. */
-function LoginFields({
-  keys,
-  inst,
-  hasAgent,
-  keyId,
-  setKeyId,
-  pasted,
-  setPasted,
-  saveKey,
-  setSaveKey,
-}: {
-  keys: SshKeyInfo[]
-  inst: FleetInstance
-  hasAgent: boolean
-  keyId: string
-  setKeyId: (v: string) => void
-  pasted: string
-  setPasted: (v: string) => void
-  saveKey: boolean
-  setSaveKey: (v: boolean) => void
-}) {
-  if (hasAgent)
-    return (
-      <Field label="执行方式">
-        <p className="rounded-md bg-surface-2 px-3 py-2 text-ink-2">这台机器的 Agent 在线，直接通过 Agent 执行，不需要私钥。</p>
-      </Field>
-    )
-  const launched = findKey(keys, inst.ssh_authorized_keys)
-  const usable = keys.filter((k) => k.has_private_key)
-  // Machines launched outside the panel (or before the key library) have no private key here.
-  const nothing = !launched?.has_private_key && usable.length === 0
-  return (
-    <Field
-      label="登录现在的系统"
-      hint={
-        keyId === 'paste'
-          ? undefined
-          : launched?.has_private_key && !keyId
-            ? `用创建时的密钥「${launched.name}」，依次尝试 ubuntu / opc / root`
-            : undefined
-      }
-    >
-      {nothing && (
-        <p className="mb-2 rounded-md bg-surface-2 px-3 py-2 text-[12px] text-ink-2">
-          {launched
-            ? `这台机器创建时用的是「${launched.name}」，但库里只有它的公钥，没有私钥。`
-            : '密钥库里没有这台机器的私钥（它是用你自己的密钥创建的）。'}
-          把你平时登录这台机器用的私钥粘贴到下面即可。
-        </p>
-      )}
-      <Select value={keyId} onChange={(e) => setKeyId(e.target.value)}>
-        {!nothing && <option value="">{launched?.has_private_key ? `创建时的密钥（${launched.name}）` : '自动匹配密钥库'}</option>}
-        {usable.map((k) => (
-          <option key={k.id} value={k.id}>
-            {k.name}
-          </option>
-        ))}
-        <option value="paste">粘贴私钥…</option>
-      </Select>
-      {keyId === 'paste' && (
-        <textarea
-          className="input mono mt-2 h-28 text-[12px]"
-          placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
-          value={pasted}
-          onChange={(e) => setPasted(e.target.value)}
-        />
-      )}
-      {keyId === 'paste' && (
-        <label className="mt-2 flex items-start gap-2 text-[12px] text-ink-2">
-          <input type="checkbox" className="mt-0.5" checked={saveKey} onChange={(e) => setSaveKey(e.target.checked)} />
-          <span>存进密钥库。用同一把密钥创建的其他机器，以后不用再粘贴，会自动匹配。</span>
-        </label>
-      )}
-    </Field>
-  )
-}
-
-/** "Install agent" and "DD reinstall" for instances that already exist. */
+/** "Install agent" (one or many machines), "DD reinstall" and "write a new key" for instances that already exist. */
 export function useRemoteActions() {
   const toast = useToast()
   const [mode, setMode] = useState<Mode | null>(null)
-  const [inst, setInst] = useState<FleetInstance | null>(null)
+  const [insts, setInsts] = useState<FleetInstance[]>([])
+  const inst = insts[0] ?? null
   const [keys, setKeys] = useState<SshKeyInfo[]>([])
-  const [hasAgent, setHasAgent] = useState(false)
-  const [keyId, setKeyId] = useState('')
-  const [pasted, setPasted] = useState('')
-  const [saveKey, setSaveKey] = useState(true)
+  const [login, setLogin] = useState<LoginValue>(NO_LOGIN)
+  const [how, setHow] = useState<How>('ssh')
+  const [helper, setHelper] = useState('')
+  const access = useAccess(Boolean(mode))
   const [os, setOs] = useState('debian')
   const [version, setVersion] = useState('12')
   const [winImage, setWinImage] = useState(WIN_IMAGES[0].name)
@@ -127,31 +53,32 @@ export function useRemoteActions() {
     if (!inst) return
     api.listSshKeys().then(
       (ks) => {
-        setKeys(ks)
-        // No private key the panel could use: go straight to pasting one.
-        if (!findKey(ks, inst.ssh_authorized_keys)?.has_private_key && !ks.some((k) => k.has_private_key)) setKeyId('paste')
+        setKeys(asArray(ks))
+        // No private key in the library: go straight to providing one.
+        if (!asArray(ks).some((k) => k.has_private_key)) setLogin((l) => (l.keyId ? l : { ...l, keyId: 'paste' }))
       },
       () => setKeys([]),
     )
-    api.listAgents().then(
-      (a) => setHasAgent(a.some((x) => x.online && x.metrics?.public_ip && x.metrics.public_ip === inst.public_ip)),
-      () => setHasAgent(false),
-    )
   }, [inst])
 
-  const open = (m: Mode, i: FleetInstance) => {
+  const peers = useAccountInstances(mode === 'key' && inst ? inst.account_id : '', inst?.region ?? '')
+  const helpers = (peers ?? [])
+    .filter((i) => inst && i.id !== inst.id && i.availability_domain === inst.availability_domain && i.lifecycle_state === 'RUNNING' && i.public_ip)
+    .map((i) => ({ i, a: access.of({ ...i, account_id: inst?.account_id ?? '', account_name: '' }) }))
+
+  const openMany = (m: Mode, list: FleetInstance[]) => {
     setMode(m)
-    setInst(i)
-    setKeyId('')
-    setPasted('')
-    setSaveKey(true)
+    setInsts(list)
+    setLogin(NO_LOGIN)
+    setHow('ssh')
+    setHelper('')
     setConfirm('')
     setWinPass('')
     setPort('')
-    setHasAgent(false)
     setWithAgent(!LOCAL_ORIGIN)
   }
-  const close = () => (setMode(null), setInst(null))
+  const open = (m: Mode, i: FleetInstance) => openMany(m, [i])
+  const close = () => (setMode(null), setInsts([]))
 
   const items = (i: FleetInstance, b: boolean): MenuItem[] => {
     const off = b || i.lifecycle_state !== 'RUNNING' || !i.public_ip
@@ -160,7 +87,7 @@ export function useRemoteActions() {
         label: '安装 Agent',
         icon: Cpu,
         disabled: off,
-        hint: '经 SSH 自动安装',
+        hint: '监控、远程命令、换 IP 不失联',
         onSelect: () => open('agent', i),
       },
       {
@@ -170,10 +97,16 @@ export function useRemoteActions() {
         hint: '换 Debian / Ubuntu 等',
         onSelect: () => open('dd', i),
       },
+      {
+        label: '找回登录（私钥丢了）',
+        icon: KeyRound,
+        disabled: off,
+        hint: '写入一把新密钥，保留数据，需停机几分钟',
+        onSelect: () => open('key', i),
+      },
     ]
   }
 
-  const login = () => (keyId === 'paste' ? { private_key: pasted, save_key: saveKey } : keyId ? { key_id: keyId } : {})
   const server_url = window.location.origin + window.location.pathname.replace(/\/$/, '')
   const distro = LINUX.find((d) => d.key === os)
   const windows = os === 'windows'
@@ -192,13 +125,27 @@ export function useRemoteActions() {
     if (!inst || !mode) return
     setBusy(true)
     try {
+      if (mode === 'agent' && insts.length > 1) {
+        const failed: string[] = []
+        for (const i of insts) {
+          await api2.installAgentOn(i.account_id, i.id, i.region, { server_url, ...loginPayload(login) }).catch((e) => failed.push(`${i.display_name}：${errMsg(e)}`))
+        }
+        const ok = insts.length - failed.length
+        if (ok) toast(`已开始给 ${ok} 台机器安装 Agent，每台一个后台任务`)
+        if (failed.length) toast(`${failed.length} 台没有开始。${failed.slice(0, 3).join('；')}`, { isErr: true })
+        close()
+        if (ok) navigate('/compute/tasks?kind=AGENT_INSTALL')
+        return
+      }
       const task =
         mode === 'agent'
           ? await api2.installAgentOn(inst.account_id, inst.id, inst.region, {
               server_url,
-              ...login(),
+              ...loginPayload(login),
             })
-          : await api2.reinstallOs(inst.account_id, inst.id, inst.region, {
+          : mode === 'key'
+            ? await api2.injectKey(inst.account_id, inst.id, inst.region, { helper_id: helper, install_agent: withAgent, server_url, confirm })
+            : await api2.reinstallOs(inst.account_id, inst.id, inst.region, {
               server_url,
               os,
               version,
@@ -210,9 +157,9 @@ export function useRemoteActions() {
               ssh_port: realPort,
               install_agent: withAgent && agentOk,
               confirm,
-              login: login(),
+              login: loginPayload(login),
             })
-      toast(mode === 'agent' ? '已开始安装 Agent，进度在后台任务里' : '已开始重装，通常 10–30 分钟，进度在后台任务里')
+      toast(mode === 'agent' ? '已开始安装 Agent，进度在后台任务里' : mode === 'key' ? '已开始写入新密钥，进度在后台任务里' : '已开始重装，通常 10–30 分钟，进度在后台任务里')
       close()
       navigate(`/compute/tasks?view=${encodeURIComponent(task.id)}`)
     } catch (e) {
@@ -222,16 +169,22 @@ export function useRemoteActions() {
     }
   }
 
-  const needLogin = !hasAgent && keyId === 'paste' && !pasted.trim()
+  const now = inst ? access.of(inst) : null
+  const viaAgent = Boolean(now?.canExec)
+  const loginOk = !loginIncomplete(login)
+  const named = confirm.trim() === inst?.display_name
   const ddIncomplete = (windows && winPass.length < 8) || (os === 'dd' && !/^https?:\/\/\S+$/.test(img.trim()))
-  const ready = inst && !busy && !needLogin && (mode === 'agent' ? !LOCAL_ORIGIN : !ddIncomplete && confirm.trim() === inst.display_name)
+  const ready =
+    inst &&
+    !busy &&
+    (mode === 'agent' ? !LOCAL_ORIGIN && loginOk && (insts.length > 1 || now?.state !== 'agent') : mode === 'key' ? Boolean(helper) && named : (viaAgent || loginOk) && !ddIncomplete && named)
   const usable = keys.filter((k) => k.has_private_key)
   const defaultKey = usable.find((k) => k.is_default)
 
   const dialogs = (
     <Dialog
       open={Boolean(inst && mode)}
-      title={mode === 'agent' ? `安装 Agent · ${inst?.display_name ?? ''}` : `DD 重装系统 · ${inst?.display_name ?? ''}`}
+      title={mode === 'agent' ? `安装 Agent · ${insts.length > 1 ? `${insts.length} 台机器` : (inst?.display_name ?? '')}` : `${mode === 'key' ? '找回登录' : 'DD 重装系统'} · ${inst?.display_name ?? ''}`}
       width={540}
       tone={mode === 'dd' ? 'danger' : undefined}
       onClose={close}
@@ -240,17 +193,75 @@ export function useRemoteActions() {
           <button className="btn" onClick={close}>
             取消
           </button>
-          <button className={mode === 'dd' ? 'btn btn-danger' : 'btn btn-primary'} disabled={!ready} onClick={submit}>
-            {busy ? '提交中…' : mode === 'dd' ? '清空磁盘并重装' : '安装'}
-          </button>
+          {!(mode === 'agent' && how === 'cmd') && (
+            <button className={mode === 'agent' ? 'btn btn-primary' : 'btn btn-danger'} disabled={!ready} onClick={submit}>
+              {busy ? '提交中…' : mode === 'dd' ? '清空磁盘并重装' : mode === 'key' ? '关机并写入新密钥' : '安装'}
+            </button>
+          )}
         </>
       }
     >
       {inst && mode === 'agent' && (
         <div className="space-y-4">
           {LOCAL_ORIGIN && <p className="rounded-md bg-warn-soft px-3 py-2 text-warn">当前用内网地址打开面板，服务器连不回来。请用公网地址打开面板再安装。</p>}
-          <LoginFields keys={keys} inst={inst} hasAgent={hasAgent} keyId={keyId} setKeyId={setKeyId} pasted={pasted} setPasted={setPasted} saveKey={saveKey} setSaveKey={setSaveKey} />
-          <p className="text-[12px] text-ink-3">装好后在「节点控制」里查看；这台机器之后的 OCI API 请求也会经它发出。</p>
+          {insts.length > 1 ? (
+            <p className="text-ink-2">
+              逐台登录并安装：{insts.slice(0, 5).map((i) => i.display_name).join('、')}
+              {insts.length > 5 && ` 等 ${insts.length} 台`}。登录成功的机器会绑定这把密钥。
+            </p>
+          ) : now?.state === 'agent' ? (
+            <p className="rounded-md bg-surface-2 px-3 py-2 text-ink-2">这台机器的 Agent 已经在线，不用再装。</p>
+          ) : (
+            <div className="seg">
+              <button type="button" aria-pressed={how === 'ssh'} onClick={() => setHow('ssh')}>
+                面板用私钥登录安装
+              </button>
+              <button type="button" aria-pressed={how === 'cmd'} onClick={() => setHow('cmd')}>
+                我自己登录执行命令
+              </button>
+            </div>
+          )}
+          {(insts.length > 1 || now?.state !== 'agent') &&
+            (how === 'cmd' ? (
+              <InstallCommand key={inst.id} inst={inst} serverUrl={server_url} />
+            ) : (
+              <>
+                <LoginFields keys={keys} insts={insts} bound={insts.length === 1 ? now?.login : undefined} value={login} onChange={setLogin} />
+                {insts.length === 1 && (
+                  <p className="text-[12px] text-ink-3">
+                    私钥找不到了？{' '}
+                    <button type="button" className="link" onClick={() => open('key', inst)}>
+                      写入一把新密钥
+                    </button>
+                    （保留数据，需停机几分钟）
+                  </p>
+                )}
+              </>
+            ))}
+        </div>
+      )}
+      {inst && mode === 'key' && (
+        <div className="space-y-4">
+          <p className="rounded-md bg-warn-soft px-3 py-2 text-warn">「{inst.display_name}」会关机约 5–10 分钟，期间服务中断。数据和公网 IP 保留，原来的密钥继续有效。</p>
+          <p className="text-ink-2">面板生成一对新密钥，把这台机器的系统盘临时挂到辅助机上写入公钥，再装回去开机。私钥存进密钥库并绑定到这台机器。中途出错会自动把系统盘装回。</p>
+          <Field label={`辅助机（同在 ${shortAd(inst.availability_domain)}，面板能控制）`} hint="面板需要能登录辅助机：装了 Agent、绑定了凭据，或密钥库里有它的私钥">
+            <Select value={helper} onChange={(e) => setHelper(e.target.value)} disabled={!peers}>
+              <option value="">{!peers ? '加载中…' : helpers.length ? '选择辅助机…' : '同可用域里没有其他运行中的机器'}</option>
+              {helpers.map(({ i, a }) => (
+                <option key={i.id} value={i.id}>
+                  {i.display_name} · {i.public_ip}（{ACCESS_LABEL[a.state]}）
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={withAgent} disabled={LOCAL_ORIGIN} onChange={(e) => setWithAgent(e.target.checked)} />
+            完成后安装 Agent
+            {LOCAL_ORIGIN && <span className="text-[12px] text-ink-3">（需用公网地址打开面板）</span>}
+          </label>
+          <Field label={`输入实例名称「${inst.display_name}」确认`}>
+            <input className="input" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
+          </Field>
         </div>
       )}
       {inst && mode === 'dd' && (
@@ -351,7 +362,11 @@ export function useRemoteActions() {
               </Select>
             </Field>
           )}
-          <LoginFields keys={keys} inst={inst} hasAgent={hasAgent} keyId={keyId} setKeyId={setKeyId} pasted={pasted} setPasted={setPasted} saveKey={saveKey} setSaveKey={setSaveKey} />
+          {viaAgent ? (
+            <p className="rounded-md bg-surface-2 px-3 py-2 text-ink-2">这台机器的 Agent 在线，直接通过 Agent 执行，不需要私钥。</p>
+          ) : (
+            <LoginFields keys={keys} insts={insts} bound={now?.login} value={login} onChange={setLogin} />
+          )}
           {agentOk ? (
             <label className="flex items-center gap-2">
               <input type="checkbox" checked={withAgent} disabled={LOCAL_ORIGIN} onChange={(e) => setWithAgent(e.target.checked)} />
@@ -385,5 +400,5 @@ export function useRemoteActions() {
     </Dialog>
   )
 
-  return { items, dialogs, open }
+  return { items, dialogs, open, openMany }
 }

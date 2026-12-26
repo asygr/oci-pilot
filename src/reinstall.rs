@@ -3,7 +3,8 @@
 //!
 //! Both run as background tasks (see tasks.rs `start_job`) because a reinstall takes 10–30 min.
 use crate::api::{ApiResult, AppState, RegionQ, client_in, find_account, save};
-use crate::config::SshKey;
+use crate::config::{InstanceLogin, SshKey};
+use crate::logins::{self, LoginReq, Machine};
 use crate::oci::compute::{self, InstanceInfo};
 use crate::remote::{self, Ssh, tail};
 use crate::tasks::{TaskCtx, TaskView};
@@ -139,64 +140,16 @@ impl Target {
     }
 }
 
-/// Login details given for an existing system: a library key, or a private key pasted just for this job.
-#[derive(Deserialize, Default, Clone)]
-struct LoginReq {
-    #[serde(default)]
-    key_id: Option<String>,
-    #[serde(default)]
-    private_key: Option<String>,
-    #[serde(default)]
-    username: Option<String>,
-    #[serde(default)]
-    port: Option<u16>,
-    /// Also keep the pasted private key in the library.
-    #[serde(default)]
-    save_key: bool,
-}
-
-/// Store the pasted key when asked (after it has been checked to be a private key).
-async fn keep_pasted(st: &AppState, r: &LoginReq, inst: &InstanceInfo) -> Result<()> {
-    let Some(pem) = r.private_key.as_deref().map(str::trim).filter(|s| !s.is_empty() && r.save_key) else { return Ok(()) };
-    let mut cfg = st.config.write().await;
-    crate::sshkeys::remember_private(&mut cfg, pem, &format!("{} 的登录密钥", inst.display_name))?;
-    crate::api::save(st, &cfg).await
-}
-
-async fn instance(c: &crate::oci::OciClient, iid: &str) -> Result<InstanceInfo> {
+pub(crate) async fn instance(c: &crate::oci::OciClient, iid: &str) -> Result<InstanceInfo> {
     let i = compute::list_instances_enriched(c).await?.into_iter().find(|i| i.id == iid).context("实例不存在")?;
     ensure!(i.lifecycle_state == "RUNNING", "实例当前是 {}，需要先开机", i.lifecycle_state);
     ensure!(i.public_ip.is_some(), "实例没有公网 IP，面板连不上它");
     Ok(i)
 }
 
-/// Pick the private key to log in to the current system: pasted > chosen > the library key the
-/// instance was launched with. None = no key known (fine when the machine has an online agent).
-fn login_key(keys: &[SshKey], inst: &InstanceInfo, r: &LoginReq) -> Result<Option<String>> {
-    if let Some(p) = r.private_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        ensure!(p.contains("PRIVATE KEY"), "粘贴的不是私钥（应以 -----BEGIN … PRIVATE KEY----- 开头）");
-        return Ok(Some(p.to_string()));
-    }
-    if let Some(id) = r.key_id.as_deref().filter(|s| !s.is_empty()) {
-        let k = keys.iter().find(|k| k.id == id).context("所选密钥不存在")?;
-        ensure!(!k.private_key.is_empty(), "密钥「{}」只有公钥，没有私钥可以登录", k.name);
-        return Ok(Some(k.private_key.clone()));
-    }
-    let body = |l: &str| l.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
-    let authorized = inst.ssh_authorized_keys.as_deref().unwrap_or("");
-    Ok(keys
-        .iter()
-        .filter(|k| !k.private_key.is_empty())
-        .find(|k| authorized.lines().any(|l| body(l) == body(&k.public_key)))
-        .map(|k| k.private_key.clone()))
-}
-
-fn ssh_for(ip: &str, key: Option<String>, r: &LoginReq) -> Option<Ssh> {
-    key.map(|private_key| Ssh { host: ip.to_string(), port: r.port.unwrap_or(22), user: r.username.clone().filter(|u| !u.trim().is_empty()), private_key })
-}
-
 /// Install the agent over SSH and wait until it reports in.
-async fn install_agent_over_ssh(ctx: &TaskCtx, ssh: &Ssh, server: &str, node: &crate::config::AgentNodeConfig) -> Result<()> {
+pub(crate) async fn install_agent(ctx: &TaskCtx, st: &AppState, ssh: &Ssh, server: &str, m: &Machine) -> Result<String> {
+    let node = crate::agent::ensure_node(st, &m.name, &m.account_id, &m.instance_id, &m.ip).await?;
     ctx.log("下载并安装 Agent…").await;
     let out = remote::ssh_run(ssh, &crate::agent::install_script(server, &node.token, true), Duration::from_secs(300)).await?;
     ensure!(out.code == 0, "安装脚本出错（退出码 {}）：{}", out.code, tail(&out.text, 400));
@@ -204,7 +157,7 @@ async fn install_agent_over_ssh(ctx: &TaskCtx, ssh: &Ssh, server: &str, node: &c
     for _ in 0..30 {
         if crate::agent::hub().is_online(&node.id).await {
             ctx.log("Agent 已上线").await;
-            return Ok(());
+            return Ok(node.id);
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
@@ -229,23 +182,22 @@ async fn start_agent_install(st: &AppState, id: &str, iid: &str, region: &Option
     let acc = find_account(st, id).await?;
     let c = client_in(st, id, region).await?;
     let inst = instance(&c, iid).await?;
-    let ip = inst.public_ip.clone().unwrap_or_default();
-    ensure!(crate::agent::hub().online_by_ip(&ip).await.is_none(), "这台机器的 Agent 已经在线了");
-    let key = login_key(&st.config.read().await.ssh_keys, &inst, &r.login)?;
-    let ssh = ssh_for(&ip, key, &r.login).ok_or_else(|| anyhow!("面板没有这台机器的私钥：请选一个密钥或粘贴登录用的私钥"))?;
-    keep_pasted(st, &r.login, &inst).await?;
-    let node = crate::agent::ensure_node(st, &inst.display_name, &acc.id, Some(&ip)).await?;
+    let m = Machine::of(id, &inst);
+    ensure!(crate::agent::hub().online_for(&m.instance_id, &m.ip).await.is_none(), "这台机器的 Agent 已经在线了");
+    let cands = logins::candidates(&*st.config.read().await, &inst, &r.login)?;
+    ensure!(!cands.is_empty(), "密钥库里没有可用的私钥：请粘贴或上传这台机器的私钥，或者复制安装命令到机器上执行");
     let notify = st.config.read().await.notify.clone();
-    let params = json!({ "instance_id": iid.to_string(), "instance_name": inst.display_name, "ip": ip });
-    let view = st
-        .tasks
-        .start_job("AGENT_INSTALL", format!("安装 Agent · {}", inst.display_name), &acc, c.region.clone(), params, notify, move |ctx| async move {
-            ctx.log(format!("SSH 登录 {}…", ip)).await;
-            install_agent_over_ssh(&ctx, &ssh, &server, &node).await?;
-            Ok(json!({ "agent_id": node.id }))
+    let params = json!({ "instance_id": m.instance_id, "instance_name": m.name, "ip": m.ip });
+    let st2 = st.clone();
+    st.tasks
+        .start_job("AGENT_INSTALL", format!("安装 Agent · {}", m.name), &acc, c.region.clone(), params, notify, move |ctx| async move {
+            ctx.log(format!("SSH 登录 {}…", m.ip)).await;
+            let (ssh, l) = logins::connect(&st2, &m, cands).await?;
+            ctx.log(format!("登录成功（用户 {}），这把密钥已绑定到这台机器", l.user)).await;
+            let agent = install_agent(&ctx, &st2, &ssh, &server, &m).await?;
+            Ok(json!({ "agent_id": agent }))
         })
-        .await?;
-    Ok(view)
+        .await
 }
 
 // ------------------------------------------------------------ reinstall (DD)
@@ -363,27 +315,23 @@ async fn start_reinstall(st: &AppState, id: &str, iid: &str, region: &Option<Str
     let c = client_in(st, id, region).await?;
     let inst = instance(&c, iid).await?;
     ensure!(r.confirm.trim() == inst.display_name, "请输入实例名称「{}」确认重装", inst.display_name);
-    let install_agent = r.install_agent && target.agent();
-    let server = if install_agent { Some(crate::agent::public_server_url(r.server_url.as_deref())?) } else { None };
+    let with_agent = r.install_agent && target.agent();
+    let server = if with_agent { Some(crate::agent::public_server_url(r.server_url.as_deref())?) } else { None };
     let ip = inst.public_ip.clone().unwrap_or_default();
     let port = r.ssh_port.filter(|p| *p > 0).unwrap_or(if windows { 3389 } else { 22 });
 
     // How to reach the current system: its agent, or SSH.
-    let login = ssh_for(&ip, login_key(&st.config.read().await.ssh_keys, &inst, &r.login)?, &r.login);
+    let m = Machine::of(id, &inst);
+    let cands = logins::candidates(&*st.config.read().await, &inst, &r.login)?;
     ensure!(
-        login.is_some() || crate::agent::hub().online_by_ip(&ip).await.is_some(),
-        "这台机器没有在线的 Agent，面板也没有它的私钥：请先安装 Agent，或粘贴登录用的私钥"
+        !cands.is_empty() || crate::agent::hub().exec_agent_for(&m.instance_id, &m.ip).await.is_some(),
+        "这台机器没有能执行命令的 Agent，密钥库里也没有可用的私钥：请粘贴或上传它的私钥，或先装 Agent"
     );
-    keep_pasted(st, &r.login, &inst).await?;
     let key = if windows { None } else { Some(target_key(st, r.new_key_id.as_deref(), &inst.display_name).await?) };
     let script = reinstall_script(&target.args(key.as_ref().map(|k| k.0.public_key.as_str()).unwrap_or(""), port)?);
     let secret = match &target {
         Target::Windows { password, .. } => Some(password.clone()),
         _ => None,
-    };
-    let node = match &server {
-        Some(_) => Some(crate::agent::ensure_node(st, &inst.display_name, &acc.id, Some(&ip)).await?),
-        None => None,
     };
     let label = target.label();
     let notify = st.config.read().await.notify.clone();
@@ -393,6 +341,7 @@ async fn start_reinstall(st: &AppState, id: &str, iid: &str, region: &Option<Str
         params["key_name"] = json!(k.name);
         params["key_generated"] = json!(generated);
     }
+    let st2 = st.clone();
     let view = st
         .tasks
         .start_job("REINSTALL", format!("重装 {} · {}", label, inst.display_name), &acc, c.region.clone(), params, notify, move |ctx| async move {
@@ -407,10 +356,12 @@ async fn start_reinstall(st: &AppState, id: &str, iid: &str, region: &Option<Str
                 _ => String::new(),
             })
             .await;
+            let via = logins::reach(&ctx, &st2, &m, cands).await?;
             let started = std::time::Instant::now();
             let mut old_boot = None;
-            match remote::run_on_instance(&ip, login.as_ref(), &script, Duration::from_secs(900)).await {
-                Ok((via, out)) => {
+            match remote::run_via(&via, &script, Duration::from_secs(900)).await {
+                Ok(out) => {
+                    let via = via.name();
                     ensure!(
                         out.code == 0 && out.text.contains("OCIPILOT_REINSTALL_READY"),
                         "重装脚本没有成功（{}，退出码 {}）：{}",
@@ -428,6 +379,8 @@ async fn start_reinstall(st: &AppState, id: &str, iid: &str, region: &Option<Str
                 Err(e) => bail!("{}", hide(&format!("{:#}", e))),
             }
 
+            // The old system is gone, and the login stored for it with it.
+            logins::forget(&st2, &m.instance_id).await?;
             if let Target::Dd { .. } = target {
                 ctx.log("镜像写入后用镜像自带的账号登录；镜像支持 cloud-init 时，所选密钥也可以登录。面板不再等待。").await;
                 return Ok(json!({ "ip": ip }));
@@ -465,8 +418,16 @@ async fn start_reinstall(st: &AppState, id: &str, iid: &str, region: &Option<Str
                 return Ok(json!({ "ip": ip, "rdp_port": port, "user": "Administrator" }));
             }
             ctx.log(format!("新系统已就绪：ssh -p {} root@{}", port, ip)).await;
-            if let (Some(server), Some(node), Some(ssh)) = (server, node, &ssh) {
-                install_agent_over_ssh(&ctx, ssh, &server, &node).await?;
+            if let Some((k, _)) = &key {
+                let mut cfg = st2.config.write().await;
+                logins::bind(
+                    &mut cfg,
+                    InstanceLogin { instance_id: m.instance_id.clone(), account_id: m.account_id.clone(), key_id: k.id.clone(), user: "root".into(), port, verified_at: chrono::Utc::now().to_rfc3339() },
+                );
+                save(&st2, &cfg).await?;
+            }
+            if let (Some(server), Some(ssh)) = (server, &ssh) {
+                install_agent(&ctx, &st2, ssh, &server, &m).await?;
             }
             Ok(json!({ "ip": ip, "ssh_port": port, "user": "root", "key_id": key.map(|k| k.0.id) }))
         })

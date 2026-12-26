@@ -46,7 +46,7 @@ export function MonitorTab({ inst }: { inst: FleetInstance }) {
   const perSec = (pts: [number, number][]) => pts.map(([t, v]) => [t, v / (d?.interval_sec || 60)] as [number, number])
   const agentEmpty = d && !d.cpu.length
   // The oci-pilot agent on this machine, if any: works without Oracle's monitoring plugin (e.g. after a DD reinstall).
-  const ag = useAsync(() => (inst.public_ip ? api2.agentMetrics(inst.public_ip, range) : Promise.resolve(null)), [inst.public_ip, range])
+  const ag = useAsync(() => api2.agentMetrics(inst.id, inst.public_ip ?? '', range), [inst.id, inst.public_ip, range])
   useInterval(() => ag.reload(true), 15000)
   const own = ag.data?.agent && Array.isArray(ag.data.cpu) ? ag.data : null
   const [picked, setPicked] = useState<'cloud' | 'agent' | null>(null)
