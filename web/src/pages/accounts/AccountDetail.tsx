@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Activity, AlertTriangle, ArrowLeft, CheckCircle2, ChevronDown, Crosshair, Gauge, HardDrive, KeyRound, Pencil, RefreshCw, Rocket, ScrollText, Server, Shield, Trash2, Users } from 'lucide-react'
+import { Activity, AlertTriangle, ArrowLeft, CheckCircle2, ChevronDown, Crosshair, Gauge, Globe, HardDrive, KeyRound, Pencil, RefreshCw, Rocket, ScrollText, Server, Shield, Trash2, Users } from 'lucide-react'
 import { api, ApiKeyInfo, HealthReport } from '../../api'
 import { useCrumb } from '../../app/Shell'
 import { useApp } from '../../app/store'
@@ -12,6 +12,7 @@ import { ConfirmDialog } from '../../ui/overlay'
 import { useToast } from '../../ui/toast'
 import { CreateGrabDrawer } from '../grabber/CreateGrabDrawer'
 import { EditAccountDrawer } from './EditAccountDrawer'
+import { ExitCell, ExitDialog } from './ExitDialog'
 
 type Tab = 'overview' | 'config' | 'keys' | 'health'
 
@@ -21,6 +22,7 @@ export function AccountDetail({ accountId }: { accountId: string }) {
   const acc = app.accounts.find((a) => a.id === accountId)
   const [tab, setTab] = useState<Tab>('overview')
   const [grab, setGrab] = useState(false)
+  const [exit, setExit] = useState(false)
   const [editing, setEditing] = useState(false)
   const rekey = useRoute().query.get('edit') === 'key'
   const [remove, setRemove] = useState(false)
@@ -128,11 +130,6 @@ export function AccountDetail({ accountId }: { accountId: string }) {
                   注册于 {acc.created_at.slice(0, 10)}（{Math.max(0, Math.floor((Date.now() - Date.parse(acc.created_at)) / 86_400_000))} 天）
                 </span>
               )}
-              {acc.use_agent_proxy && acc.agent_online_ip ? (
-                <Badge tone="good">经 Agent {acc.agent_online_ip}</Badge>
-              ) : acc.proxy ? (
-                <Badge>代理</Badge>
-              ) : null}
               {inScope && <Badge tone="info">当前范围</Badge>}
             </div>
           </div>
@@ -154,7 +151,8 @@ export function AccountDetail({ accountId }: { accountId: string }) {
             width={220}
             items={[
               { label: inScope ? '已是当前范围' : '设为当前账号范围', icon: Crosshair, disabled: inScope, onSelect: () => app.setScope(accountId) },
-              { label: '编辑（代理、公钥…）', icon: Pencil, onSelect: () => setEditing(true) },
+              { label: '编辑', icon: Pencil, onSelect: () => setEditing(true) },
+              { label: '设置出口', icon: Globe, onSelect: () => setExit(true) },
               { label: '服务限额', icon: Gauge, onSelect: () => navigate(`/governance/limits?acc=${encodeURIComponent(accountId)}`) },
               { label: '审计日志', icon: ScrollText, onSelect: () => navigate(`/governance/audit?acc=${encodeURIComponent(accountId)}`) },
               { label: '探活', icon: Activity, onSelect: probe },
@@ -314,18 +312,8 @@ export function AccountDetail({ accountId }: { accountId: string }) {
               },
               { k: '主区域', v: acc.home_region || acc.region },
               { k: '已订阅区域', v: (acc.subscribed_regions?.length ? acc.subscribed_regions : [acc.region]).join('、') },
-              { k: '出口代理', v: acc.proxy ? <span className="mono">{acc.proxy}</span> : '直连' },
-              {
-                k: '当前出口',
-                v: acc.egress ? (
-                  <span title={fmtTime(acc.egress.at)}>
-                    {acc.egress.via === 'agent' ? `Agent${acc.agent_online_ip ? ` ${acc.agent_online_ip}` : ''}` : acc.egress.via === 'proxy' ? '代理' : '面板直连'}
-                    {acc.egress.note && <span className="text-warn">（Agent 没走通，已改用{acc.egress.via === 'proxy' ? '代理' : '直连'}：{acc.egress.note}）</span>}
-                  </span>
-                ) : (
-                  '还没有请求'
-                ),
-              },
+              { k: '出口', v: <ExitCell account={acc} onEdit={() => setExit(true)} /> },
+              ...(acc.egress?.note ? [{ k: '最近一次请求', v: <span className="text-warn">机器没走通，改用{acc.egress.via === 'proxy' ? '代理' : '直连'}：{acc.egress.note}</span> }] : []),
               ...(acc.note ? [{ k: '备注', v: acc.note }] : []),
               { k: '用户 OCID', v: <Copyable value={acc.user} label="用户 OCID" truncate={36} /> },
               { k: '租户 OCID', v: <Copyable value={acc.tenancy} label="租户 OCID" truncate={36} /> },
@@ -472,6 +460,7 @@ export function AccountDetail({ accountId }: { accountId: string }) {
         </div>
       )}
 
+      <ExitDialog account={exit ? acc : null} onClose={() => setExit(false)} />
       <EditAccountDrawer account={editing || rekey ? acc : null} rekey={rekey} onClose={() => (setEditing(false), rekey && setQuery({ edit: null }))} />
       <CreateGrabDrawer open={grab} initialIds={[accountId]} onClose={() => setGrab(false)} onCreated={() => navigate('/compute/grabber')} />
       <ConfirmDialog

@@ -44,6 +44,10 @@ pub struct AccountConfig {
     /// instance, i.e. its own IP). true = never do that for this account.
     #[serde(default)]
     pub agent_proxy_off: bool,
+    /// The machine whose Agent carries this account's API calls: an instance OCID, or the id of a
+    /// node on another server. None = any online one of this account.
+    #[serde(default)]
+    pub exit_via: Option<String>,
 }
 
 impl AccountConfig {
@@ -111,7 +115,10 @@ impl AccountConfig {
             created_at: self.created_at.clone(),
             trial_days_left: self.trial_days_left(),
             use_agent_proxy: !self.agent_proxy_off,
+            exit_via: self.exit_via.clone(),
             agent_online_ip: None,
+            exit_name: None,
+            exit_fallback: false,
             egress: None,
         }
     }
@@ -141,6 +148,14 @@ pub struct AccountSummary {
     pub use_agent_proxy: bool,
     #[serde(default)]
     pub agent_online_ip: Option<String>,
+    /// The machine chosen by hand, if any.
+    #[serde(default)]
+    pub exit_via: Option<String>,
+    /// The machine in use right now; `exit_fallback`: another one than the chosen, which is offline.
+    #[serde(default)]
+    pub exit_name: Option<String>,
+    #[serde(default)]
+    pub exit_fallback: bool,
     /// How its latest API request left (filled in by the API layer).
     pub egress: Option<crate::oci::Egress>,
 }
@@ -676,5 +691,6 @@ pub fn parse_oci_ini(
         group: None,
         created_at: None,
         agent_proxy_off: false,
+        exit_via: None,
     })
 }

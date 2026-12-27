@@ -20,6 +20,11 @@ export interface AccountSummary {
   trial_days_left?: number | null
   use_agent_proxy?: boolean
   agent_online_ip?: string | null
+  /** machine chosen as the exit (instance OCID or node id); empty = any online one */
+  exit_via?: string | null
+  /** machine in use now; fallback = not the chosen one, which is offline */
+  exit_name?: string | null
+  exit_fallback?: boolean
   /** How the latest API request left the panel; note = why the agent was skipped. */
   egress?: { via: 'agent' | 'proxy' | 'direct'; at: string; note?: string } | null
 }
@@ -633,7 +638,7 @@ export const api = {
   quickImportCancel: (token: string) => req<{ ok: boolean }>(`/accounts/quick-import/${token}`, { method: 'DELETE' }),
   batchAddAccounts: (items: { name?: string; ini_config: string; private_key_pem: string; default_ssh_pub_key?: string; proxy?: string }[]) =>
     req<{ added: AccountSummary[]; failed: { index: number; name: string; error: string }[] }>('/accounts/batch', post({ items })),
-  updateAccount: (id: string, patch: { name?: string; default_ssh_pub_key?: string; proxy?: string; compartment_id?: string; note?: string; group?: string; use_agent_proxy?: boolean; ini_config?: string; private_key_pem?: string }) =>
+  updateAccount: (id: string, patch: { name?: string; default_ssh_pub_key?: string; proxy?: string; compartment_id?: string; note?: string; group?: string; use_agent_proxy?: boolean; exit_via?: string; proxy_from_pool?: boolean; ini_config?: string; private_key_pem?: string }) =>
     req<{ account: AccountSummary; health?: HealthReport | null; rekeyed?: boolean; resumed_jobs?: number }>(`/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
   syncAccount: (id: string) => req<AccountSummary>(`/accounts/${id}/sync`, post()),
   deleteAccount: (id: string) => req(`/accounts/${id}`, { method: 'DELETE' }),

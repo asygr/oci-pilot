@@ -243,12 +243,16 @@ async fn list_accounts(State(state): State<AppState>) -> ApiResult<Vec<AccountSu
         }
         let _ = save(&state, &cfg).await;
     }
-    let mut out: Vec<AccountSummary> = {
+    let (mut out, nodes): (Vec<AccountSummary>, HashMap<String, String>) = {
         let cfg = state.config.read().await;
-        cfg.accounts.iter().map(AccountConfig::redacted).collect()
+        (cfg.accounts.iter().map(AccountConfig::redacted).collect(), cfg.agents.iter().map(|a| (a.id.clone(), a.name.clone())).collect())
     };
     for a in &mut out {
-        a.agent_online_ip = crate::agent::hub().online_ip_for_account(&a.id).await;
+        if let Some((id, ip, chosen)) = crate::agent::hub().exit_for(&a.id, a.exit_via.as_deref()).await {
+            a.exit_name = nodes.get(&id).cloned();
+            a.agent_online_ip = Some(ip);
+            a.exit_fallback = !chosen;
+        }
         a.egress = crate::oci::last_egress(&a.id);
     }
     Ok(Json(out))
@@ -396,12 +400,17 @@ struct UpdateAccountReq {
     /// "" removes the account from its group
     group: Option<String>,
     use_agent_proxy: Option<bool>,
+    /// Instance OCID or node id that carries the API calls; "" = any online one.
+    exit_via: Option<String>,
+    /// Give it the least used entry of the proxy pool.
+    #[serde(default)]
+    proxy_from_pool: bool,
     /// A new API key for this account: the config snippet Oracle shows, and the private key.
     ini_config: Option<String>,
     private_key_pem: Option<String>,
 }
 
-async fn update_account(State(state): State<AppState>, Path(id): Path<String>, Json(req): Json<UpdateAccountReq>) -> ApiResult<Value> {
+async fn update_account(State(state): State<AppState>, Path(id): Path<String>, Json(mut req): Json<UpdateAccountReq>) -> ApiResult<Value> {
     let mut acc = find_account(&state, &id).await?;
     if let Some(n) = req.name.filter(|n| !n.trim().is_empty()) {
         acc.name = n.trim().to_string();
@@ -421,6 +430,13 @@ async fn update_account(State(state): State<AppState>, Path(id): Path<String>, J
     }
     if let Some(on) = req.use_agent_proxy {
         acc.agent_proxy_off = !on;
+    }
+    if let Some(m) = req.exit_via {
+        acc.exit_via = Some(m.trim().to_string()).filter(|s| !s.is_empty());
+    }
+    if req.proxy_from_pool {
+        let p = crate::proxypool::pick(&*state.config.read().await);
+        req.proxy = Some(p.ok_or_else(|| anyhow::anyhow!("代理池还是空的，请先添加代理"))?);
     }
     let mut health = None;
     if let Some(p) = req.proxy

@@ -107,6 +107,21 @@ export function IpHuntPage({ route }: { route: Route }) {
       .catch((e) => toast(errMsg(e), { isErr: true }))
   }
   const canRetry = (t: TaskView) => (t.kind === 'ONBOARD' || (t.kind === 'REIMAGE' && Boolean(t.result?.new_volume_id))) && (t.status === 'FAILED' || t.status === 'STOPPED')
+  /** Same instance and ranges, for as many tries again. */
+  const huntAgain = (t: TaskView) =>
+    api
+      .startIpHunt({
+        account_id: t.account_id,
+        region: t.region,
+        instance_id: t.params.instance_id,
+        instance_name: t.params.instance_name,
+        cidrs: t.params.cidrs ?? [],
+        max_attempts: t.params.max_attempts ?? 30,
+        interval_sec: t.params.interval_sec ?? 30,
+      })
+      .then((n) => (toast('已接着刷，目标网段不变'), setView(n.id), reload(true)))
+      .catch((e) => toast(errMsg(e), { isErr: true }))
+  const canHunt = (t: TaskView) => t.kind === 'IP_HUNT' && (t.status === 'FAILED' || t.status === 'STOPPED')
   const current = rows.find((t) => t.id === view) ?? null
 
   const stop = (t: TaskView) =>
@@ -203,7 +218,12 @@ export function IpHuntPage({ route }: { route: Route }) {
             <button className="btn" onClick={() => reload()} disabled={loading}>
               <RefreshCw className={loading ? 'animate-spin' : ''} /> 刷新
             </button>
-            {newButton(true)}
+            {newButton(kind !== 'IP_HUNT')}
+            {kind === 'IP_HUNT' && (
+              <button className="btn btn-primary" onClick={() => setCreate(true)}>
+                <Crosshair /> 新建刷 IP
+              </button>
+            )}
           </>
         }
       />
@@ -229,6 +249,7 @@ export function IpHuntPage({ route }: { route: Route }) {
           rowMenu={(t) => [
             ...(openRescue(data ?? [], t) ? [{ label: '结束救援（装回引导卷并开机）', icon: Undo2, onSelect: () => exitRescue(t) }] : []),
             ...(canRetry(t) ? [{ label: '重新接入', icon: RefreshCw, onSelect: () => again(t) }] : []),
+            ...(canHunt(t) ? [{ label: '接着刷', icon: Crosshair, onSelect: () => huntAgain(t) }] : []),
             { label: '复制最新 IP', icon: Copy, disabled: !t.result?.ip, onSelect: () => copyText(t.result?.ip ?? '').then(() => toast('已复制')) },
             { label: '停止', icon: Square, disabled: t.status !== 'RUNNING', onSelect: () => stop(t) },
             'sep',
@@ -274,6 +295,10 @@ export function IpHuntPage({ route }: { route: Route }) {
           ) : current && canRetry(current) ? (
             <button className="btn btn-primary" onClick={() => again(current)}>
               <RefreshCw /> 重新接入
+            </button>
+          ) : current && canHunt(current) ? (
+            <button className="btn btn-primary" onClick={() => huntAgain(current)}>
+              <Crosshair /> 接着刷
             </button>
           ) : undefined
         }

@@ -267,7 +267,7 @@ impl OciClient {
                 None
             };
             if let Some(proxied) = crate::agent::hub()
-                .proxy_for_account(&self.account.id, method.as_str(), &url, hdrs, body_str)
+                .proxy_for_account(&self.account.id, self.account.exit_via.as_deref(), method.as_str(), &url, hdrs, body_str)
                 .await
             {
                 match proxied {

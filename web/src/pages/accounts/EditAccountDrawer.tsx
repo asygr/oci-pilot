@@ -17,8 +17,6 @@ export function EditAccountDrawer({ account, rekey = false, onClose }: { account
   const [note, setNote] = useState('')
   const [ssh, setSsh] = useState('')
   const sshKeys = useSshKeys(Boolean(account))
-  const [proxy, setProxy] = useState('')
-  const [useAgentProxy, setUseAgentProxy] = useState(false)
   const [compartment, setCompartment] = useState('')
   const [keyOpen, setKeyOpen] = useState(false)
   const [ini, setIni] = useState('')
@@ -30,8 +28,6 @@ export function EditAccountDrawer({ account, rekey = false, onClose }: { account
     setName(account.name)
     setNote(account.note ?? '')
     setSsh(account.default_ssh_pub_key ?? '')
-    setProxy(account.proxy ?? '')
-    setUseAgentProxy(Boolean(account.use_agent_proxy))
     setCompartment(account.compartment_id ?? '')
     setKeyOpen(rekey)
     setIni('')
@@ -40,8 +36,6 @@ export function EditAccountDrawer({ account, rekey = false, onClose }: { account
 
   const save = async () => {
     if (!account) return
-    const p = proxy.trim()
-    if (p && !/^(https?|socks5h?):\/\/[^\s]+$/i.test(p)) return toast('代理格式：http://、https://、socks5:// 或 socks5h:// 开头', { isErr: true })
     const newKey = keyOpen && (ini.trim() || pem.trim())
     if (newKey && !(iniOk && isPem(pem))) return toast('更换密钥需要完整的配置文件和私钥', { isErr: true })
     setBusy(true)
@@ -51,14 +45,11 @@ export function EditAccountDrawer({ account, rekey = false, onClose }: { account
         note,
         default_ssh_pub_key: ssh.trim(),
         compartment_id: compartment,
-        // Unchanged redacted value is kept server-side.
-        proxy: p === (account.proxy ?? '') ? undefined : p,
-        use_agent_proxy: useAgentProxy,
         ...(newKey ? { ini_config: ini, private_key_pem: pem } : {}),
       })
       if (res.health) app.mergeHealth([res.health])
       if (res.rekeyed) toast(`密钥已更换，连接正常${res.resumed_jobs ? `，${res.resumed_jobs} 个因密钥失效停下的抢机任务已继续` : ''}`)
-      else toast(res.health && p ? `已保存，通过代理连接 OCI 正常（${res.health.latency_ms}ms）` : '已保存')
+      else toast('已保存')
       app.reloadAccounts()
       onClose()
     } catch (e) {
@@ -98,19 +89,6 @@ export function EditAccountDrawer({ account, rekey = false, onClose }: { account
             <input className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder="例如：买于 2026-10，用于建站" />
           </Field>
         </div>
-        <Field
-          label="出口代理"
-          hint="支持 http / https / socks5 / socks5h，保存前会先测试一次"
-        >
-          <input className="input mono" value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder="socks5h://user:pass@1.2.3.4:1080" />
-          <label className="mt-2 flex cursor-pointer items-start gap-2 text-[13px]">
-            <input type="checkbox" className="mt-0.5" checked={useAgentProxy} onChange={(e) => setUseAgentProxy(e.target.checked)} />
-            <span>
-              有在线的 Agent 节点时，经节点发出
-              <span className="block text-[12px] text-ink-3">节点离线时用上面的代理</span>
-            </span>
-          </label>
-        </Field>
         <Field label="默认 SSH 密钥" hint="这个账号创建实例和抢机时使用，优先于项目默认">
           <AccountKeySelect value={ssh} onChange={setSsh} keys={sshKeys.data ?? []} />
         </Field>

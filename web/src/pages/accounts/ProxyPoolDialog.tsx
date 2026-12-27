@@ -6,12 +6,12 @@ import { ConfirmDialog } from '../../ui/overlay'
 import { useToast } from '../../ui/toast'
 
 /** Edit the proxy pool: proxies entered once and handed out to accounts automatically. */
-export function ProxyPoolDialog({ open, onClose, onSaved }: { open: boolean; onClose: () => void; onSaved?: (p: ProxyPool) => void }) {
+export function ProxyPoolDialog({ open, onClose, onSaved, assignDefault = true }: { open: boolean; assignDefault?: boolean; onClose: () => void; onSaved?: (p: ProxyPool) => void }) {
   const app = useApp()
   const toast = useToast()
   const [pool, setPool] = useState<ProxyPool | null>(null)
   const [text, setText] = useState('')
-  const [assign, setAssign] = useState(true)
+  const [assign, setAssign] = useState(assignDefault)
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
@@ -20,7 +20,7 @@ export function ProxyPoolDialog({ open, onClose, onSaved }: { open: boolean; onC
       .getProxyPool()
       .then((p) => {
         setPool(p)
-        setText(p.items.map((i) => i.proxy).join('\n'))
+        setText((p.items ?? []).map((i) => i.proxy).join('\n'))
       })
       .catch((e) => toast(errMsg(e), { isErr: true }))
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -42,7 +42,7 @@ export function ProxyPoolDialog({ open, onClose, onSaved }: { open: boolean; onC
     }
   }
 
-  const used = new Map(pool?.items.map((i) => [i.proxy, i.accounts]) ?? [])
+  const used = new Map(pool?.items?.map((i) => [i.proxy, i.accounts]) ?? [])
   const without = pool?.accounts_without_proxy ?? 0
 
   return (
@@ -63,7 +63,7 @@ export function ProxyPoolDialog({ open, onClose, onSaved }: { open: boolean; onC
         placeholder={'socks5h://user:pass@1.2.3.4:1080\nhttp://5.6.7.8:3128'}
         className="textarea mono"
       />
-      {pool && pool.items.length > 0 && (
+      {pool && pool.items?.length > 0 && (
         <ul className="mt-2 space-y-0.5 text-[12px] text-ink-3">
           {text
             .split(/\r?\n/)

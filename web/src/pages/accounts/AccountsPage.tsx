@@ -5,6 +5,7 @@ import { useApp } from '../../app/store'
 import { fmtAgo, fmtTime, STATE_LABEL, stateTone } from '../../lib/format'
 import { downloadFile, errMsg, useNow } from '../../lib/hooks'
 import { href, navigate, Route, setQuery } from '../../lib/router'
+import { ExitCell, ExitDialog, exitOf } from './ExitDialog'
 import { ProxyPoolDialog } from './ProxyPoolDialog'
 import { Badge, Bar, BulkBar, Copyable, EmptyState, FilterGroup, FilterPanel, PageHeader, SearchInput, StateBadge } from '../../ui/bits'
 import { Column, DataTable } from '../../ui/DataTable'
@@ -58,6 +59,7 @@ export function AccountsPage({ route }: { route: Route }) {
   const [proxyInput, setProxyInput] = useState('')
   const [remove, setRemove] = useState<AccountSummary | null>(null)
   const [edit, setEdit] = useState<AccountSummary | null>(null)
+  const [exit, setExit] = useState<AccountSummary | null>(null)
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
@@ -229,7 +231,8 @@ export function AccountsPage({ route }: { route: Route }) {
   const menu = ({ account: a }: Row): MenuItem[] => [
     { label: '查看详情', icon: ExternalLink, onSelect: () => navigate(`/identity/accounts/${encodeURIComponent(a.id)}`) },
     { label: '查看实例', icon: Server, onSelect: () => viewInstances(a.id) },
-    { label: '编辑（代理、公钥…）', icon: Pencil, onSelect: () => setEdit(a) },
+    { label: '编辑', icon: Pencil, onSelect: () => setEdit(a) },
+    { label: '设置出口', icon: Globe, onSelect: () => setExit(a) },
     'sep',
     { label: '创建抢机任务', icon: Rocket, onSelect: () => setGrabIds([a.id]) },
     { label: '放通全部端口', icon: Shield, onSelect: () => setOpenPorts([a.id]) },
@@ -247,10 +250,10 @@ export function AccountsPage({ route }: { route: Route }) {
       sortValue: (r) => r.account.tenancy_name || r.account.name,
       cell: ({ account: a }) => (
         <div className="min-w-0">
-          <a className="link block max-w-[155px] truncate" title={a.tenancy_name || a.name} href={href(`/identity/accounts/${encodeURIComponent(a.id)}`)}>
+          <a className="link block max-w-[148px] truncate" title={a.tenancy_name || a.name} href={href(`/identity/accounts/${encodeURIComponent(a.id)}`)}>
             {a.tenancy_name || a.name}
           </a>
-          <span className="block max-w-[155px] truncate text-[11px] text-ink-3" title={a.user_email || a.name}>{a.user_email || a.name}</span>
+          <span className="block max-w-[148px] truncate text-[11px] text-ink-3" title={a.user_email || a.name}>{a.user_email || a.name}</span>
         </div>
       ),
     },
@@ -271,11 +274,6 @@ export function AccountsPage({ route }: { route: Route }) {
           ) : (
             <Badge>未知</Badge>
           )}
-          {a.use_agent_proxy && a.agent_online_ip ? (
-            <span title={`API 请求经 Agent 节点 ${a.agent_online_ip} 发出`}><Badge tone="good">Agent</Badge></span>
-          ) : a.proxy ? (
-            <span title={a.proxy}><Badge>代理</Badge></span>
-          ) : null}
         </span>
       ),
     },
@@ -293,11 +291,17 @@ export function AccountsPage({ route }: { route: Route }) {
         ),
     },
     {
+      id: 'exit',
+      header: '出口',
+      sortValue: (r) => exitOf(r.account).via + exitOf(r.account).text,
+      cell: ({ account: a }) => <ExitCell account={a} onEdit={() => setExit(a)} />,
+    },
+    {
       id: 'region',
       header: '区域',
       sortValue: (r) => r.account.region,
       cell: ({ account: a }) => (
-        <span className="block max-w-[115px] truncate text-[12px] text-ink-2" title={a.subscribed_regions?.join('\n') || a.home_region || a.region}>
+        <span className="block max-w-[100px] truncate text-[12px] text-ink-2" title={a.subscribed_regions?.join('\n') || a.home_region || a.region}>
           {a.home_region || a.region}
           {(a.subscribed_regions?.length ?? 0) > 1 && <span className="ml-0.5 text-[11px] text-ink-3">+{a.subscribed_regions.length - 1}</span>}
         </span>
@@ -340,7 +344,7 @@ export function AccountsPage({ route }: { route: Route }) {
         if (!audit) return <span className="text-ink-3">—</span>
         const pct = Math.min(1, audit.boot_volume_gb_used / audit.boot_volume_gb_limit)
         return (
-          <div className="w-[88px]">
+          <div className="w-[80px]">
             <div className="flex justify-between text-[12px]">
               <span>{audit.boot_volume_gb_used} GB</span>
               {audit.orphaned_volumes_count > 0 && <span className="text-warn">孤立 {audit.orphaned_volumes_count}</span>}
@@ -352,6 +356,7 @@ export function AccountsPage({ route }: { route: Route }) {
     },
     {
       id: 'created',
+      hidden: true,
       header: '注册时间',
       sortValue: (r) => r.account.created_at ?? '',
       cell: ({ account: a }) => {
@@ -544,6 +549,7 @@ export function AccountsPage({ route }: { route: Route }) {
           app.reloadFleet(true)
         }}
       />
+      <ExitDialog account={exit} onClose={() => setExit(null)} />
       <EditAccountDrawer account={edit} onClose={() => setEdit(null)} />
       <CreateGrabDrawer open={Boolean(grabIds)} initialIds={grabIds ?? undefined} onClose={() => setGrabIds(null)} onCreated={() => navigate('/compute/grabber')} />
 

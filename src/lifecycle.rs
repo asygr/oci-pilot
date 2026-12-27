@@ -133,6 +133,10 @@ fn forget_in(cfg: &mut AppConfig, instance_id: &str, volume_id: Option<&str>, wh
         cfg.agents.retain(|a| !agents.contains(&a.id));
         notes.push("• Agent 节点".into());
     }
+    for a in cfg.accounts.iter_mut().filter(|a| a.exit_via.as_deref() == Some(instance_id)) {
+        a.exit_via = None;
+        notes.push(format!("• 账号 {} 的指定出口，已改回自动", a.label()));
+    }
     // The domain is worth keeping: it only needs another machine to point at.
     for r in cfg.automation.ddns_records.iter_mut().filter(|r| r.instance_id == instance_id && r.enabled) {
         r.enabled = false;

@@ -230,12 +230,12 @@ impl AgentHub {
         }
     }
 
-    /// Return the public IP (or "online") of an online agent bound to `account_id`, if any.
-    pub async fn online_ip_for_account(&self, account_id: &str) -> Option<String> {
+    /// The online machine that carries this account's API calls: (agent id, public IP, is the chosen one).
+    pub async fn exit_for(&self, account_id: &str, chosen: Option<&str>) -> Option<(String, String, bool)> {
         let map = self.live.read().await;
-        map.values()
-            .find(|a| a.account_id.as_deref() == Some(account_id) && a.last_seen.elapsed() <= ONLINE_WINDOW)
-            .map(|a| a.metrics.public_ip.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "在线".into()))
+        let (id, a) = pick_exit(&map, account_id, chosen)?;
+        let ip = a.metrics.public_ip.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "在线".into());
+        Some((id.clone(), ip, chosen.is_none_or(|c| a.is(id, c))))
     }
 
     /// Find an online agent bound to `account_id` and forward an HTTP request through it.
@@ -243,6 +243,7 @@ impl AgentHub {
     pub async fn proxy_for_account(
         &self,
         account_id: &str,
+        chosen: Option<&str>,
         method: &str,
         url: &str,
         headers: Vec<(String, String)>,
@@ -250,9 +251,7 @@ impl AgentHub {
     ) -> Option<Result<(u16, String, Option<String>)>> {
         let agent_id = {
             let map = self.live.read().await;
-            map.iter()
-                .find(|(_, a)| a.account_id.as_deref() == Some(account_id) && a.last_seen.elapsed() <= ONLINE_WINDOW)
-                .map(|(id, _)| id.clone())
+            pick_exit(&map, account_id, chosen).map(|(id, _)| id.clone())
         }?;
         let req_id = Uuid::new_v4().to_string();
         let task = AgentTask::HttpProxy {
@@ -579,7 +578,20 @@ pub async fn ensure_node(state: &AppState, name: &str, account_id: &str, instanc
     Ok(node)
 }
 
+/// The chosen machine if it is online, else another online one of the same account. Always the
+/// same one for the same set, so that an account does not keep changing its IP.
+fn pick_exit<'a>(map: &'a HashMap<String, LiveAgent>, account_id: &str, chosen: Option<&str>) -> Option<(&'a String, &'a LiveAgent)> {
+    map.iter()
+        .filter(|(_, a)| a.account_id.as_deref() == Some(account_id) && a.last_seen.elapsed() <= ONLINE_WINDOW)
+        .min_by_key(|(id, a)| (!chosen.is_some_and(|c| a.is(id, c)), id.as_str()))
+}
+
 impl LiveAgent {
+    /// Is it the machine meant by `exit_via` (an instance OCID or an agent id)?
+    fn is(&self, id: &str, chosen: &str) -> bool {
+        id == chosen || self.metrics.instance_id.as_deref() == Some(chosen)
+    }
+
     /// Is this the agent on that instance? The OCID it reports decides; the public IP is only
     /// used for agents that report none, since IPs move between machines.
     fn runs_on(&self, instance_id: &str, ip: &str) -> bool {
@@ -729,6 +741,9 @@ async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>) -> 
     {
         let mut cfg = state.config.write().await;
         cfg.agents.retain(|a| a.id != id);
+        for a in cfg.accounts.iter_mut().filter(|a| a.exit_via.as_deref() == Some(id.as_str())) {
+            a.exit_via = None;
+        }
         save(&state, &cfg).await?;
     }
     drop_node(&id).await;
@@ -1067,6 +1082,37 @@ fn read_net_bytes() -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chosen_machine_carries_the_account() {
+        let live = |acc: &str, inst: Option<&str>, online: bool| {
+            let (tx, rx) = mpsc::channel(1);
+            let old = Instant::now().checked_sub(ONLINE_WINDOW + Duration::from_secs(5)).unwrap();
+            LiveAgent {
+                account_id: Some(acc.into()),
+                last_seen: if online { Instant::now() } else { old },
+                last_seen_iso: String::new(),
+                metrics: AgentMetrics { instance_id: inst.map(String::from), ..Default::default() },
+                tx,
+                rx: Arc::new(Mutex::new(rx)),
+            }
+        };
+        let mut m = HashMap::from([
+            ("a1".to_string(), live("x", Some("ocid.1"), true)),
+            ("a2".to_string(), live("x", Some("ocid.2"), true)),
+            ("a3".to_string(), live("x", None, true)),
+            ("b1".to_string(), live("y", Some("ocid.9"), true)),
+        ]);
+        let pick = |m: &HashMap<String, LiveAgent>, c| pick_exit(m, "x", c).map(|(id, _)| id.clone());
+        assert_eq!(pick(&m, None).as_deref(), Some("a1")); // always the same one
+        assert_eq!(pick(&m, Some("ocid.2")).as_deref(), Some("a2"));
+        assert_eq!(pick(&m, Some("a3")).as_deref(), Some("a3"));
+        assert_eq!(pick(&m, Some("ocid.9")).as_deref(), Some("a1")); // never another account's
+        m.insert("a2".into(), live("x", Some("ocid.2"), false));
+        assert_eq!(pick(&m, Some("ocid.2")).as_deref(), Some("a1")); // offline: another of this account
+        m.clear();
+        assert_eq!(pick(&m, None), None);
+    }
 
     #[tokio::test]
     async fn results_only_from_the_agent_that_got_the_task() {
