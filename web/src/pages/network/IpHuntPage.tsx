@@ -319,7 +319,7 @@ export function IpHuntPage({ route }: { route: Route }) {
                     ? [
                         { k: '新系统', v: current.params.os },
                         { k: '登录', v: <span className="mono">ssh -p {current.params.ssh_port} root@{current.params.ip}</span> },
-                        { k: '密钥', v: `${current.params.key_name}${current.params.key_generated ? '（新生成，可在 安全与备份 › SSH 密钥 导出私钥）' : ''}` },
+                        { k: '密钥', v: `${current.params.key_name}${current.params.key_generated ? '（新生成，可在「SSH 密钥」页导出私钥）' : ''}` },
                       ]
                     : current.kind === 'AGENT_INSTALL'
                       ? [{ k: '公网 IP', v: <span className="mono">{current.params.ip}</span> }]

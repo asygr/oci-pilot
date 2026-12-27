@@ -319,7 +319,10 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
         .collect();
     let kind = client.account.effective_account_type();
     let free_only = kind.as_deref() == Some("FREE");
-    let (arm_c_limit, arm_m_limit) = arm_allowance(free_only, arm_c, arm_m);
+    let (arm_c_limit, arm_m_limit) = match kind.as_deref() {
+        Some("PAYG") => payg_arm_free().await,
+        _ => arm_allowance(free_only, arm_c, arm_m),
+    };
     let micro_limit = micro.map_or(2, |m| m as usize).min(2);
     let boot_limit = disk.map(|(used, left)| (used + left).round() as i64).filter(|g| *g > 0).unwrap_or(200);
     // Oracle counts data volumes too.
@@ -366,16 +369,61 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
 }
 
 /// Free ARM per month is 1,500 OCPU hours and 9,000 GB hours, which is 2C/12G around the clock.
-/// The service limit of an Always Free tenancy is that allowance. Trial and paid tenancies have a
-/// higher limit, of which only this much is free.
+/// The service limit of an Always Free tenancy is that allowance. A trial has a higher limit, but
+/// only this much survives its end. Pay as you go: see `payg_arm_free`.
 fn arm_allowance(free_only: bool, cores: Option<f64>, mem: Option<f64>) -> (f64, f64) {
     let (c, m) = (cores.unwrap_or(2.0), mem.unwrap_or(12.0));
     if free_only { (c, m) } else { (c.min(2.0), m.min(12.0)) }
 }
 
+/// Free ARM of a pay-as-you-go tenancy: the zero-priced tier of Oracle's public price list
+/// (3,000 OCPU hours and 18,000 GB hours, i.e. 4C/24G). Asked once a day.
+async fn payg_arm_free() -> (f64, f64) {
+    static LAST: tokio::sync::Mutex<Option<(std::time::Instant, (f64, f64))>> = tokio::sync::Mutex::const_new(None);
+    let mut last = LAST.lock().await;
+    if let Some((_, v)) = last.filter(|(at, _)| at.elapsed().as_secs() < 24 * 3600) {
+        return v;
+    }
+    let (c, m) = tokio::join!(free_hours("B93297"), free_hours("B93298"));
+    let known = last.map_or((4.0, 24.0), |(_, v)| v);
+    let v = (c.map_or(known.0, always_on), m.map_or(known.1, always_on));
+    *last = Some((std::time::Instant::now(), v));
+    v
+}
+
+/// Hours per month -> units that can run all month (31 days).
+fn always_on(hours: f64) -> f64 {
+    (hours / 744.0).floor()
+}
+
+async fn free_hours(part: &str) -> Option<f64> {
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).build().ok()?;
+    let url = format!("https://apexapps.oracle.com/pls/apex/cetools/api/v1/products/?partNumber={part}&currencyCode=USD");
+    zero_tier(&http.get(url).send().await.ok()?.json().await.ok()?)
+}
+
+fn zero_tier(v: &Value) -> Option<f64> {
+    let prices = v.pointer("/items/0/currencyCodeLocalizations/0/prices")?.as_array()?;
+    prices.iter().find(|p| p["value"].as_f64() == Some(0.0))?["rangeMax"].as_f64()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::arm_allowance;
+    use super::{always_on, arm_allowance, zero_tier};
+
+    #[test]
+    fn payg_allowance_is_the_free_tier_of_the_price_list() {
+        let list = |max: i64| serde_json::json!({ "items": [{ "currencyCodeLocalizations": [{ "prices": [{ "value": 0, "rangeMin": 0, "rangeMax": max }, { "value": 0.01, "rangeMin": max, "rangeMax": 999999999999999i64 }] }] }] });
+        assert_eq!(zero_tier(&list(3000)).map(always_on), Some(4.0));
+        assert_eq!(zero_tier(&list(18000)).map(always_on), Some(24.0));
+        assert_eq!(zero_tier(&serde_json::json!({ "items": [] })), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "asks Oracle's public price list"]
+    async fn payg_allowance_live() {
+        assert_eq!((super::free_hours("B93297").await, super::free_hours("B93298").await), (Some(3000.0), Some(18000.0)));
+    }
 
     #[test]
     fn only_a_free_tenancy_takes_its_limit_as_the_allowance() {

@@ -6,6 +6,7 @@ import {
   Database,
   Globe2,
   Image,
+  KeyRound,
   ListChecks,
   Package,
   ShieldHalf,
@@ -66,6 +67,7 @@ export const NAV: { group: string | null; items: NavItem[] }[] = [
     items: [
       { label: '实例', lite: true, path: '/compute/instances', icon: Server, desc: '跨账号、跨区域实例列表，创建、电源、换 IP、重装' },
       { label: '抢机任务', lite: true, path: '/compute/grabber', icon: Rocket, desc: '多可用域轮询、规格降级、排队与限流退避' },
+      { label: 'SSH 密钥', lite: true, path: '/compute/ssh-keys', icon: KeyRound, desc: '上传、生成密钥，查看每台服务器用哪把密钥登录' },
       { label: '节点控制', path: '/compute/agents', icon: Terminal, desc: '服务器负载、远程命令、API 出口' },
       { label: '后台任务', path: '/compute/tasks', icon: ListChecks, desc: '接入新机器、重装、刷 IP、安装 Agent、救援模式等长时间运行的任务' },
       { label: '自定义镜像', path: '/storage/images', icon: Image, desc: '从实例制作镜像，用于创建或重装' },
@@ -97,7 +99,7 @@ export const NAV: { group: string | null; items: NavItem[] }[] = [
     group: '系统',
     items: [
       { label: '通知', lite: true, path: '/settings/notifications', icon: Bell, desc: 'Telegram、Bark、钉钉、飞书、企业微信等推送' },
-      { label: '安全与备份', lite: true, path: '/settings/security', icon: Lock, desc: 'SSH 密钥、两步验证、API 令牌、加密备份' },
+      { label: '安全与备份', lite: true, path: '/settings/security', icon: Lock, desc: '两步验证、API 令牌、加密备份' },
       { label: '系统设置', lite: true, path: '/settings/system', icon: Settings, desc: '定时巡检、实例保活、面板密码、版本更新、外观' },
     ],
   },
