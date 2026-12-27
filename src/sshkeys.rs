@@ -184,7 +184,18 @@ fn pick(cfg: &AppConfig, account: &AccountConfig, choice: &Choice) -> Result<Opt
     if let Some(p) = text(&account.default_ssh_pub_key) {
         return Ok(Some(raw(p, "账号默认公钥")));
     }
-    Ok(cfg.default_ssh_key_id.as_ref().and_then(|id| cfg.ssh_keys.iter().find(|k| &k.id == id)).map(from_library))
+    Ok(default_key(cfg).map(from_library))
+}
+
+/// The key for a machine nobody chose one for: the default that was set, else the one most machines
+/// are logged in to with. A new pair is only made when the library has none to log in with.
+pub fn default_key(cfg: &AppConfig) -> Option<&SshKey> {
+    if let Some(k) = cfg.default_ssh_key_id.as_ref().and_then(|id| cfg.ssh_keys.iter().find(|k| &k.id == id)) {
+        return Some(k);
+    }
+    let used = |k: &SshKey| cfg.instance_logins.iter().filter(|l| l.key_id == k.id).count();
+    // `rev`: of equals the oldest.
+    cfg.ssh_keys.iter().rev().filter(|k| !k.private_key.is_empty()).max_by_key(|k| used(k))
 }
 
 fn auto_name(hint: &str) -> String {
@@ -200,17 +211,9 @@ pub async fn resolve(state: &AppState, account: &AccountConfig, choice: &Choice,
     }
     let key = generate(&auto_name(name_hint))?;
     let out = Resolved { generated: true, ..from_library(&key) };
-    // One key for every machine from here on, instead of another file per machine.
-    let first = cfg.default_ssh_key_id.is_none();
-    if first {
-        cfg.default_ssh_key_id = Some(key.id.clone());
-    }
     cfg.ssh_keys.push(key);
     if let Err(e) = save(state, &cfg).await {
         cfg.ssh_keys.pop();
-        if first {
-            cfg.default_ssh_key_id = None;
-        }
         return Err(e.context("保存自动生成的 SSH 密钥失败，已取消创建"));
     }
     Ok(out)
@@ -220,7 +223,7 @@ pub async fn resolve(state: &AppState, account: &AccountConfig, choice: &Choice,
 pub async fn discard(state: &AppState, key: &Resolved) {
     let Some(id) = key.id.as_ref().filter(|_| key.generated) else { return };
     let mut cfg = state.config.write().await;
-    // The default stays: the next launch uses it.
+    // The user may have made it the default in the meantime.
     if cfg.default_ssh_key_id.as_ref() == Some(id) {
         return;
     }
@@ -307,7 +310,7 @@ fn view(cfg: &AppConfig, k: &SshKey) -> SshKeyView {
         fingerprint: parsed.as_ref().map(|p| p.fingerprint(HashAlg::Sha256).to_string()).unwrap_or_default(),
         algorithm: parsed.map(|p| p.algorithm().to_string()).unwrap_or_default(),
         has_private_key: !k.private_key.is_empty(),
-        is_default: cfg.default_ssh_key_id.as_ref() == Some(&k.id),
+        is_default: default_key(cfg).is_some_and(|d| d.id == k.id),
         source: k.source.clone(),
         created_at: k.created_at.clone(),
         account_ids: accounts_using(cfg, &body).map(|a| a.id.clone()).collect(),
@@ -499,8 +502,12 @@ mod tests {
         let (one, two, acc) = (generate("one").unwrap(), generate("two").unwrap(), generate("acc").unwrap());
         let mut cfg = AppConfig { ssh_keys: vec![one.clone(), two.clone()], ..Default::default() };
         let none = Choice::default();
-        // Nothing configured: a pair has to be generated.
-        assert!(pick(&cfg, &account(None), &none).unwrap().is_none());
+        // Nothing to log in with: a pair has to be generated.
+        assert!(pick(&AppConfig::default(), &account(None), &none).unwrap().is_none());
+        // No default set: a key that is there is used again, the one with the most machines first.
+        assert_eq!(pick(&cfg, &account(None), &none).unwrap().unwrap().id, Some(one.id.clone()));
+        cfg.instance_logins = vec![serde_json::from_value(serde_json::json!({ "instance_id": "i", "account_id": "a", "key_id": two.id, "user": "ubuntu", "port": 22, "verified_at": "" })).unwrap()];
+        assert_eq!(pick(&cfg, &account(None), &none).unwrap().unwrap().id, Some(two.id.clone()));
         cfg.default_ssh_key_id = Some(one.id.clone());
         assert_eq!(pick(&cfg, &account(None), &none).unwrap().unwrap().id, Some(one.id.clone()));
         // Account default beats the panel default.

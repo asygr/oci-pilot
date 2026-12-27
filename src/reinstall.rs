@@ -245,7 +245,7 @@ async fn target_key(st: &AppState, chosen: Option<&str>, name: &str) -> Result<(
         ensure!(!k.private_key.is_empty(), "密钥「{}」没有私钥，面板重装后将无法登录；请选有私钥的密钥", k.name);
         return Ok((k.clone(), false));
     }
-    if let Some(k) = cfg.default_ssh_key_id.clone().and_then(|id| cfg.ssh_keys.iter().find(|k| k.id == id && !k.private_key.is_empty()).cloned()) {
+    if let Some(k) = crate::sshkeys::default_key(&cfg).filter(|k| !k.private_key.is_empty()).cloned() {
         return Ok((k, false));
     }
     let k = crate::sshkeys::generate(&format!("{}-dd-{}", name, chrono::Utc::now().format("%m%d-%H%M")))?;

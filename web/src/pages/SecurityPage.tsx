@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { SshKeysSection } from './instances/SshKeysPage'
 import QRCode from 'qrcode'
 import { Download, KeyRound, Plus, RefreshCw, Save, ShieldCheck, Smartphone, Upload } from 'lucide-react'
 import { api, BackupEnvelope } from '../api'
@@ -66,8 +67,11 @@ export function SecurityPage() {
 
   return (
     <>
-      <PageHeader icon={ShieldCheck} title="安全与备份" description={lite ? '登录保护、凭证加密与备份。' : '登录保护、API 令牌、凭证加密与备份。'} />
+      <PageHeader icon={ShieldCheck} title="安全与备份" description={lite ? 'SSH 密钥、登录保护、凭证加密与备份。' : 'SSH 密钥、登录保护、API 令牌、凭证加密与备份。'} />
       {sec.error && <ErrorBanner error={sec.error} onRetry={() => sec.reload()} />}
+      <div className="mb-4">
+        <SshKeysSection />
+      </div>
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
         <Section
           title={

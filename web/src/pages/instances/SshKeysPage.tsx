@@ -1,157 +1,23 @@
 import { useRef, useState } from 'react'
 import { Download, KeyRound, Pencil, Plus, Star, Trash2, Upload } from 'lucide-react'
-import { api, FleetInstance, SshKeyInfo } from '../../api'
-import { api2 } from '../../api2'
+import { api, SshKeyInfo } from '../../api'
 import { useApp } from '../../app/store'
 import { fmtTime } from '../../lib/format'
-import { errMsg, useAsync } from '../../lib/hooks'
-import { href } from '../../lib/router'
-import { Badge, Copyable, CopyButton, ErrorBanner, Field, PageHeader, Section } from '../../ui/bits'
+import { errMsg } from '../../lib/hooks'
+import { Badge, Copyable, CopyButton, ErrorBanner, Field, Section } from '../../ui/bits'
 import { ConfirmDialog, Dialog } from '../../ui/overlay'
-import { findKey, useKeyExport, useSshKeys } from '../../ui/SshKeySelect'
+import { useKeyExport, useSshKeys } from '../../ui/SshKeySelect'
 import { useToast } from '../../ui/toast'
-import { AccessBadge, keyProblem, LoginFields, loginIncomplete, loginPayload, LoginValue, NO_LOGIN, useAccess } from './access'
+import { keyProblem } from './access'
 
 type Form = { kind: 'generate' | 'import' | 'rename'; id?: string; name: string; privateKey: string; publicKey: string; setDefault: boolean }
 
-export function SshKeysPage() {
-  const keys = useSshKeys()
-  return (
-    <>
-      <PageHeader icon={KeyRound} title="SSH 密钥" description="上传一次私钥，用这把密钥的服务器都能共用。私钥加密保存在面板里。" />
-      <div className="space-y-4">
-        <KeyLibrary keys={keys} />
-        <ServerKeys keys={keys} />
-      </div>
-    </>
-  )
-}
-
-/** Every server and the key the panel logs in with. */
-function ServerKeys({ keys }: { keys: ReturnType<typeof useSshKeys> }) {
-  const app = useApp()
-  const toast = useToast()
-  const access = useAccess()
-  const insts = useAsync(() => api.fleetInstances(), [])
-  const [target, setTarget] = useState<FleetInstance | null>(null)
-  const [value, setValue] = useState<LoginValue>(NO_LOGIN)
-  const [busy, setBusy] = useState(false)
-  const lib = keys.data ?? []
-  const list = (insts.data ?? []).filter((i) => !/^TERMINAT/.test(i.lifecycle_state)).sort((a, b) => a.display_name.localeCompare(b.display_name))
-  const reachable = (i: FleetInstance) => i.lifecycle_state === 'RUNNING' && Boolean(i.public_ip)
-
-  const open = (i: FleetInstance) => {
-    setValue({ ...NO_LOGIN, keyId: lib.some((k) => k.has_private_key) ? '' : 'paste' })
-    setTarget(i)
-  }
-  const bind = async () => {
-    if (!target) return
-    setBusy(true)
-    try {
-      const l = await api2.testLogin(target.account_id, target.id, target.region, loginPayload(value))
-      toast(`「${target.display_name}」登录成功，已绑定密钥「${l.key_name}」`)
-      setTarget(null)
-      access.reload(true)
-      keys.reload(true)
-    } catch (e) {
-      toast(errMsg(e), { isErr: true })
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <>
-      <Section title={`服务器用的密钥${insts.data ? `（${list.length}）` : ''}`} pad={list.length === 0}>
-        {insts.error && <ErrorBanner error={insts.error} onRetry={() => insts.reload()} />}
-        {insts.loading && <p className="text-[13px] text-ink-3">正在读取服务器…</p>}
-        {insts.data && list.length === 0 && <p className="text-[13px] text-ink-2">还没有服务器。</p>}
-        {list.length > 0 && (
-          <div className="overflow-x-auto">
-            <table className="tbl">
-              <thead>
-                <tr>
-                  <th>服务器</th>
-                  <th>登录密钥</th>
-                  <th>接入</th>
-                  <th className="w-px" />
-                </tr>
-              </thead>
-              <tbody>
-                {list.map((i) => {
-                  const { login, state } = access.of(i)
-                  const made = findKey(lib, i.ssh_authorized_keys)
-                  return (
-                    <tr key={i.id}>
-                      <td>
-                        <a className="link font-medium" href={href(`/compute/instances/${i.account_id}/${i.id}`)}>
-                          {i.display_name}
-                        </a>
-                        <span className="block text-[12px] text-ink-3">
-                          {app.accountName(i.account_id)} · {i.public_ip ?? '无公网 IP'}
-                        </span>
-                      </td>
-                      <td>
-                        {login ? (
-                          <>
-                            {login.key_name ?? '密钥已从库里删除'}
-                            <span className="mono block text-[12px] text-ink-3">
-                              {login.user}
-                              {login.port !== 22 && `，端口 ${login.port}`}
-                            </span>
-                          </>
-                        ) : made ? (
-                          <>
-                            {made.name}
-                            <span className="block text-[12px] text-ink-3">{made.has_private_key ? '创建时用的，还没有登录过' : '只有公钥，需要补上私钥'}</span>
-                          </>
-                        ) : (
-                          <span className="text-ink-3">库里没有它的私钥</span>
-                        )}
-                      </td>
-                      <td>
-                        <AccessBadge state={state} />
-                      </td>
-                      <td className="text-right">
-                        <button className="btn btn-sm whitespace-nowrap" disabled={!reachable(i)} title={reachable(i) ? '' : '需要在运行中，并且有公网 IP'} onClick={() => open(i)}>
-                          <KeyRound /> {login ? '更换' : '绑定密钥'}
-                        </button>
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Section>
-      <Dialog
-        open={Boolean(target)}
-        title={`「${target?.display_name ?? ''}」的登录密钥`}
-        width={520}
-        onClose={() => setTarget(null)}
-        footer={
-          <>
-            <button className="btn" onClick={() => setTarget(null)}>
-              取消
-            </button>
-            <button className="btn btn-primary" disabled={busy || loginIncomplete(value)} onClick={bind}>
-              {busy ? '正在登录…' : '测试并绑定'}
-            </button>
-          </>
-        }
-      >
-        {target && <LoginFields keys={lib} insts={[target]} bound={access.of(target).login} value={value} onChange={setValue} />}
-      </Dialog>
-    </>
-  )
-}
-
-/** The key library. */
-function KeyLibrary({ keys }: { keys: ReturnType<typeof useSshKeys> }) {
+/** SSH key library, shown on the 安全与备份 page. */
+export function SshKeysSection() {
   const app = useApp()
   const toast = useToast()
   const file = useRef<HTMLInputElement>(null)
+  const keys = useSshKeys()
   const exportKey = useKeyExport()
   const [form, setForm] = useState<Form | null>(null)
   const [del, setDel] = useState<SshKeyInfo | null>(null)
@@ -203,7 +69,7 @@ function KeyLibrary({ keys }: { keys: ReturnType<typeof useSshKeys> }) {
       <Section
         title={
           <span className="flex items-center gap-2">
-            <KeyRound className="h-4 w-4 text-ink-3" /> 密钥库
+            <KeyRound className="h-4 w-4 text-ink-3" /> SSH 密钥
           </span>
         }
         actions={actions}
@@ -245,11 +111,7 @@ function KeyLibrary({ keys }: { keys: ReturnType<typeof useSshKeys> }) {
                           <Star /> 设为默认
                         </button>
                       )}
-                      {k.is_default && (
-                        <button className="btn btn-sm" disabled={busy} onClick={() => run(() => api.setDefaultSshKey(null), '已取消项目默认密钥')}>
-                          取消默认
-                        </button>
-                      )}{' '}
+                      {' '}
                       <button className="btn btn-sm" disabled={!k.has_private_key} title={k.has_private_key ? '下载私钥文件' : '没有保存私钥'} onClick={() => exportKey(k.id)}>
                         <Download /> 导出
                       </button>{' '}

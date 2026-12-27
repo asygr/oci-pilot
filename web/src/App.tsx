@@ -25,7 +25,6 @@ const ReservedIpsPage = lazy(() => import('./pages/network/ReservedIpsPage').the
 const IpHuntPage = lazy(() => import('./pages/network/IpHuntPage').then((m) => ({ default: m.IpHuntPage })))
 const LimitsPage = lazy(() => import('./pages/governance/LimitsPage').then((m) => ({ default: m.LimitsPage })))
 const AuditPage = lazy(() => import('./pages/governance/AuditPage').then((m) => ({ default: m.AuditPage })))
-const SshKeysPage = lazy(() => import('./pages/instances/SshKeysPage').then((m) => ({ default: m.SshKeysPage })))
 const SecurityPage = lazy(() => import('./pages/SecurityPage').then((m) => ({ default: m.SecurityPage })))
 const NotificationsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.NotificationsPage })))
 const SystemPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SystemPage })))
@@ -50,7 +49,7 @@ function Page({ route }: { route: Route }) {
     case 'compute':
       if (s[1] === 'instances' && s[2] && s[3]) return <InstanceDetail key={key} accountId={s[2]} instanceId={s[3]} />
       if (s[1] === 'instances') return <InstancesPage route={route} />
-      if (s[1] === 'ssh-keys') return <SshKeysPage />
+      if (s[1] === 'ssh-keys') return <SecurityPage />
       if (s[1] === 'agents') return <AgentsPage />
       if (s[1] === 'grabber') return <GrabberPage route={route} />
       if (s[1] === 'tasks') return <IpHuntPage key={route.query.get('kind') ?? ''} route={route} />

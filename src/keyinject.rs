@@ -160,12 +160,18 @@ async fn start(st: &AppState, id: &str, iid: &str, region: &Option<String>, r: I
             };
             let key = {
                 let mut cfg = st.config.write().await;
-                let k = crate::sshkeys::generate(&format!("{} 的登录密钥 {}", target.name, chrono::Utc::now().format("%m%d-%H%M")))?;
-                cfg.ssh_keys.push(k.clone());
-                save(&st, &cfg).await?;
-                k
+                // A key the panel can log in with is as good as a new one.
+                match crate::sshkeys::default_key(&cfg).filter(|k| !k.private_key.is_empty()).cloned() {
+                    Some(k) => k,
+                    None => {
+                        let k = crate::sshkeys::generate(&format!("{} 的登录密钥 {}", target.name, chrono::Utc::now().format("%m%d-%H%M")))?;
+                        cfg.ssh_keys.push(k.clone());
+                        save(&st, &cfg).await?;
+                        k
+                    }
+                }
             };
-            ctx.log(format!("已生成新密钥「{}」并存进密钥库", key.name)).await;
+            ctx.log(format!("将写入密钥「{}」（私钥在密钥库里）", key.name)).await;
 
             crate::patrol::mark_manual(&target.instance_id);
             let written = async {

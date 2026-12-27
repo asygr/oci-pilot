@@ -139,7 +139,7 @@ export function AgentsPage() {
   const doInjectSshKey = () => {
     const list = sshKeys.data ?? []
     const key = list.find((k) => k.id === injectKeyId) ?? list.find((k) => k.is_default) ?? list[0]
-    if (!key) return toast('请先在「计算与节点 → SSH 密钥」生成或导入一个', { isErr: true })
+    if (!key) return toast('请先在「安全与备份 → SSH 密钥」生成或导入一个', { isErr: true })
     const script = buildInjectKeyCmd(key.public_key)
     setCmd(script)
     runExecOn(execTargets, script)

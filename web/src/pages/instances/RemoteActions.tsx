@@ -242,7 +242,7 @@ export function useRemoteActions() {
       {inst && mode === 'key' && (
         <div className="space-y-4">
           <p className="rounded-md bg-warn-soft px-3 py-2 text-warn">「{inst.display_name}」会关机约 5–10 分钟，期间服务中断。数据和公网 IP 保留，原来的密钥继续有效。</p>
-          <p className="text-ink-2">面板生成一对新密钥，把这台机器的系统盘临时挂到辅助机上写入公钥，再装回去开机。私钥存进密钥库并绑定到这台机器。中途出错会自动把系统盘装回。</p>
+          <p className="text-ink-2">把这台机器的系统盘临时挂到辅助机上，写入面板默认密钥的公钥（库里没有密钥时新生成一把），再装回去开机，并绑定到这台机器。中途出错会自动把系统盘装回。</p>
           <Field label={`辅助机（同在 ${shortAd(inst.availability_domain)}，面板能控制）`} hint="面板需要能登录辅助机：装了 Agent、绑定了凭据，或密钥库里有它的私钥">
             <Select value={helper} onChange={(e) => setHelper(e.target.value)} disabled={!peers}>
               <option value="">{!peers ? '加载中…' : helpers.length ? '选择辅助机…' : '同可用域里没有其他运行中的机器'}</option>
