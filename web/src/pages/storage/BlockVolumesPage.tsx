@@ -108,7 +108,7 @@ export function BlockVolumesPage({ route }: { route: Route }) {
       <PageHeader
         icon={Database}
         title="块存储卷"
-        description="可挂载到实例的数据盘，与引导卷共享 Always Free 的 200 GB 总额度。卷只能挂到同一可用域的实例。"
+        description="可挂载到实例的数据盘，与引导卷共用免费存储额度。卷只能挂到同一可用域的实例。"
         actions={
           <>
             {ids.length > 1 && (
@@ -356,7 +356,7 @@ function CreateVolumeDialog({ open, onClose, onDone }: { open: boolean; onClose:
             </Select>
           </Field>
         </div>
-        <p className="text-[12px] text-ink-3">Always Free：引导卷 + 块存储卷合计 200 GB 内免费，超出按量计费。</p>
+        <p className="text-[12px] text-ink-3">引导卷和块存储卷合计 200 GB 内免费：免费账号超出会创建失败，付费账号超出的部分计费。</p>
       </div>
     </Dialog>
   )

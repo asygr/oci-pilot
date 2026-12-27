@@ -18,6 +18,7 @@ export interface AccountSummary {
   group?: string | null
   created_at?: string | null
   trial_days_left?: number | null
+  trial_ends_at?: string | null
   use_agent_proxy?: boolean
   agent_online_ip?: string | null
   /** machine chosen as the exit (instance OCID or node id); empty = any online one */
@@ -326,6 +327,16 @@ export interface HealthReport {
   message: string
 }
 
+export interface ShapeInfo {
+  shape: string
+  billing: 'ALWAYS_FREE' | 'LIMITED_FREE' | 'PAID' | string
+  processor: string
+  flex: boolean
+  max_ocpus: number
+  max_memory_gb: number
+  memory_per_ocpu: number
+}
+
 export interface FreeTierAudit {
   arm_ocpus_used: number
   arm_ocpus_limit: number
@@ -335,6 +346,8 @@ export interface FreeTierAudit {
   amd_micro_limit: number
   boot_volume_gb_used: number
   boot_volume_gb_limit: number
+  block_volume_gb_used?: number
+  free_backups_limit?: number
   orphaned_volumes_count: number
   total_instances: number
   running_instances: number
@@ -685,6 +698,7 @@ export const api = {
   createInstance: (id: string, region: string, payload: CreateInstancePayload) =>
     req<{ id: string; displayName: string; ssh_key?: UsedSshKey }>(withQ(`/accounts/${id}/instances`, rq(region)), post(payload)),
   listAds: (id: string, region?: string) => req<string[]>(withQ(`/accounts/${id}/availability-domains`, rq(region))),
+  listShapes: (id: string, region?: string) => req<ShapeInfo[]>(withQ(`/accounts/${id}/shapes`, rq(region))),
   listOs: (id: string, shape: string, region?: string) =>
     req<string[]>(withQ(`/accounts/${id}/operating-systems`, `shape=${enc(shape)}`, rq(region))),
   listImages: (id: string, shape: string, region?: string, os?: string) =>

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ChevronDown, ChevronRight, Plus, Rocket } from 'lucide-react'
-import { api, ImageInfo } from '../../api'
+import { api, ImageInfo, ShapeInfo } from '../../api'
 import { api2 } from '../../api2'
-import { useApp } from '../../app/store'
+import { useApp, useFleet } from '../../app/store'
 import { shortAd } from '../../lib/format'
 import { errMsg } from '../../lib/hooks'
 import { navigate } from '../../lib/router'
@@ -14,13 +14,12 @@ import { useToast } from '../../ui/toast'
 import { Select } from '../../ui/Select'
 import { choiceIncomplete, choicePayload, NO_CHOICE, SshKeySelect, useKeyExport, useSshKeys } from '../../ui/SshKeySelect'
 
-const SHAPES = [
-  { id: 'VM.Standard.A1.Flex', label: 'Ampere A1（ARM）', flex: true, free: true, maxC: 4, memPerC: 6 },
-  { id: 'VM.Standard.E2.1.Micro', label: 'AMD E2.1 Micro', flex: false, free: true, maxC: 1, memPerC: 1 },
-  { id: 'VM.Standard.E4.Flex', label: 'AMD E4 Flex', flex: true, free: false, maxC: 64, memPerC: 16 },
-  { id: 'VM.Standard.E5.Flex', label: 'AMD E5 Flex', flex: true, free: false, maxC: 94, memPerC: 16 },
-  { id: 'VM.Standard3.Flex', label: 'Intel Standard3 Flex', flex: true, free: false, maxC: 32, memPerC: 16 },
+/** Shown until the account's own list is loaded, and when it cannot be read. */
+const BASIC_SHAPES: ShapeInfo[] = [
+  { shape: 'VM.Standard.A1.Flex', billing: 'LIMITED_FREE', processor: 'Ampere Altra', flex: true, max_ocpus: 2, max_memory_gb: 12, memory_per_ocpu: 6 },
+  { shape: 'VM.Standard.E2.1.Micro', billing: 'ALWAYS_FREE', processor: 'AMD EPYC', flex: false, max_ocpus: 1, max_memory_gb: 1, memory_per_ocpu: 1 },
 ]
+const MANY_SHAPES = 6
 
 function useLoad<T>(fn: () => Promise<T>, deps: unknown[], enabled: boolean) {
   const [data, setData] = useState<T | null>(null)
@@ -45,11 +44,13 @@ const CUSTOM = '__custom__'
 
 export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: () => void }) {
   const app = useApp()
+  const fleet = useFleet(open)
   const toast = useToast()
   const [acc, setAcc] = useState('')
   const [region, setRegion] = useState('')
   const [ad, setAd] = useState('')
-  const [shape, setShape] = useState(SHAPES[0].id)
+  const [shape, setShape] = useState(BASIC_SHAPES[0].shape)
+  const [allShapes, setAllShapes] = useState(false)
   const [ocpus, setOcpus] = useState(1)
   const [mem, setMem] = useState(6)
   const [os, setOs] = useState('')
@@ -72,7 +73,10 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
   const account = app.accounts.find((a) => a.id === accountId)
   const regionOpts = account?.subscribed_regions?.length ? account.subscribed_regions : account ? [account.region] : []
   const reg = regionOpts.includes(region) ? region : regionOpts[0] ?? ''
-  const spec = SHAPES.find((s) => s.id === shape)!
+  const shapeList = useLoad(() => api.listShapes(accountId, reg), [accountId, reg], open && Boolean(accountId && reg))
+  const shapes = shapeList.data?.length ? shapeList.data : BASIC_SHAPES
+  const spec = shapes.find((s) => s.shape === shape) ?? shapes[0]
+  const audit = fleet?.accounts.find((a) => a.account.id === accountId)?.audit
 
   const ads = useLoad(() => api.listAds(accountId, reg), [accountId, reg], open && Boolean(accountId && reg))
   const oses = useLoad(() => api.listOs(accountId, shape, reg), [accountId, reg, shape], open && Boolean(accountId && reg))
@@ -101,12 +105,17 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
     if (subnets.data && !subnets.data.some((s) => s.id === subnet)) setSubnet(subnets.data.find((s) => !s.prohibit_public_ip)?.id ?? subnets.data[0]?.id ?? '')
   }, [subnets.data, subnet])
   useEffect(() => {
+    if (spec.shape !== shape) setShape(spec.shape)
     if (!spec.flex) {
-      setOcpus(1)
-      setMem(1)
-    } else if (ocpus > spec.maxC) setOcpus(spec.maxC)
+      setOcpus(spec.max_ocpus)
+      setMem(spec.max_memory_gb)
+    } else {
+      const c = Math.min(ocpus, spec.max_ocpus)
+      setOcpus(c)
+      setMem(Math.min(c * spec.memory_per_ocpu, spec.max_memory_gb))
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shape])
+  }, [shape, spec.shape, spec.max_ocpus, spec.max_memory_gb])
   useEffect(() => {
     if (open) setCapacityErr('')
   }, [open])
@@ -239,39 +248,47 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
         <section>
           <h3 className="mb-2 text-[13px] font-semibold">2. 规格</h3>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            {SHAPES.map((s) => (
+            {(allShapes ? shapes : shapes.filter((s, i) => i < MANY_SHAPES || s.shape === shape)).map((s) => (
               <button
-                key={s.id}
+                key={s.shape}
                 type="button"
-                onClick={() => setShape(s.id)}
-                className={`flex items-center justify-between rounded-lg border px-3 py-2 text-left ${shape === s.id ? 'border-accent bg-accent-soft' : 'border-line hover:border-line-strong'}`}
+                onClick={() => setShape(s.shape)}
+                className={`flex items-center justify-between rounded-lg border px-3 py-2 text-left ${shape === s.shape ? 'border-accent bg-accent-soft' : 'border-line hover:border-line-strong'}`}
               >
-                <span>
-                  <span className="block text-[13px] font-semibold">{s.label}</span>
-                  <span className="mono block text-[11px] text-ink-3">{s.id}</span>
+                <span className="min-w-0">
+                  <span className="block text-[13px] font-semibold">{s.shape.replace('VM.Standard', '').replace(/^\./, '')}</span>
+                  <span className="block truncate text-[11px] text-ink-3" title={s.processor}>
+                    {s.processor}
+                  </span>
                 </span>
-                {s.free ? <span className="badge badge-good">免费可用</span> : account?.account_type === 'FREE' ? <span className="badge">需付费账号</span> : null}
+                {s.billing === 'ALWAYS_FREE' ? <span className="badge badge-good">免费</span> : s.billing === 'LIMITED_FREE' ? <span className="badge badge-good">额度内免费</span> : <span className="badge">收费</span>}
               </button>
             ))}
           </div>
+          {shapes.length > MANY_SHAPES && (
+            <button type="button" className="link mt-2 text-[12px]" onClick={() => setAllShapes((v) => !v)}>
+              {allShapes ? '收起' : `显示全部 ${shapes.length} 种规格`}
+            </button>
+          )}
+          {shapeList.error && <p className="mt-1 break-words text-[12px] text-bad">规格列表读取失败，只显示两种免费规格：{shapeList.error}</p>}
           {spec.flex && (
             <div className="mt-3 grid grid-cols-2 gap-3">
               <Field label={`OCPU：${ocpus}`}>
                 <input
                   type="range"
                   min={1}
-                  max={spec.maxC}
+                  max={spec.max_ocpus}
                   value={ocpus}
                   onChange={(e) => {
                     const c = Number(e.target.value)
                     setOcpus(c)
-                    setMem(c * spec.memPerC)
+                    setMem(Math.min(c * spec.memory_per_ocpu, spec.max_memory_gb))
                   }}
                   className="w-full"
                 />
               </Field>
               <Field label="内存 (GB)">
-                <input type="number" className="input" min={1} value={mem} onChange={(e) => setMem(Number(e.target.value))} />
+                <input type="number" className="input" min={1} max={spec.max_memory_gb} value={mem} onChange={(e) => setMem(Number(e.target.value))} />
               </Field>
             </div>
           )}
@@ -297,7 +314,7 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
                 ))}
               </Select>
             </Field>
-            <Field label="引导卷 (GB)" hint="全部引导卷合计 200 GB 内免费">
+            <Field label="引导卷 (GB)" hint={audit ? `免费额度还剩 ${Math.max(0, audit.boot_volume_gb_limit - audit.boot_volume_gb_used)} / ${audit.boot_volume_gb_limit} GB` : '免费额度由引导卷和块存储共用'}>
               <input type="number" className="input" min={47} max={32768} value={disk} onChange={(e) => setDisk(Number(e.target.value))} />
             </Field>
             <Field label="磁盘性能（VPU/GB）" hint="10 = 均衡，免费；更高需付费">

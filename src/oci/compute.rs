@@ -198,6 +198,95 @@ pub async fn terminate_instance(
     client.delete(&client.iaas_host(), &path).await
 }
 
+/// A shape this account can launch, with Oracle's own word on whether it is free.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShapeInfo {
+    pub shape: String,
+    /// ALWAYS_FREE | LIMITED_FREE (free up to the monthly allowance) | PAID
+    pub billing: String,
+    pub processor: String,
+    pub flex: bool,
+    /// For flexible shapes the most the account may have, else what the machine has.
+    pub max_ocpus: f64,
+    pub max_memory_gb: f64,
+    pub memory_per_ocpu: f64,
+}
+
+pub async fn list_shapes(client: &OciClient) -> Result<Vec<ShapeInfo>> {
+    let (iaas, limits) = (client.iaas_host(), client.limits_host());
+    let shapes_path = format!("/20160918/shapes?compartmentId={}", client.compartment_id());
+    let limits_path = format!("/20190729/limitValues?compartmentId={}&serviceName=compute", client.account.tenancy);
+    let (shapes, limits) = tokio::join!(client.get_all(&iaas, &shapes_path, 10), client.get_all(&limits, &limits_path, 10));
+    Ok(usable_shapes(&shapes?, &limits.unwrap_or_default()))
+}
+
+/// Oracle repeats a shape per availability domain, and lists ones whose limit is 0.
+fn usable_shapes(shapes: &[Value], limits: &[Value]) -> Vec<ShapeInfo> {
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let num = |v: Option<&Value>| v.and_then(Value::as_f64);
+    // The tightest of the shape's quotas of one kind; None = not known.
+    let limit = |quotas: &[&str], kind: &str| {
+        quotas
+            .iter()
+            .filter(|q| q.contains(kind))
+            .filter_map(|q| {
+                let rows = limits.iter().filter(|l| text(l, "name") == **q);
+                rows.filter_map(|l| num(l.get("value"))).reduce(f64::max)
+            })
+            .reduce(f64::min)
+    };
+    let mut out: Vec<ShapeInfo> = Vec::new();
+    for v in shapes {
+        let shape = text(v, "shape");
+        if !shape.starts_with("VM.Standard") || out.iter().any(|o| o.shape == shape) {
+            continue;
+        }
+        let quotas: Vec<&str> = v.get("quotaNames").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        let (cores, mem) = (limit(&quotas, "core"), limit(&quotas, "memory"));
+        if cores == Some(0.0) || mem == Some(0.0) {
+            continue;
+        }
+        let (oo, mo) = (v.get("ocpuOptions").filter(|o| !o.is_null()), v.get("memoryOptions").filter(|o| !o.is_null()));
+        let most = |shape_max: Option<f64>, limit: Option<f64>| shape_max.unwrap_or(1.0).min(limit.unwrap_or(f64::MAX));
+        out.push(ShapeInfo {
+            flex: oo.is_some(),
+            max_ocpus: if oo.is_some() { most(num(oo.and_then(|o| o.get("max"))), cores) } else { num(v.get("ocpus")).unwrap_or(1.0) },
+            max_memory_gb: if mo.is_some() { most(num(mo.and_then(|o| o.get("maxInGBs"))), mem) } else { num(v.get("memoryInGBs")).unwrap_or(1.0) },
+            memory_per_ocpu: num(mo.and_then(|o| o.get("defaultPerOcpuInGBs"))).unwrap_or(1.0),
+            billing: text(v, "billingType"),
+            processor: text(v, "processorDescription"),
+            shape,
+        });
+    }
+    // Free ones first, then flexible ones.
+    out.sort_by_key(|s| (s.billing == "PAID", !s.flex, s.shape.clone()));
+    out
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    #[test]
+    fn shapes_are_capped_by_the_account_limits() {
+        let a1 = json!({ "shape": "VM.Standard.A1.Flex", "billingType": "LIMITED_FREE", "quotaNames": ["standard-a1-memory-count", "standard-a1-core-count", "standard-a1-core-regional-count"],
+            "ocpuOptions": { "min": 1.0, "max": 80.0 }, "memoryOptions": { "maxInGBs": 512.0, "defaultPerOcpuInGBs": 6.0 } });
+        let shapes = [
+            json!({ "shape": "VM.Standard.E4.Flex", "billingType": "PAID", "quotaNames": ["standard-e4-core-count"], "ocpuOptions": { "max": 114.0 }, "memoryOptions": { "maxInGBs": 1760.0, "defaultPerOcpuInGBs": 16.0 } }),
+            json!({ "shape": "BM.Standard.A1.160", "billingType": "PAID" }),
+            a1.clone(),
+            a1,
+            json!({ "shape": "VM.Standard.E2.1.Micro", "billingType": "ALWAYS_FREE", "ocpuOptions": null, "memoryOptions": null, "ocpus": 1.0, "memoryInGBs": 1.0, "quotaNames": ["standard-e2-micro-core-count"] }),
+        ];
+        let limits = [("standard-a1-core-count", 2), ("standard-a1-core-regional-count", 2), ("standard-a1-memory-count", 12), ("standard-e4-core-count", 0)]
+            .map(|(n, v)| json!({ "name": n, "value": v }));
+        let got: Vec<_> = usable_shapes(&shapes, &limits).into_iter().map(|s| (s.shape, s.flex, s.max_ocpus, s.max_memory_gb)).collect();
+        assert_eq!(got, [("VM.Standard.A1.Flex".into(), true, 2.0, 12.0), ("VM.Standard.E2.1.Micro".to_string(), false, 1.0, 1.0)]);
+        // Limits unreadable: offer everything the account is shown.
+        assert_eq!(usable_shapes(&shapes, &[]).len(), 3);
+    }
+}
+
 pub async fn list_images(
     client: &OciClient,
     shape: &str,

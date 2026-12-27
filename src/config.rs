@@ -29,9 +29,15 @@ pub struct AccountConfig {
     pub subscribed_regions: Vec<String>,
     #[serde(default)]
     pub home_region: Option<String>,
-    /// Cached tenancy classification: FREE | TRIAL | PAYG | UNKNOWN
+    /// Cached tenancy classification: FREE | TRIAL | PAYG | PAID (trial or PAYG) | UNKNOWN
     #[serde(default)]
     pub account_type: Option<String>,
+    /// When the free trial ends or ended, as Oracle says.
+    #[serde(default)]
+    pub trial_ends_at: Option<String>,
+    /// When `account_type` was last read from Oracle (RFC 3339).
+    #[serde(default)]
+    pub plan_checked_at: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
     /// Free-form group label ("家庭", "客户A"…) used to scope the console to a set of accounts.
@@ -48,6 +54,10 @@ pub struct AccountConfig {
     /// node on another server. None = any online one of this account.
     #[serde(default)]
     pub exit_via: Option<String>,
+}
+
+fn utc(iso: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(iso).ok().map(|t| t.with_timezone(&chrono::Utc))
 }
 
 impl AccountConfig {
@@ -72,25 +82,37 @@ impl AccountConfig {
 
     pub fn effective_account_type(&self) -> Option<String> {
         let raw = self.account_type.as_deref()?;
-        if (raw == "PAID" || raw == "TRIAL")
-            && let Some(days) = self.age_days() {
-                return Some(if days < 30 { "TRIAL".into() } else { "PAYG".into() });
-            }
-        Some(raw.to_string())
+        let kind = match raw {
+            // The trial ran out since the last look. An upgrade shows up with the next one.
+            "TRIAL" if self.trial_left().is_some_and(|d| d <= chrono::Duration::zero()) => "FREE",
+            "PAID" => match (self.age_days()?, self.plan_checked_at.as_deref().and_then(utc), self.created_at.as_deref().and_then(utc)) {
+                (days, ..) if days < 30 => "TRIAL",
+                // Paid limits seen well after the trial. Seen before, they say nothing about now.
+                (_, Some(checked), Some(born)) if checked - born > chrono::Duration::days(31) => "PAYG",
+                _ => "UNKNOWN",
+            },
+            other => other,
+        };
+        Some(kind.to_string())
     }
 
     pub fn age_days(&self) -> Option<i64> {
-        let iso = self.created_at.as_deref()?;
-        let dt = chrono::DateTime::parse_from_rfc3339(iso).ok()?;
-        Some((chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_days().max(0))
+        Some((chrono::Utc::now() - self.created_at.as_deref().and_then(utc)?).num_days().max(0))
     }
 
+    fn trial_left(&self) -> Option<chrono::Duration> {
+        Some(utc(self.trial_ends_at.as_deref()?)? - chrono::Utc::now())
+    }
+
+    /// The day it ends counts as one.
     pub fn trial_days_left(&self) -> Option<i64> {
         if self.effective_account_type().as_deref() != Some("TRIAL") {
             return None;
         }
-        let days = self.age_days()?;
-        Some((30 - days).max(0))
+        match self.trial_left() {
+            Some(d) => Some((d.num_seconds() + 86_399) / 86_400),
+            None => Some((30 - self.age_days()?).max(0)),
+        }
     }
 
     pub fn redacted(&self) -> AccountSummary {
@@ -114,6 +136,7 @@ impl AccountConfig {
             group: self.group.clone(),
             created_at: self.created_at.clone(),
             trial_days_left: self.trial_days_left(),
+            trial_ends_at: self.trial_ends_at.clone(),
             use_agent_proxy: !self.agent_proxy_off,
             exit_via: self.exit_via.clone(),
             agent_online_ip: None,
@@ -145,6 +168,7 @@ pub struct AccountSummary {
     pub group: Option<String>,
     pub created_at: Option<String>,
     pub trial_days_left: Option<i64>,
+    pub trial_ends_at: Option<String>,
     pub use_agent_proxy: bool,
     #[serde(default)]
     pub agent_online_ip: Option<String>,
@@ -687,6 +711,8 @@ pub fn parse_oci_ini(
         subscribed_regions: vec![],
         home_region: None,
         account_type: None,
+        trial_ends_at: None,
+        plan_checked_at: None,
         note: None,
         group: None,
         created_at: None,

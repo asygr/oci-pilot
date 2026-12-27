@@ -307,7 +307,7 @@ async fn fleet_egress(State(st): State<AppState>) -> ApiResult<Vec<FleetEgress>>
                     regions,
                     account_id: acc.id.clone(),
                     account_name: acc.label(),
-                    account_type: acc.account_type.clone(),
+                    account_type: acc.effective_account_type(),
                     error: None,
                 },
                 Err(e) => FleetEgress {
@@ -315,7 +315,7 @@ async fn fleet_egress(State(st): State<AppState>) -> ApiResult<Vec<FleetEgress>>
                     regions: vec![],
                     account_id: acc.id.clone(),
                     account_name: acc.label(),
-                    account_type: acc.account_type.clone(),
+                    account_type: acc.effective_account_type(),
                     error: Some(format!("{:#}", e)),
                 },
             }

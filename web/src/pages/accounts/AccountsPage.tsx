@@ -22,6 +22,7 @@ interface Row {
   audit?: FreeTierAudit | null
 }
 
+const nearFull = (a?: FreeTierAudit | null) => Boolean(a && a.boot_volume_gb_used >= a.boot_volume_gb_limit * 0.9)
 const armFree = (a?: FreeTierAudit | null) => (a ? Math.max(0, a.arm_ocpus_limit - a.arm_ocpus_used) : null)
 
 function accountAge(iso?: string | null): string {
@@ -84,7 +85,7 @@ export function AccountsPage({ route }: { route: Route }) {
       if (types.length && !types.includes(a.account_type ?? 'UNKNOWN')) return false
       if (groups.length && !groups.includes((a.group || '').trim() || '__NONE__')) return false
       if (quota.includes('arm') && !((armFree(audit) ?? 0) >= 1)) return false
-      if (quota.includes('storage') && !(audit && audit.boot_volume_gb_used >= 180)) return false
+      if (quota.includes('storage') && !nearFull(audit)) return false
       if (quota.includes('orphan') && !(audit && audit.orphaned_volumes_count > 0)) return false
       return !term || `${a.tenancy_name ?? ''} ${a.name} ${a.user_email ?? ''} ${a.region} ${a.group ?? ''} ${a.fingerprint}`.toLowerCase().includes(term)
     })
@@ -338,14 +339,14 @@ export function AccountsPage({ route }: { route: Route }) {
     },
     {
       id: 'storage',
-      header: '引导卷',
+      header: '存储',
       sortValue: (r) => r.audit?.boot_volume_gb_used ?? -1,
       cell: ({ audit }) => {
         if (!audit) return <span className="text-ink-3">—</span>
         const pct = Math.min(1, audit.boot_volume_gb_used / audit.boot_volume_gb_limit)
         return (
           <div className="w-[80px]">
-            <div className="flex justify-between text-[12px]">
+            <div className="flex justify-between gap-1 text-[12px]">
               <span>{audit.boot_volume_gb_used} GB</span>
               {audit.orphaned_volumes_count > 0 && <span className="text-warn">孤立 {audit.orphaned_volumes_count}</span>}
             </div>
@@ -449,7 +450,7 @@ export function AccountsPage({ route }: { route: Route }) {
               onChange={setQuota}
               options={[
                 { id: 'arm', label: '有 ARM 剩余', count: rows.filter((r) => (armFree(r.audit) ?? 0) >= 1).length },
-                { id: 'storage', label: '存储接近上限', count: rows.filter((r) => r.audit && r.audit.boot_volume_gb_used >= 180).length },
+                { id: 'storage', label: '存储接近上限', count: rows.filter((r) => nearFull(r.audit)).length },
                 { id: 'orphan', label: '有孤立卷', count: rows.filter((r) => r.audit && r.audit.orphaned_volumes_count > 0).length },
               ]}
             />

@@ -111,6 +111,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts/{id}/instances", get(list_instances).post(create_instance))
         .route("/accounts/{id}/availability-domains", get(list_ads))
         .route("/accounts/{id}/images", get(list_images))
+        .route("/accounts/{id}/shapes", get(list_shapes))
         .route("/accounts/{id}/operating-systems", get(list_os))
         .route("/accounts/{id}/instances/{inst_id}/action", post(instance_action))
         .route("/accounts/{id}/instances/{inst_id}/resize", put(resize_instance))
@@ -261,17 +262,47 @@ async fn list_accounts(State(state): State<AppState>) -> ApiResult<Vec<AccountSu
 struct Enrich {
     ident: identity::AccountIdentity,
     regions: Vec<governance::RegionSubscription>,
-    account_type: String,
+    plan: governance::Plan,
 }
 
 async fn enrich(acc: &AccountConfig) -> Option<Enrich> {
     let client = OciClient::new(acc.clone()).ok()?;
-    let (ident, regions, account_type) = tokio::join!(
+    let (ident, regions, plan) = tokio::join!(
         identity::fetch_account_identity(&client),
         governance::region_subscriptions(&client),
-        governance::classify_account(&client)
+        governance::account_plan(&client)
     );
-    Some(Enrich { ident, regions: regions.unwrap_or_default(), account_type })
+    Some(Enrich { ident, regions: regions.unwrap_or_default(), plan })
+}
+
+fn apply_plan(acc: &mut AccountConfig, p: governance::Plan) {
+    if p.kind != "UNKNOWN" {
+        acc.account_type = Some(p.kind.into());
+        acc.trial_ends_at = p.trial_ends_at;
+        acc.plan_checked_at = Some(chrono::Utc::now().to_rfc3339());
+    }
+}
+
+/// Trials end and accounts get upgraded: read each account's plan again once a day.
+pub async fn refresh_plans(state: &AppState) {
+    let day_ago = chrono::Utc::now() - chrono::Duration::hours(24);
+    let fresh = |a: &AccountConfig| {
+        a.plan_checked_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).is_some_and(|t| t > day_ago)
+    };
+    let due: Vec<AccountConfig> = state.config.read().await.accounts.iter().filter(|a| !fresh(a)).cloned().collect();
+    for acc in due {
+        let Ok(client) = OciClient::new(acc.clone()) else { continue };
+        let plan = governance::account_plan(&client).await;
+        if plan.kind != "UNKNOWN" {
+            let mut cfg = state.config.write().await;
+            if let Some(a) = cfg.accounts.iter_mut().find(|a| a.id == acc.id) {
+                apply_plan(a, plan);
+                let _ = save(state, &cfg).await;
+            }
+        }
+        // Not every account at the same moment.
+        tokio::time::sleep(std::time::Duration::from_millis(rand::random_range(1000..3000))).await;
+    }
 }
 
 fn apply_enrich(acc: &mut AccountConfig, e: Enrich) {
@@ -288,9 +319,7 @@ fn apply_enrich(acc: &mut AccountConfig, e: Enrich) {
         acc.home_region = e.regions.iter().find(|r| r.is_home).map(|r| r.region.clone());
         acc.subscribed_regions = e.regions.iter().filter(|r| r.status == "READY" || r.status.is_empty()).map(|r| r.region.clone()).collect();
     }
-    if e.account_type != "UNKNOWN" {
-        acc.account_type = Some(e.account_type);
-    }
+    apply_plan(acc, e.plan);
     if acc.name.trim().is_empty() {
         acc.name = acc.tenancy_name.clone().or_else(|| acc.user_email.clone()).unwrap_or_else(|| acc.region.clone());
     }
@@ -826,6 +855,11 @@ async fn create_instance(
 async fn list_ads(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<String>> {
     let client = client_in(&state, &id, &q.region).await?;
     Ok(Json(identity::list_availability_domains(&client).await?))
+}
+
+async fn list_shapes(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<compute::ShapeInfo>> {
+    let client = client_in(&state, &id, &q.region).await?;
+    Ok(Json(compute::list_shapes(&client).await?))
 }
 
 #[derive(Deserialize)]

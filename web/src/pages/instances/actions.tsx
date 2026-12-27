@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Copy, Crosshair, ExternalLink, Globe, Link2, Play, Power, RotateCcw, RotateCw, Sliders, Square, Terminal, Trash2, Zap, ZapOff } from 'lucide-react'
-import { api, FleetInstance, PublicIpInfo } from '../../api'
+import { api, FleetInstance, PublicIpInfo, ShapeInfo } from '../../api'
 import { copyText, errMsg } from '../../lib/hooks'
 import { navigate } from '../../lib/router'
 import { MenuItem } from '../../ui/Menu'
@@ -10,7 +10,7 @@ import { useToast } from '../../ui/toast'
 import { useExtraActions } from './actions2'
 import { ReimageDialog } from './ReimageDialog'
 import { useRemoteActions } from './RemoteActions'
-import { useApp } from '../../app/store'
+import { useApp, useFleet } from '../../app/store'
 
 export const instPath = (i: { account_id: string; id: string }) =>
   `/compute/instances/${encodeURIComponent(i.account_id)}/${encodeURIComponent(i.id)}`
@@ -25,11 +25,13 @@ const POWER_LABEL: Record<string, string> = { START: '启动', SOFTSTOP: '停止
  */
 export function useInstanceActions(onChanged: (silent?: boolean) => void) {
   const { edition } = useApp()
+  const [resizeShapes, setResizeShapes] = useState<ShapeInfo[] | null>(null)
   const full = edition === 'full'
   const toast = useToast()
   const [busy, setBusy] = useState<Set<string>>(new Set())
 
   const [resize, setResize] = useState<FleetInstance | null>(null)
+  const fleet = useFleet(Boolean(resize))
   const [ocpus, setOcpus] = useState(2)
   const [mem, setMem] = useState(12)
 
@@ -108,6 +110,8 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
     setOcpus(inst.ocpus)
     setMem(inst.memory_in_gbs)
     setResize(inst)
+    setResizeShapes(null)
+    api.listShapes(inst.account_id, inst.region).then(setResizeShapes, () => {})
   }
 
   const openReinstall = (inst: FleetInstance) => setReinstall(inst)
@@ -273,7 +277,10 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
     })
   }
 
-  const freeMax = resize?.shape.includes('A1') ? 4 : 64
+  // What this account may have of the shape, as Oracle says; other machines count against it too.
+  const cap = resizeShapes?.find((s) => s.shape === resize?.shape)
+  const freeMax = Math.max(cap?.max_ocpus ?? (resize?.shape.includes('A1') ? 2 : 64), resize?.ocpus ?? 1)
+  const armAudit = resize?.shape.includes('A1') ? fleet?.accounts.find((a) => a.account.id === resize.account_id)?.audit : undefined
 
   const dialogs = (
     <>
@@ -328,7 +335,7 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
         }
       >
         <div className="space-y-4">
-          <Field label={`OCPU：${ocpus}`} hint={resize?.shape.includes('A1') ? 'Always Free 上限为全账号合计 4 OCPU / 24 GB' : undefined}>
+          <Field label={`OCPU：${ocpus}`} hint={armAudit ? `这个账号全部 ARM 合计 ${armAudit.arm_ocpus_limit} OCPU / ${armAudit.arm_memory_gb_limit} GB 内免费` : undefined}>
             <input
               type="range"
               min={1}

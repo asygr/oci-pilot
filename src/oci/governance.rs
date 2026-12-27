@@ -57,7 +57,7 @@ pub async fn limit_values_named(client: &OciClient, service: &str, name: &str) -
     client.get_all(&client.limits_host(), &path, 2).await
 }
 
-async fn availability(client: &OciClient, service: &str, name: &str, ad: Option<&str>) -> Option<(f64, f64)> {
+pub async fn availability(client: &OciClient, service: &str, name: &str, ad: Option<&str>) -> Option<(f64, f64)> {
     let mut path = format!(
         "/20190729/services/{}/limits/{}/resourceAvailability?compartmentId={}",
         service, name, client.account.tenancy
@@ -177,16 +177,64 @@ pub async fn limit_usage(client: &OciClient, service: &str, name: &str, ad: Opti
     Ok(serde_json::json!({ "used": used, "available": available }))
 }
 
-/// Free-only (post-trial Always Free) tenancies have every paid compute shape limited to 0.
-/// Trial and Pay-As-You-Go both have paid limits; the API key cannot see billing, so
-/// those two are reported together as PAID.
-pub async fn classify_account(client: &OciClient) -> String {
+/// What the tenancy is on. `kind`: FREE | TRIAL | PAYG, or PAID when only the limits could be
+/// read (trial and Pay-As-You-Go look the same there), or UNKNOWN.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    pub kind: &'static str,
+    pub trial_ends_at: Option<String>,
+}
+
+/// Oracle's own subscription record says it; the service limits are only the fallback for keys
+/// that may not read it.
+pub async fn account_plan(client: &OciClient) -> Plan {
+    let home = client.account.home_region.as_deref().unwrap_or(&client.account.region);
+    let tenancy = &client.account.tenancy;
+    let (osp_host, org_host) = (format!("osp-oci-integ.osp.{home}.oci.oraclecloud.com"), format!("organizations.{home}.oci.oraclecloud.com"));
+    let osp_path = format!("/20191001/subscriptions?ospHomeRegion={home}&compartmentId={tenancy}");
+    let org_path = format!("/20230401/subscriptions?compartmentId={tenancy}");
+    let (osp, org) = tokio::join!(client.get(&osp_host, &osp_path), client.get(&org_host, &org_path));
+    match plan_of(&items(osp.ok()), &items(org.ok()), chrono::Utc::now()) {
+        Some(p) => p,
+        None => Plan { kind: kind_by_limits(client).await, trial_ends_at: None },
+    }
+}
+
+fn items(v: Option<Value>) -> Vec<Value> {
+    v.and_then(|v| v.get("items").and_then(Value::as_array).cloned()).unwrap_or_default()
+}
+
+/// `osp`: billing subscriptions (planType); `org`: organization subscriptions (paymentModel, endDate).
+/// A finished trial keeps paymentModel FREE_TRIAL and lifecycleState ACTIVE: only the date tells.
+fn plan_of(osp: &[Value], org: &[Value], now: chrono::DateTime<chrono::Utc>) -> Option<Plan> {
+    let time = |v: &Value, k: &str| chrono::DateTime::parse_from_rfc3339(&s(v, k)).ok().map(|t| t.with_timezone(&chrono::Utc));
+    let trials: Vec<&Value> = org.iter().filter(|o| s(o, "paymentModel") == "FREE_TRIAL").collect();
+    if osp.iter().any(|o| s(o, "planType") == "PAYG") {
+        return Some(Plan { kind: "PAYG", trial_ends_at: None });
+    }
+    let free = osp.iter().find(|o| s(o, "planType") == "FREE_TIER");
+    if free.is_none() && trials.is_empty() {
+        return None;
+    }
+    let ends = trials.iter().filter_map(|o| time(o, "endDate")).max().or_else(|| {
+        // 30 days, the first one included.
+        let start = time(free?, "timeStart")?.date_naive().and_hms_opt(0, 0, 0)?.and_utc();
+        Some(start + chrono::Duration::days(30) - chrono::Duration::seconds(1))
+    });
+    Some(match ends {
+        Some(t) if t > now => Plan { kind: "TRIAL", trial_ends_at: Some(t.to_rfc3339()) },
+        _ => Plan { kind: "FREE", trial_ends_at: ends.map(|t| t.to_rfc3339()) },
+    })
+}
+
+/// After the trial an Always Free tenancy has every paid compute shape limited to 0.
+async fn kind_by_limits(client: &OciClient) -> &'static str {
     let paid = ["standard-e4-core-count", "standard-e5-core-count", "standard3-core-count", "standard-e3-core-ad-count"];
     let mut list = Vec::new();
     for n in paid {
         match limit_values_named(client, "compute", n).await {
             Ok(mut l) => list.append(&mut l),
-            Err(_) => return "UNKNOWN".into(),
+            Err(_) => return "UNKNOWN",
         }
     }
     let total: i64 = list
@@ -194,12 +242,10 @@ pub async fn classify_account(client: &OciClient) -> String {
         .filter(|v| paid.contains(&s(v, "name").as_str()))
         .map(|v| v.get("value").and_then(Value::as_i64).unwrap_or(0))
         .sum();
-    if list.is_empty() {
-        "UNKNOWN".into()
-    } else if total == 0 {
-        "FREE".into()
-    } else {
-        "PAID".into()
+    match (list.is_empty(), total) {
+        (true, _) => "UNKNOWN",
+        (_, 0) => "FREE",
+        _ => "PAID",
     }
 }
 
@@ -344,4 +390,28 @@ pub async fn fetch_monthly_usage(client: &OciClient) -> Result<UsageSummary> {
         currency,
         items,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_plan_comes_from_the_subscription_record() {
+        let at = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap().with_timezone(&chrono::Utc);
+        let free = [json!({ "planType": "FREE_TIER", "upgradeState": "PROMO", "timeStart": "2026-11-27T08:00:00.000Z" })];
+        let paid = [json!({ "planType": "PAYG", "upgradeState": "UPGRADED", "timeStart": "2026-11-27T08:00:00.000Z" })];
+        let org = [json!({ "paymentModel": "FREE_TRIAL", "lifecycleState": "ACTIVE", "endDate": "2026-12-26T23:59:59.999Z" })];
+        let kind = |osp: &[Value], org: &[Value], t| plan_of(osp, org, at(t)).map(|p| p.kind);
+        // With and without the end date: the same last day.
+        for o in [&org[..], &[]] {
+            assert_eq!(kind(&free, o, "2026-12-26T23:59:00Z"), Some("TRIAL"));
+            assert_eq!(kind(&free, o, "2026-12-27T00:00:00Z"), Some("FREE"));
+        }
+        assert_eq!(kind(&[], &org, "2026-12-27T00:00:00Z"), Some("FREE"));
+        // Upgraded during the trial.
+        assert_eq!(kind(&paid, &org, "2026-12-01T00:00:00Z"), Some("PAYG"));
+        assert_eq!(kind(&[], &[], "2026-12-01T00:00:00Z"), None);
+    }
 }

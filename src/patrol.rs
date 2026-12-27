@@ -218,6 +218,15 @@ pub fn spawn(state: AppState) {
             run(&st).await;
         }
     });
+    let st = state.clone();
+    tokio::spawn(async move {
+        // Let agents call back first, so that these requests leave from the accounts' own machines.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            crate::api::refresh_plans(&st).await;
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+        }
+    });
     tokio::spawn(async move {
         // Agents need a moment to call back after a panel restart.
         tokio::time::sleep(Duration::from_secs(180)).await;

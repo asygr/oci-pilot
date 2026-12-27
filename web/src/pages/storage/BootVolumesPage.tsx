@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { Archive, CalendarClock, HardDrive, HardDriveUpload, Maximize2, RefreshCw, Trash2 } from 'lucide-react'
 import { SnapshotPolicyDialog, SnapshotTarget } from './SnapshotPolicyDialog'
 import { api, BootVolumeInfo } from '../../api'
-import { useApp } from '../../app/store'
+import { useApp, useFleet } from '../../app/store'
 import { DiskSource, ReimageDialog } from '../instances/ReimageDialog'
 import { fmtTime, shortAd } from '../../lib/format'
 import { errMsg, useFanout } from '../../lib/hooks'
@@ -14,10 +14,10 @@ import { useToast } from '../../ui/toast'
 
 type Row = BootVolumeInfo & { account_id: string }
 const keyOf = (r: Row) => `${r.account_id}/${r.id}`
-const FREE_GB = 200
 
 export function BootVolumesPage({ route }: { route: Route }) {
   const app = useApp()
+  const fleet = useFleet()
   const toast = useToast()
   const q = route.query.get('q') ?? ''
   const [attach, setAttach] = useState<string[]>(() => (route.query.get('orphaned') === '1' ? ['orphan'] : []))
@@ -39,6 +39,12 @@ export function BootVolumesPage({ route }: { route: Route }) {
     for (const r of rows) m.set(r.account_id, (m.get(r.account_id) ?? 0) + r.size_in_gbs)
     return m
   }, [rows])
+
+  const audits = useMemo(() => new Map(fleet?.accounts.map((a) => [a.account.id, a.audit]) ?? []), [fleet])
+  const freeGb = (id: string) => audits.get(id)?.boot_volume_gb_limit ?? 200
+  // Data volumes share the allowance, and Oracle counts them.
+  const usedGb = (id: string) => (usage.get(id) ?? 0) + (audits.get(id)?.block_volume_gb_used ?? 0)
+  const near = (id: string) => usedGb(id) >= freeGb(id) * 0.9
 
   const filtered = useMemo(() => {
     const term = q.trim().toLowerCase()
@@ -141,14 +147,16 @@ export function BootVolumesPage({ route }: { route: Route }) {
   const selectedRows = filtered.filter((r) => selected.includes(keyOf(r)))
   const orphanSel = selectedRows.filter((r) => r.is_orphaned)
   const orphanCount = rows.filter((r) => r.is_orphaned).length
-  const projected = resize ? (usage.get(resize.account_id) ?? 0) - resize.size_in_gbs + size : 0
+  const projected = resize ? usedGb(resize.account_id) - resize.size_in_gbs + size : 0
+
+  const projectedLimit = resize ? freeGb(resize.account_id) : 0
 
   return (
     <>
       <PageHeader
         icon={HardDrive}
         title="引导卷"
-        description="每个账号的引导卷合计 200 GB 以内免费。实例终止或重装后留下的孤立卷会继续占用额度。"
+        description="每个账号的免费存储由引导卷和块存储共用。实例终止或重装后留下的孤立卷会继续占用额度。"
         actions={
           <button className="btn" onClick={() => reload()} disabled={loading}>
             <RefreshCw className={loading ? 'animate-spin' : ''} /> 刷新
@@ -163,23 +171,23 @@ export function BootVolumesPage({ route }: { route: Route }) {
         <div className="card mb-4 max-w-md p-4">
           <div className="mb-2 flex items-center justify-between text-[12px]">
             <span className="font-semibold text-ink-2">免费存储额度 · {app.accountName(ids[0])}</span>
-            <span className="text-ink-3">单号上限 {FREE_GB} GB</span>
+            <span className="text-ink-3">免费 {freeGb(ids[0])} GB</span>
           </div>
-          <Meter used={usage.get(ids[0]) ?? 0} limit={FREE_GB} unit="GB" />
+          <Meter used={usedGb(ids[0])} limit={freeGb(ids[0])} unit="GB" />
         </div>
       )}
 
       {ids.length > 1 && rows.length > 0 && (() => {
         const failedIds = new Set(errors.map((e) => e.account_id))
         const perAcc = ids
-          .map((id) => ({ id, name: app.accountName(id), used: usage.get(id) ?? 0, failed: failedIds.has(id) }))
+          .map((id) => ({ id, name: app.accountName(id), used: usedGb(id), limit: freeGb(id), near: near(id), failed: failedIds.has(id) }))
           .sort((a, b) => (a.failed !== b.failed ? (a.failed ? 1 : -1) : b.used - a.used))
         const okAccs = perAcc.filter((a) => !a.failed)
         const totalUsed = okAccs.reduce((s, a) => s + a.used, 0)
-        const totalLimit = okAccs.length * FREE_GB
-        const overCnt = okAccs.filter((a) => a.used > FREE_GB).length
-        const nearCnt = okAccs.filter((a) => a.used >= 180 && a.used <= FREE_GB).length
-        const alertAccs = perAcc.filter((a) => a.failed || a.used >= 180)
+        const totalLimit = okAccs.reduce((s, a) => s + a.limit, 0)
+        const overCnt = okAccs.filter((a) => a.used > a.limit).length
+        const nearCnt = okAccs.filter((a) => a.near && a.used <= a.limit).length
+        const alertAccs = perAcc.filter((a) => a.failed || a.near)
         // Compact alert-first mode when > 3 accounts: default to showing only alert accounts (or top 3 if none)
         const compactMode = perAcc.length > 3
         const shown = expandQuota
@@ -195,10 +203,10 @@ export function BootVolumesPage({ route }: { route: Route }) {
               <div className="flex flex-wrap items-center gap-2 text-[13px]">
                 <span className="font-semibold text-ink">多账号免费存储额度</span>
                 <span className="text-ink-2">
-                  总计 <b>{totalUsed}</b> / {totalLimit} GB（{okAccs.length} 个正常账号 × {FREE_GB} GB
+                  总计 <b>{totalUsed}</b> / {totalLimit} GB（{okAccs.length} 个正常账号
                   {failedIds.size > 0 ? `，${failedIds.size} 个加载失败` : ''}）
                 </span>
-                {overCnt > 0 && <Badge tone="bad" dot>{overCnt} 个超 200G</Badge>}
+                {overCnt > 0 && <Badge tone="bad" dot>{overCnt} 个超出免费额度</Badge>}
                 {nearCnt > 0 && <Badge tone="warn" dot>{nearCnt} 个接近上限</Badge>}
                 {compactMode && !expandQuota && alertAccs.length === 0 && (
                   <Badge tone="good" dot>全部健康</Badge>
@@ -236,14 +244,14 @@ export function BootVolumesPage({ route }: { route: Route }) {
                         <span className="truncate font-medium text-ink">{a.name}</span>
                         {a.failed ? (
                           <span className="flex-none text-[11px] font-semibold text-bad">加载失败</span>
-                        ) : a.used > FREE_GB ? (
+                        ) : a.used > a.limit ? (
                           <span className="flex-none text-[11px] font-semibold text-bad">超额</span>
                         ) : null}
                       </div>
                       {a.failed ? (
                         <div className="py-1 text-[12px] text-ink-3">无法获取引导卷用量</div>
                       ) : (
-                        <Meter used={a.used} limit={FREE_GB} unit="GB" />
+                        <Meter used={a.used} limit={a.limit} unit="GB" />
                       )}
                     </button>
                   )
@@ -272,12 +280,12 @@ export function BootVolumesPage({ route }: { route: Route }) {
             />
             {ids.length > 1 && (
               <FilterGroup
-                title="账号（已用 / 200 GB）"
+                title="账号（引导卷）"
                 value={accs}
                 onChange={setAccs}
                 options={Array.from(usage.entries())
                   .sort((a, b) => b[1] - a[1])
-                  .map(([id, gb]) => ({ id, label: `${app.accountName(id)}  ${gb}G`, tone: gb > FREE_GB ? 'bad' : gb >= 180 ? 'warn' : undefined }))}
+                  .map(([id, gb]) => ({ id, label: `${app.accountName(id)}  ${gb}G`, tone: usedGb(id) > freeGb(id) ? 'bad' : near(id) ? 'warn' : undefined }))}
               />
             )}
           </FilterPanel>
@@ -354,9 +362,9 @@ export function BootVolumesPage({ route }: { route: Route }) {
         <Field label="新容量 (GB)">
           <input type="number" min={(resize?.size_in_gbs ?? 50) + 1} max={32768} value={size} onChange={(e) => setSize(Number(e.target.value))} className="input" />
         </Field>
-        <p className={`mt-3 rounded-md px-3 py-2 text-[12px] ${projected > FREE_GB ? 'bg-warn-soft text-warn' : 'bg-surface-2 text-ink-2'}`}>
-          扩容后该账号引导卷合计 <b>{projected} / {FREE_GB} GB</b>
-          {projected > FREE_GB ? '，超出免费额度会产生费用。' : '，仍在免费额度内。'}
+        <p className={`mt-3 rounded-md px-3 py-2 text-[12px] ${projected > projectedLimit ? 'bg-warn-soft text-warn' : 'bg-surface-2 text-ink-2'}`}>
+          扩容后该账号存储合计 <b>{projected} / {projectedLimit} GB</b>
+          {projected > projectedLimit ? '，超出免费额度：付费账号会计费，免费账号会失败。' : '，仍在免费额度内。'}
         </p>
         <p className="mt-2 text-[12px] text-ink-3">扩容后需要在系统内扩展分区（如 growpart + resize2fs），或重启让 cloud-init 自动扩展。</p>
       </Dialog>

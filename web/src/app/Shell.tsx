@@ -77,7 +77,7 @@ export const NAV: { group: string | null; items: NavItem[] }[] = [
       { label: '安全列表', lite: true, path: '/network/security-lists', icon: ShieldCheck, desc: '入站/出站规则编辑、端口模板、VCN 初始化' },
       { label: '网络安全组', path: '/network/nsgs', icon: ShieldHalf, desc: '按网卡生效的防火墙规则' },
       { label: '保留公网 IP', lite: true, path: '/network/reserved-ips', icon: Globe, desc: '静态 IP 池，在实例之间随时换绑' },
-      { label: '引导卷', lite: true, path: '/storage/boot-volumes', icon: HardDrive, desc: '多账号 200GB 免费额度、扩容、快照与清理孤立卷' },
+      { label: '引导卷', lite: true, path: '/storage/boot-volumes', icon: HardDrive, desc: '多账号免费额度、扩容、快照与清理孤立卷' },
       { label: '块存储卷', path: '/storage/block-volumes', icon: Database, desc: '数据盘创建、挂载、扩容' },
       { label: '备份', path: '/storage/backups', icon: Archive, desc: '卷备份、恢复与定时快照' },
       { label: '对象存储', path: '/storage/buckets', icon: Package, desc: '存储桶、文件管理、分享链接、生命周期' },

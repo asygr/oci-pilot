@@ -1,4 +1,4 @@
-use crate::oci::OciClient;
+use crate::oci::{OciClient, governance};
 use anyhow::Result;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -25,8 +25,14 @@ pub struct FreeTierAudit {
     pub arm_memory_gb_limit: f64,
     pub amd_micro_used: usize,
     pub amd_micro_limit: usize,
+    /// Boot and block volumes together: they share the free allowance.
     pub boot_volume_gb_used: i64,
     pub boot_volume_gb_limit: i64,
+    /// The block volume part of `boot_volume_gb_used`.
+    #[serde(default)]
+    pub block_volume_gb_used: i64,
+    #[serde(default)]
+    pub free_backups_limit: usize,
     pub orphaned_volumes_count: usize,
     pub total_instances: usize,
     pub running_instances: usize,
@@ -229,7 +235,7 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
     let mut amd_micro = 0usize;
     let mut total_instances = 0usize;
     let mut running_instances = 0usize;
-    let mut billing_risks = Vec::new();
+    let mut paid_shapes = Vec::new();
 
     for inst in &instances {
         let state = inst
@@ -253,7 +259,7 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
         } else if shape == "VM.Standard.E2.1.Micro" {
             amd_micro += 1;
         } else if !shape.is_empty() {
-            billing_risks.push(format!("收费规格实例：{} ({})", name, shape));
+            paid_shapes.push(format!("{name}（{shape}）"));
         }
     }
 
@@ -268,24 +274,36 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
         }
     }
 
-    // Always Free ARM is 4C/24G per tenancy. Free tenancies report their real (sometimes lower,
-    // e.g. 2C/12G) limit; upgraded ones report the paid limit (hundreds of OCPUs), so cap at 4/24.
-    let gov = crate::oci::governance::limit_total;
-    let (arm_c, arm_m) = tokio::join!(
-        gov(client, "compute", "standard-a1-core-regional-count"),
-        gov(client, "compute", "standard-a1-memory-regional-count")
+    let (arm_c, arm_m, micro, disk, backups) = tokio::join!(
+        governance::limit_total(client, "compute", "standard-a1-core-regional-count"),
+        governance::limit_total(client, "compute", "standard-a1-memory-regional-count"),
+        governance::limit_total(client, "compute", "vm-standard-e2-1-micro-count"),
+        governance::availability(client, "block-storage", "total-free-storage-gb-regional", None),
+        governance::limit_total(client, "block-storage", "free-backup-count"),
     );
-    let arm_c_limit = arm_c.unwrap_or(4.0).min(4.0);
-    let arm_m_limit = arm_m.unwrap_or(24.0).min(24.0);
+    let kind = client.account.effective_account_type();
+    let free_only = kind.as_deref() == Some("FREE");
+    let (arm_c_limit, arm_m_limit) = arm_allowance(free_only, arm_c, arm_m);
+    let micro_limit = micro.map_or(2, |m| m as usize).min(2);
+    let boot_limit = disk.map(|(used, left)| (used + left).round() as i64).filter(|g| *g > 0).unwrap_or(200);
+    // Oracle counts data volumes too.
+    let block_gb = disk.map_or(0, |(used, _)| (used.round() as i64 - boot_gb).max(0));
+    let storage_gb = boot_gb + block_gb;
 
-    if arm_ocpus > 4.0 || arm_mem > 24.0 {
-        billing_risks.push(format!("ARM 超出 4C/24G 免费上限（当前 {}C/{}G）", arm_ocpus, arm_mem));
+    let over = match kind.as_deref() {
+        Some("FREE") => "可能被 Oracle 停用",
+        Some("TRIAL") => "现在用试用额度抵扣，试用结束后可能被停用",
+        _ => "超出部分会计费",
+    };
+    let mut billing_risks: Vec<String> = paid_shapes.iter().map(|s| format!("不在免费范围的规格：{s}，{}", if over.starts_with("超出") { "会计费" } else { over })).collect();
+    if arm_ocpus > arm_c_limit || arm_mem > arm_m_limit {
+        billing_risks.push(format!("ARM 超出 {arm_c_limit}C/{arm_m_limit}G 免费额度（当前 {arm_ocpus}C/{arm_mem}G），{over}"));
     }
     if amd_micro > 2 {
-        billing_risks.push(format!("AMD Micro 超出 2 台免费上限（当前 {} 台）", amd_micro));
+        billing_risks.push(format!("AMD Micro 超出 2 台免费额度（当前 {amd_micro} 台），{over}"));
     }
-    if boot_gb > 200 {
-        billing_risks.push(format!("引导卷超出 200 GB 免费上限（当前 {} GB）", boot_gb));
+    if storage_gb > boot_limit {
+        billing_risks.push(format!("引导卷和块存储超出 {boot_limit} GB 免费额度（当前 {storage_gb} GB），{over}"));
     }
 
     Ok(FreeTierAudit {
@@ -294,12 +312,34 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
         arm_memory_gb_used: arm_mem,
         arm_memory_gb_limit: arm_m_limit,
         amd_micro_used: amd_micro,
-        amd_micro_limit: 2,
-        boot_volume_gb_used: boot_gb,
-        boot_volume_gb_limit: 200,
+        amd_micro_limit: micro_limit,
+        boot_volume_gb_used: storage_gb,
+        boot_volume_gb_limit: boot_limit,
+        block_volume_gb_used: block_gb,
+        free_backups_limit: backups.filter(|b| *b > 0.0).map_or(5, |b| b as usize),
         orphaned_volumes_count: orphaned,
         total_instances,
         running_instances,
         billing_risks,
     })
+}
+
+/// Free ARM per month is 1,500 OCPU hours and 9,000 GB hours, which is 2C/12G around the clock.
+/// The service limit of an Always Free tenancy is that allowance. Trial and paid tenancies have a
+/// higher limit, of which only this much is free.
+fn arm_allowance(free_only: bool, cores: Option<f64>, mem: Option<f64>) -> (f64, f64) {
+    let (c, m) = (cores.unwrap_or(2.0), mem.unwrap_or(12.0));
+    if free_only { (c, m) } else { (c.min(2.0), m.min(12.0)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arm_allowance;
+
+    #[test]
+    fn only_a_free_tenancy_takes_its_limit_as_the_allowance() {
+        assert_eq!(arm_allowance(true, Some(4.0), Some(24.0)), (4.0, 24.0));
+        assert_eq!(arm_allowance(false, Some(80.0), Some(512.0)), (2.0, 12.0));
+        assert_eq!(arm_allowance(false, None, None), (2.0, 12.0));
+    }
 }

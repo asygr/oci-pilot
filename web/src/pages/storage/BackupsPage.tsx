@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { Archive, CalendarClock, HardDriveUpload, Pencil, Play, RefreshCw, RotateCcw, Trash2 } from 'lucide-react'
 import { api } from '../../api'
 import { api2, BackupInfo, SnapshotPolicy } from '../../api2'
-import { useApp } from '../../app/store'
+import { useApp, useFleet } from '../../app/store'
 import { fmtAgo, fmtTime, shortAd } from '../../lib/format'
 import { errMsg, useAsync, useFanout } from '../../lib/hooks'
 import { Route, setQuery } from '../../lib/router'
@@ -15,11 +15,11 @@ import { SnapshotPolicyDialog } from './SnapshotPolicyDialog'
 import { Select } from '../../ui/Select'
 
 type Row = BackupInfo & { account_id: string }
-const FREE_BACKUPS = 5
 const freqLabel = (h: number) => (h === 24 ? '每天' : h === 168 ? '每周' : h % 24 === 0 ? `每 ${h / 24} 天` : `每 ${h} 小时`)
 
 export function BackupsPage({ route }: { route: Route }) {
   const app = useApp()
+  const fleet = useFleet()
   const toast = useToast()
   const tab = (route.query.get('tab') as 'backups' | 'policies') || 'backups'
   const q = route.query.get('q') ?? ''
@@ -48,7 +48,8 @@ export function BackupsPage({ route }: { route: Route }) {
     rows.forEach((r) => m.set(r.account_id, (m.get(r.account_id) ?? 0) + 1))
     return m
   }, [rows])
-  const over = Array.from(perAccount.entries()).filter(([id, n]) => n > FREE_BACKUPS && app.accounts.find((a) => a.id === id)?.account_type === 'FREE')
+  const freeBackups = (id: string) => fleet?.accounts.find((a) => a.account.id === id)?.audit?.free_backups_limit || 5
+  const over = Array.from(perAccount.entries()).filter(([id, n]) => n > freeBackups(id))
 
   const run = async (fn: () => Promise<unknown>, ok: string, after?: () => void) => {
     setBusy(true)
@@ -146,7 +147,7 @@ export function BackupsPage({ route }: { route: Route }) {
       <ErrorsBanner errors={b.errors} label={app.accountName} onRetry={b.reload} />
       {over.length > 0 && (
         <div className="mb-4 rounded-lg border border-warn/30 bg-warn-soft px-4 py-2.5 text-[13px] text-warn">
-          {over.map(([id, n]) => `${app.accountName(id)} 有 ${n} 份备份`).join('、')}，超出 Always Free 的 {FREE_BACKUPS} 份免费额度，超出部分会计费。
+          {over.map(([id, n]) => `${app.accountName(id)} 有 ${n} 份备份（免费 ${freeBackups(id)} 份）`).join('、')}，付费账号超出的部分会计费。
         </div>
       )}
 
@@ -288,7 +289,7 @@ export function BackupsPage({ route }: { route: Route }) {
             </Select>
           </Field>
         </div>
-        <p className="mt-3 text-[12px] text-ink-3">恢复会创建一个新卷，不会覆盖原卷；新卷同样占用 200 GB 免费存储额度。</p>
+        <p className="mt-3 text-[12px] text-ink-3">恢复会创建一个新卷，不会覆盖原卷；新卷同样占用免费存储额度。</p>
       </Dialog>
 
       <ConfirmDialog

@@ -160,7 +160,7 @@ export function ReimageDialog({ inst, disk, onClose }: { inst?: FleetInstance | 
             <input type="checkbox" className="mt-0.5" checked={drop} onChange={(e) => setDrop(e.target.checked)} />
             <span>
               确认新系统能登录后，删除原来的系统盘
-              <span className="block text-[12px] text-ink-3">不勾选则保留，方便反悔；保留期间继续占用 200 GB 免费额度</span>
+              <span className="block text-[12px] text-ink-3">不勾选则保留，方便反悔；保留期间继续占用免费存储额度</span>
             </span>
           </label>
         </div>

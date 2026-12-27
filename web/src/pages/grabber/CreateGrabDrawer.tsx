@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { CheckCircle2, ChevronDown, ChevronRight, Rocket, Sparkles } from 'lucide-react'
 import { api, GrabJobView, GrabMode, GrabSpec } from '../../api'
-import { useApp } from '../../app/store'
+import { useApp, useFleet } from '../../app/store'
 import { errMsg } from '../../lib/hooks'
 import { LOCAL_ORIGIN, PANEL_URL } from '../../lib/panel'
 import { AgentCheckbox } from '../../ui/AgentCheckbox'
@@ -29,7 +29,8 @@ export function CreateGrabDrawer({
   onClose: () => void
   onCreated?: () => void
 }) {
-  const { accounts, fleet, health, scope, scopedIds } = useApp()
+  const { accounts, health, scope, scopedIds } = useApp()
+  const fleet = useFleet(open)
   const toast = useToast()
   const [ids, setIds] = useState<string[]>([])
   const [q, setQ] = useState('')
@@ -85,12 +86,12 @@ export function CreateGrabDrawer({
   const switchMode = (m: GrabMode) => {
     setMode(m)
     if (m === 'resize') {
-      // 升降配: start small (most likely to have stock), aim for the full free allowance.
+      // 升降配: start small (most likely to have stock), aim for the free allowance.
       setShape('VM.Standard.A1.Flex')
       setOcpus(1)
       setMem(6)
-      setTOcpus(4)
-      setTMem(24)
+      setTOcpus(2)
+      setTMem(12)
     } else {
       setOcpus(2)
       setMem(12)
@@ -123,6 +124,12 @@ export function CreateGrabDrawer({
 
   // What the account must have room for in the end.
   const [needC, needG] = resize ? [tOcpus, tMem] : [ocpus, mem]
+  const overFree = shape.includes('A1')
+    ? accounts.filter((a) => {
+        const f = armFree(a.id)
+        return ids.includes(a.id) && f && (f.c < needC || f.g < needG)
+      })
+    : []
   const pickFree = () => {
     const next = accounts
       .filter((a) => {
@@ -291,6 +298,17 @@ export function CreateGrabDrawer({
               <input type="number" min={50} max={200} value={disk} onChange={(e) => setDisk(Number(e.target.value))} className="input" />
             </Field>
           </div>
+          {overFree.length > 0 && (
+            <p className="mt-2 rounded-md bg-warn-soft px-3 py-2 text-[12px] text-warn">
+              {needC}C/{needG}G 超出免费剩余额度：
+              {overFree
+                .map((a) => {
+                  const f = armFree(a.id)!
+                  return `${a.tenancy_name || a.name}（余 ${f.c}C/${f.g}G${a.account_type === 'FREE' ? '，会一直抢不到' : a.account_type === 'PAYG' ? '，超出会计费' : ''}）`
+                })
+                .join('、')}
+            </p>
+          )}
           {resize && (
             <div className="mt-3 rounded-lg border border-line px-3.5 py-3">
               <span className="field-label">升配目标</span>

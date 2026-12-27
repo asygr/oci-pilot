@@ -204,7 +204,7 @@ export function AccountDetail({ accountId }: { accountId: string }) {
             {[
               { t: 'ARM OCPU', node: a && <Meter used={a.arm_ocpus_used} limit={a.arm_ocpus_limit} unit="OCPU" /> },
               { t: 'ARM 内存', node: a && <Meter used={a.arm_memory_gb_used} limit={a.arm_memory_gb_limit} unit="GB" /> },
-              { t: '引导卷存储', node: a && <Meter used={a.boot_volume_gb_used} limit={a.boot_volume_gb_limit} unit="GB" /> },
+              { t: '存储（引导卷 + 块存储）', node: a && <Meter used={a.boot_volume_gb_used} limit={a.boot_volume_gb_limit} unit="GB" /> },
               { t: 'AMD Micro', node: a && <Meter used={a.amd_micro_used} limit={a.amd_micro_limit} unit="台" /> },
             ].map((c) => (
               <div key={c.t} className="card p-4">
@@ -225,7 +225,7 @@ export function AccountDetail({ accountId }: { accountId: string }) {
             <Stat
               label="ARM 剩余"
               value={a ? `${Math.max(0, a.arm_ocpus_limit - a.arm_ocpus_used)}C / ${Math.max(0, a.arm_memory_gb_limit - a.arm_memory_gb_used)}G` : '—'}
-              sub="可用于创建新实例"
+              sub="免费额度内还能创建"
               tone={a && a.arm_ocpus_limit - a.arm_ocpus_used >= 1 ? 'good' : undefined}
               to={() => setGrab(true)}
             />
@@ -310,6 +310,7 @@ export function AccountDetail({ accountId }: { accountId: string }) {
                     '未知'
                   ),
               },
+              ...(acc.trial_ends_at ? [{ k: Date.parse(acc.trial_ends_at) > Date.now() ? '试用到期' : '试用已结束', v: fmtTime(acc.trial_ends_at) }] : []),
               { k: '主区域', v: acc.home_region || acc.region },
               { k: '已订阅区域', v: (acc.subscribed_regions?.length ? acc.subscribed_regions : [acc.region]).join('、') },
               { k: '出口', v: <ExitCell account={acc} onEdit={() => setExit(true)} /> },

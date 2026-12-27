@@ -109,7 +109,7 @@ export function Dashboard() {
           key: `br${a.id}`,
           tone: 'bad',
           icon: Wallet,
-          title: `${name} 存在计费风险（${audit.billing_risks.length} 项）`,
+          title: `${name} 有 ${audit.billing_risks.length} 项超出免费额度`,
           sub: audit.billing_risks.join(' · '),
           action: '去对账',
           run: () => navigate('/monitoring/billing'),
@@ -127,7 +127,7 @@ export function Dashboard() {
             navigate('/storage/boot-volumes?orphaned=1')
           },
         })
-      else if (audit.boot_volume_gb_used >= 180)
+      else if (audit.boot_volume_gb_used >= audit.boot_volume_gb_limit * 0.9)
         out.push({ key: `s${a.id}`, tone: 'warn', icon: HardDrive, title: `${name} 存储接近免费上限`, sub: `${audit.boot_volume_gb_used} / ${audit.boot_volume_gb_limit} GB`, action: '查看', run: () => navigate(to) })
       const free = audit.arm_ocpus_limit - audit.arm_ocpus_used
       if (h.status === 'ALIVE' && free >= 1 && !runningJobs.has(a.id))

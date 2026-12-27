@@ -44,6 +44,19 @@ export function useApp() {
   return v
 }
 
+/** The accounts' quota audit, loaded when a page that shows it opens first. */
+export function useFleet(needed = true) {
+  const { fleet, fleetLoading, fleetAt, accounts, reloadFleet } = useApp()
+  const load = needed && !fleet && !fleetLoading && !fleetAt && accounts.length > 0
+  const tried = useRef(false)
+  useEffect(() => {
+    if (!load || tried.current) return
+    tried.current = true
+    reloadFleet(true)
+  }, [load, reloadFleet])
+  return fleet
+}
+
 export function AppProvider({ children }: { children: ReactNode }) {
   const toast = useToast()
   const [accounts, setAccounts] = useState<AccountSummary[]>([])

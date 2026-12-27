@@ -110,7 +110,7 @@ export function SnapshotPolicyDialog({
           </Field>
         </div>
         <p className="rounded-md bg-warn-soft px-3 py-2 text-[12px] text-warn">
-          Always Free 账号全部卷备份合计只有 5 份免费，超出按存储计费。多个卷都开定时快照时请把保留份数设小一些。
+          每个账号的全部卷备份合计只有 5 份免费：免费账号超出会创建失败，付费账号超出的部分计费。多个卷都开定时快照时请把保留份数设小一些。
         </p>
       </div>
     </Dialog>
