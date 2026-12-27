@@ -26,7 +26,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 ssh-key = { version = "0.6", default-features = false, features = ["std", "ed25519", "ecdsa", "rsa"] }
 tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.6", features = ["cors", "fs"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }

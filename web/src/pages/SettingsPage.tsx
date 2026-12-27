@@ -206,7 +206,7 @@ export function SystemPage() {
   const toast = useToast()
   const [s, setS] = useState<SystemSettings | null>(null)
   const [interval, setIntervalMin] = useState(0)
-  const [watch, setWatch] = useState({ alert_unexpected_stop: true, auto_restart: false, alert_agent_offline: true })
+  const [watch, setWatch] = useState({ alert_unexpected_stop: true, auto_restart: false, alert_agent_offline: true, auto_onboard: true })
   const [pw, setPw] = useState('')
   const [pw2, setPw2] = useState('')
   const [busy, setBusy] = useState(false)
@@ -277,6 +277,18 @@ export function SystemPage() {
               <span>
                 <span className="font-medium">Agent 离线告警</span>
                 <span className="block text-[12px] text-ink-3">装了 Agent 的机器失去联系时推送告警，恢复后再通知一次。</span>
+              </span>
+            </label>
+          </div>
+          <div className="mt-2.5">
+            <label className="flex items-start gap-2.5">
+              <input type="checkbox" className="mt-0.5" checked={watch.auto_onboard} onChange={(e) => setWatch({ ...watch, auto_onboard: e.target.checked })} />
+              <span>
+                <span className="font-medium">自动接入机器</span>
+                <span className="block text-[12px] text-ink-3">
+                  在 Oracle 控制台开的、或导入账号前就有的机器，只要密钥库里有它创建时用的私钥，就自动登录、绑定并装上 Agent，每台只试一次。
+                  {s && !s.public_url && '（需要先用公网地址打开一次面板）'}
+                </span>
               </span>
             </label>
           </div>

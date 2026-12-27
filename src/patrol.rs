@@ -3,7 +3,7 @@
 //! nor repeats an alert.
 use crate::api::{AppState, instances_for_report};
 use crate::automation::{Event, emit};
-use crate::config::{AccountConfig, WatchConfig};
+use crate::config::{AccountConfig, AppConfig, WatchConfig};
 use crate::lifecycle;
 use crate::notify::Msg;
 use crate::oci::{OciClient, blockstore, compute, identity};
@@ -77,6 +77,8 @@ pub struct Memory {
     pub reminded: HashMap<String, String>,
     /// DDNS record -> failures in a row.
     pub ddns_fails: HashMap<String, u32>,
+    /// Machines the panel has tried to connect by itself. Once each.
+    pub auto_onboarded: HashSet<String>,
     pub last_run: Option<String>,
 }
 
@@ -356,9 +358,38 @@ async fn check_machines(st: &AppState, acc: &AccountConfig, client: &OciClient, 
             Step::GaveUp => down.push(format!("• {} 连续 {} 次自动开机都没有成功，不再尝试，请手动处理", who, MAX_RESTARTS)),
         }
     }
+    if watch.auto_onboard {
+        connect_new(st, acc, &list).await;
+    }
     if errs.is_empty() {
         find_gone(st, acc, client, &list).await;
     }
+}
+
+/// Running machines made outside the panel (Oracle console, or there before the import) are connected
+/// when the panel holds the very key they were created with. Never by guessing keys.
+async fn connect_new(st: &AppState, acc: &AccountConfig, list: &[compute::InstanceInfo]) {
+    let (cfg, tried) = (st.config.read().await.clone(), read(|m| m.auto_onboarded.clone()));
+    let Ok(server) = crate::agent::public_server_url(cfg.public_url.as_deref()) else { return };
+    for i in connectable(&cfg, &tried, list) {
+        if crate::agent::hub().online_for(&i.id, i.public_ip.as_deref().unwrap_or("")).await.is_some() || st.tasks.machine_task(&i.id).await.is_some() {
+            continue;
+        }
+        match lifecycle::start_onboard(st, acc, &i.region, &i.id, &i.display_name, Some(server.clone())).await {
+            Ok(_) => {
+                update(|m| m.auto_onboarded.insert(i.id.clone()));
+            }
+            Err(e) => tracing::warn!("自动接入 {} 没有开始：{:#}", i.display_name, e),
+        }
+    }
+}
+
+fn connectable<'a>(cfg: &AppConfig, tried: &HashSet<String>, list: &'a [compute::InstanceInfo]) -> Vec<&'a compute::InstanceInfo> {
+    list.iter()
+        .filter(|i| i.lifecycle_state == "RUNNING" && i.public_ip.is_some() && !tried.contains(&i.id))
+        .filter(|i| !cfg.instance_logins.iter().any(|l| l.instance_id == i.id) && !cfg.agents.iter().any(|a| a.instance_id.as_ref() == Some(&i.id)))
+        .filter(|i| !crate::logins::launched_with(cfg, i).is_empty())
+        .collect()
 }
 
 /// Machines the panel still has something for but that no longer exist (terminated in the Oracle
@@ -456,6 +487,23 @@ mod tests {
 
     fn rec(state: &str) -> MachineRec {
         MachineRec { state: state.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn only_machines_made_with_our_key_are_connected() {
+        let key = crate::sshkeys::generate("k").unwrap();
+        let inst = |id: &str, state: &str, keys: &str| -> compute::InstanceInfo {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "display_name": id, "lifecycle_state": state, "shape": "s", "ocpus": 1.0, "memory_in_gbs": 1.0,
+                "availability_domain": "", "region": "r", "time_created": "", "public_ip": "192.0.2.1", "ssh_authorized_keys": keys
+            }))
+            .unwrap()
+        };
+        let list = [inst("mine", "RUNNING", &key.public_key), inst("off", "STOPPED", &key.public_key), inst("other", "RUNNING", "ssh-ed25519 AAAAother x"), inst("tried", "RUNNING", &key.public_key), inst("bound", "RUNNING", &key.public_key)];
+        let login = serde_json::from_value(serde_json::json!({ "instance_id": "bound", "account_id": "a", "key_id": key.id, "user": "ubuntu", "port": 22, "verified_at": "" })).unwrap();
+        let cfg = AppConfig { ssh_keys: vec![key], instance_logins: vec![login], ..Default::default() };
+        let got: Vec<&str> = connectable(&cfg, &HashSet::from(["tried".to_string()]), &list).iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(got, ["mine"]);
     }
 
     #[test]

@@ -185,7 +185,20 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .nest("/api", public_auth.merge(crate::agent::agent_protocol_routes()).merge(api))
         .fallback_service(spa)
+        .layer(middleware::from_fn(browser_cache))
+        .layer(tower_http::compression::CompressionLayer::new())
         .with_state(state)
+}
+
+/// File names under /assets carry a hash of their content: keep them. index.html names them: ask every time.
+async fn browser_cache(req: Request, next: middleware::Next) -> Response {
+    let path = req.uri().path().to_string();
+    let mut res = next.run(req).await;
+    if !path.starts_with("/api") && res.status().is_success() {
+        let v = if path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+        res.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static(v));
+    }
+    res
 }
 
 pub(crate) async fn find_account(state: &AppState, account_id: &str) -> anyhow::Result<AccountConfig> {
@@ -1369,7 +1382,9 @@ fn system_settings_json(cfg: &AppConfig) -> Value {
             "alert_unexpected_stop": cfg.watch.alert_unexpected_stop,
             "auto_restart": cfg.watch.auto_restart,
             "alert_agent_offline": cfg.watch.alert_agent_offline,
-        }
+            "auto_onboard": cfg.watch.auto_onboard,
+        },
+        "public_url": cfg.public_url,
     })
 }
 
@@ -1382,6 +1397,7 @@ struct WatchReq {
     alert_unexpected_stop: bool,
     auto_restart: bool,
     alert_agent_offline: Option<bool>,
+    auto_onboard: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1390,6 +1406,8 @@ struct UpdateSystemSettingsReq {
     panel_password: Option<String>,
     watch: Option<WatchReq>,
     edition: Option<String>,
+    /// The address this browser opened the panel at.
+    public_url: Option<String>,
 }
 
 async fn update_system_settings(State(state): State<AppState>, Json(req): Json<UpdateSystemSettingsReq>) -> ApiResult<Value> {
@@ -1405,6 +1423,10 @@ async fn update_system_settings(State(state): State<AppState>, Json(req): Json<U
         cfg.watch.alert_unexpected_stop = w.alert_unexpected_stop;
         cfg.watch.auto_restart = w.auto_restart;
         cfg.watch.alert_agent_offline = w.alert_agent_offline.unwrap_or(cfg.watch.alert_agent_offline);
+        cfg.watch.auto_onboard = w.auto_onboard.unwrap_or(cfg.watch.auto_onboard);
+    }
+    if let Some(u) = req.public_url {
+        cfg.public_url = Some(crate::agent::public_server_url(Some(&u))?);
     }
     let mut new_token = None;
     if let Some(pw) = req.panel_password {
@@ -1570,7 +1592,8 @@ struct ImportReq {
 
 async fn backup_import(State(state): State<AppState>, Json(req): Json<ImportReq>) -> ApiResult<Value> {
     let plain = crypto::backup_open(&req.password, &req.backup)?;
-    let incoming: AppConfig = serde_json::from_str(&plain)?;
+    let mut incoming: AppConfig = serde_json::from_str(&plain)?;
+    incoming.apply_defaults(); // a backup from before these defaults
     let mut cfg = state.config.write().await;
     let replace = req.mode.as_deref() == Some("replace");
     let keys_before = cfg.ssh_keys.len();
@@ -2033,7 +2056,8 @@ async fn batch_add_accounts(State(state): State<AppState>, Json(req): Json<Batch
 pub async fn run_server(host: &str, port: u16) -> anyhow::Result<()> {
     let config_path = crate::config::default_config_path();
     let data_dir = config_path.parent().unwrap_or_else(|| std::path::Path::new("data")).to_path_buf();
-    let cfg = load_config(&config_path)?;
+    let mut cfg = load_config(&config_path)?;
+    let new_defaults = cfg.apply_defaults();
     crate::inbox::init(&data_dir);
     patrol::init(&data_dir);
     let state = AppState {
@@ -2071,6 +2095,9 @@ pub async fn run_server(host: &str, port: u16) -> anyhow::Result<()> {
             s2.grabber.resume_jobs(&accounts).await;
             s2.tasks.resume_all(&s2).await;
         });
+    }
+    if new_defaults {
+        save(&state, &*state.config.read().await).await?;
     }
     apply_pending_reset(&state).await;
     crate::backup::spawn(data_dir.clone());

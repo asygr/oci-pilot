@@ -200,9 +200,17 @@ pub async fn resolve(state: &AppState, account: &AccountConfig, choice: &Choice,
     }
     let key = generate(&auto_name(name_hint))?;
     let out = Resolved { generated: true, ..from_library(&key) };
+    // One key for every machine from here on, instead of another file per machine.
+    let first = cfg.default_ssh_key_id.is_none();
+    if first {
+        cfg.default_ssh_key_id = Some(key.id.clone());
+    }
     cfg.ssh_keys.push(key);
     if let Err(e) = save(state, &cfg).await {
         cfg.ssh_keys.pop();
+        if first {
+            cfg.default_ssh_key_id = None;
+        }
         return Err(e.context("保存自动生成的 SSH 密钥失败，已取消创建"));
     }
     Ok(out)
@@ -212,7 +220,7 @@ pub async fn resolve(state: &AppState, account: &AccountConfig, choice: &Choice,
 pub async fn discard(state: &AppState, key: &Resolved) {
     let Some(id) = key.id.as_ref().filter(|_| key.generated) else { return };
     let mut cfg = state.config.write().await;
-    // The user may have made it the default in the meantime.
+    // The default stays: the next launch uses it.
     if cfg.default_ssh_key_id.as_ref() == Some(id) {
         return;
     }

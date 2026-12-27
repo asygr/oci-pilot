@@ -283,11 +283,14 @@ pub struct WatchConfig {
     /// Alert when an agent stops reporting while its machine should be up
     #[serde(default = "yes")]
     pub alert_agent_offline: bool,
+    /// Connect machines made outside the panel by itself: bind the login, install the agent.
+    #[serde(default = "yes")]
+    pub auto_onboard: bool,
 }
 
 impl Default for WatchConfig {
     fn default() -> Self {
-        Self { alert_unexpected_stop: true, auto_restart: false, alert_agent_offline: true }
+        Self { alert_unexpected_stop: true, auto_restart: false, alert_agent_offline: true, auto_onboard: true }
     }
 }
 
@@ -344,6 +347,29 @@ pub struct AppConfig {
     /// Proxies handed out automatically to accounts that have none (see proxypool.rs).
     #[serde(default)]
     pub proxy_pool: Vec<String>,
+    /// The address machines reach the panel at, learned from the browser.
+    #[serde(default)]
+    pub public_url: Option<String>,
+    /// Which round of defaults this file has been given (see `apply_defaults`).
+    #[serde(default)]
+    pub defaults_round: u32,
+}
+
+impl AppConfig {
+    /// Once per file: panels set up before watching was on by default get it too. Switching it off
+    /// afterwards sticks. True = something to save.
+    pub fn apply_defaults(&mut self) -> bool {
+        if self.defaults_round >= 1 {
+            return false;
+        }
+        self.defaults_round = 1;
+        if self.monitor_interval_min == 0 {
+            // With the patrol off none of the watch settings had any effect.
+            self.monitor_interval_min = 10;
+            self.watch = WatchConfig::default();
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -719,4 +745,17 @@ pub fn parse_oci_ini(
         agent_proxy_off: false,
         exit_via: None,
     })
+}
+
+#[cfg(test)]
+mod default_tests {
+    use super::*;
+
+    #[test]
+    fn watching_is_switched_on_once() {
+        let mut c = AppConfig::default();
+        assert!(c.apply_defaults() && c.monitor_interval_min == 10 && c.watch.auto_onboard);
+        c.monitor_interval_min = 0;
+        assert!(!c.apply_defaults() && c.monitor_interval_min == 0, "switched off by the user: stays off");
+    }
 }

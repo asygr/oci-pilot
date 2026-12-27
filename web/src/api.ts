@@ -308,7 +308,8 @@ export interface SystemSettings {
   edition?: 'full' | 'lite'
   has_panel_password: boolean
   password_from_env: boolean
-  watch: { alert_unexpected_stop: boolean; auto_restart: boolean; alert_agent_offline: boolean }
+  watch: { alert_unexpected_stop: boolean; auto_restart: boolean; alert_agent_offline: boolean; auto_onboard: boolean }
+  public_url?: string | null
   token?: string | null
 }
 
@@ -790,7 +791,7 @@ export const api = {
   updateNotify: (cfg: NotifyConfig) => req<NotifyConfig>('/notify', put(cfg)),
   testNotify: () => req<{ results: string[] }>('/notify/test', post()),
   getSystemSettings: () => req<SystemSettings>('/settings/system'),
-  updateSystemSettings: (payload: { monitor_interval_min?: number; panel_password?: string; watch?: SystemSettings['watch']; edition?: 'full' | 'lite' }) =>
+  updateSystemSettings: (payload: { monitor_interval_min?: number; panel_password?: string; watch?: SystemSettings['watch']; edition?: 'full' | 'lite'; public_url?: string }) =>
     req<SystemSettings>('/settings/system', put(payload)),
   getSecurity: () => req<SecuritySettings>('/settings/security'),
   totpSetup: () => req<{ secret: string; uri: string }>('/settings/security/totp/setup', post()),

@@ -339,14 +339,7 @@ async fn prepare(account: &AccountConfig, req: &GrabRequest) -> Result<Prepared>
 
     let subnet_id = match req.subnet_id.clone().filter(|s| !s.trim().is_empty()) {
         Some(s) => s,
-        None => {
-            network::list_subnets(&client)
-                .await?
-                .into_iter()
-                .find(|s| !s.prohibit_public_ip)
-                .context("该区域没有公有子网，请先在「安全列表」页初始化网络")?
-                .id
-        }
+        None => network::public_subnet(&client).await?,
     };
 
     let mut all = vec![GrabSpec { shape: req.shape.clone(), ocpus: req.ocpus, memory_in_gbs: req.memory_in_gbs }];

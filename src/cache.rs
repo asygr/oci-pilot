@@ -197,6 +197,8 @@ fn ttl_for_path(path: &str) -> Option<u64> {
         || path.ends_with("/subnets")
         || path.ends_with("/vcns")
         || path.ends_with("/regions")
+        || path.ends_with("/shapes")
+        || path.ends_with("/limit-services")
     {
         return Some(6 * 3600);
     }

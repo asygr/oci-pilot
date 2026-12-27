@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from 'react'
+import { FormEvent, lazy, Suspense, useEffect, useState } from 'react'
 import { Cloud, Lock } from 'lucide-react'
 import { api, getPilotToken, setPilotToken } from './api'
 import { CommandPalette } from './app/CommandPalette'
@@ -6,35 +6,39 @@ import { Shell } from './app/Shell'
 import { AppProvider } from './app/store'
 import { errMsg } from './lib/hooks'
 import { href, Route, useRoute } from './lib/router'
-import { AccountDetail } from './pages/accounts/AccountDetail'
-import { AccountsPage } from './pages/accounts/AccountsPage'
 import { QiRelay } from './pages/accounts/QiRelay'
 import { Dashboard } from './pages/Dashboard'
-import { GrabberPage } from './pages/grabber/GrabberPage'
-import { InstanceDetail } from './pages/instances/InstanceDetail'
-import { InstancesPage } from './pages/instances/InstancesPage'
-import { AgentsPage } from './pages/agents/AgentsPage'
-import { SecurityListsPage } from './pages/network/SecurityListsPage'
-import { ReservedIpsPage } from './pages/network/ReservedIpsPage'
-import { IpHuntPage } from './pages/network/IpHuntPage'
-import { LimitsPage } from './pages/governance/LimitsPage'
-import { AuditPage } from './pages/governance/AuditPage'
-import { SecurityPage } from './pages/SecurityPage'
-import { NotificationsPage, SystemPage } from './pages/SettingsPage'
-import { BootVolumesPage } from './pages/storage/BootVolumesPage'
-import { BlockVolumesPage } from './pages/storage/BlockVolumesPage'
-import { BackupsPage } from './pages/storage/BackupsPage'
-import { ImagesPage } from './pages/storage/ImagesPage'
-import { BucketsPage } from './pages/objectstorage/BucketsPage'
-import { BucketDetail } from './pages/objectstorage/BucketDetail'
-import { NsgPage } from './pages/network/NsgPage'
-import { TrafficPage } from './pages/monitoring/TrafficPage'
-import { BillingPage } from './pages/monitoring/BillingPage'
-import { DdnsPage } from './pages/automation/DdnsPage'
-import { WorkflowsPage } from './pages/automation/WorkflowsPage'
 import { EmptyState } from './ui/bits'
 import { PageErrorBoundary } from './ui/ErrorBoundary'
 import { ToastProvider } from './ui/toast'
+import { LOCAL_ORIGIN, PANEL_URL } from './lib/panel'
+
+// Pages load when they are opened; only the dashboard comes with the first download.
+const AccountDetail = lazy(() => import('./pages/accounts/AccountDetail').then((m) => ({ default: m.AccountDetail })))
+const AccountsPage = lazy(() => import('./pages/accounts/AccountsPage').then((m) => ({ default: m.AccountsPage })))
+const GrabberPage = lazy(() => import('./pages/grabber/GrabberPage').then((m) => ({ default: m.GrabberPage })))
+const InstanceDetail = lazy(() => import('./pages/instances/InstanceDetail').then((m) => ({ default: m.InstanceDetail })))
+const InstancesPage = lazy(() => import('./pages/instances/InstancesPage').then((m) => ({ default: m.InstancesPage })))
+const AgentsPage = lazy(() => import('./pages/agents/AgentsPage').then((m) => ({ default: m.AgentsPage })))
+const SecurityListsPage = lazy(() => import('./pages/network/SecurityListsPage').then((m) => ({ default: m.SecurityListsPage })))
+const ReservedIpsPage = lazy(() => import('./pages/network/ReservedIpsPage').then((m) => ({ default: m.ReservedIpsPage })))
+const IpHuntPage = lazy(() => import('./pages/network/IpHuntPage').then((m) => ({ default: m.IpHuntPage })))
+const LimitsPage = lazy(() => import('./pages/governance/LimitsPage').then((m) => ({ default: m.LimitsPage })))
+const AuditPage = lazy(() => import('./pages/governance/AuditPage').then((m) => ({ default: m.AuditPage })))
+const SecurityPage = lazy(() => import('./pages/SecurityPage').then((m) => ({ default: m.SecurityPage })))
+const NotificationsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.NotificationsPage })))
+const SystemPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SystemPage })))
+const BootVolumesPage = lazy(() => import('./pages/storage/BootVolumesPage').then((m) => ({ default: m.BootVolumesPage })))
+const BlockVolumesPage = lazy(() => import('./pages/storage/BlockVolumesPage').then((m) => ({ default: m.BlockVolumesPage })))
+const BackupsPage = lazy(() => import('./pages/storage/BackupsPage').then((m) => ({ default: m.BackupsPage })))
+const ImagesPage = lazy(() => import('./pages/storage/ImagesPage').then((m) => ({ default: m.ImagesPage })))
+const BucketsPage = lazy(() => import('./pages/objectstorage/BucketsPage').then((m) => ({ default: m.BucketsPage })))
+const BucketDetail = lazy(() => import('./pages/objectstorage/BucketDetail').then((m) => ({ default: m.BucketDetail })))
+const NsgPage = lazy(() => import('./pages/network/NsgPage').then((m) => ({ default: m.NsgPage })))
+const TrafficPage = lazy(() => import('./pages/monitoring/TrafficPage').then((m) => ({ default: m.TrafficPage })))
+const BillingPage = lazy(() => import('./pages/monitoring/BillingPage').then((m) => ({ default: m.BillingPage })))
+const DdnsPage = lazy(() => import('./pages/automation/DdnsPage').then((m) => ({ default: m.DdnsPage })))
+const WorkflowsPage = lazy(() => import('./pages/automation/WorkflowsPage').then((m) => ({ default: m.WorkflowsPage })))
 
 function Page({ route }: { route: Route }) {
   const s = route.segments
@@ -104,6 +108,15 @@ function Console() {
   const route = useRoute()
   const [palette, setPalette] = useState(false)
 
+  // Machines call back to this address: remember it, so nobody has to type it in.
+  useEffect(() => {
+    if (LOCAL_ORIGIN) return
+    api
+      .getSystemSettings()
+      .then((s) => (s.public_url ? undefined : api.updateSystemSettings({ public_url: PANEL_URL })))
+      .catch(() => {})
+  }, [])
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement
@@ -123,7 +136,9 @@ function Console() {
   return (
     <Shell route={route} onOpenPalette={() => setPalette(true)}>
       <PageErrorBoundary resetKey={route.path}>
-        <Page route={route} />
+        <Suspense fallback={null}>
+          <Page route={route} />
+        </Suspense>
       </PageErrorBoundary>
       <CommandPalette open={palette} onClose={() => setPalette(false)} />
     </Shell>

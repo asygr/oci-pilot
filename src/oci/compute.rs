@@ -407,13 +407,7 @@ pub async fn create_instance(client: &OciClient, req: &CreateInstanceReq, ssh_pu
     use base64::Engine as _;
     let subnet_id = match req.subnet_id.clone().filter(|s| !s.trim().is_empty()) {
         Some(s) => s,
-        None => crate::oci::network::list_subnets(client)
-            .await
-            .map_err(|e| LaunchRejected(format!("读取子网失败：{:#}", e)))?
-            .into_iter()
-            .find(|s| !s.prohibit_public_ip)
-            .ok_or_else(|| LaunchRejected("该区域没有公有子网，请先初始化网络".into()))?
-            .id,
+        None => crate::oci::network::public_subnet(client).await.map_err(|e| LaunchRejected(format!("{:#}", e)))?,
     };
     let mut metadata = serde_json::Map::new();
     metadata.insert("ssh_authorized_keys".into(), json!(ssh_public_key.trim()));

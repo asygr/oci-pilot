@@ -119,6 +119,18 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
   useEffect(() => {
     if (open) setCapacityErr('')
   }, [open])
+  // Start from what is still free on this account: ARM first, then the AMD micro.
+  const free = audit && { c: Math.floor(audit.arm_ocpus_limit - audit.arm_ocpus_used), g: Math.floor(audit.arm_memory_gb_limit - audit.arm_memory_gb_used), micro: audit.amd_micro_limit - audit.amd_micro_used }
+  const freeKey = free ? `${accountId}/${free.c}/${free.g}/${free.micro}` : ''
+  useEffect(() => {
+    if (!open || !free) return
+    if (free.c >= 1 && free.g >= 1) {
+      setShape(BASIC_SHAPES[0].shape)
+      setOcpus(free.c)
+      setMem(Math.min(free.g, free.c * 6))
+    } else if (free.micro >= 1) setShape(BASIC_SHAPES[1].shape)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, freeKey])
 
   const autoName = useMemo(() => `${shape.includes('A1') ? 'arm' : 'amd'}-${ocpus}c${mem}g-${new Date().toISOString().slice(5, 10).replace('-', '')}`, [shape, ocpus, mem])
 
@@ -153,7 +165,10 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
       onClose()
     } catch (e) {
       const msg = errMsg(e)
-      if (/capacity|资源不足/i.test(msg)) setCapacityErr(msg)
+      if (/capacity|资源不足/i.test(msg)) {
+        setCapacityErr(msg)
+        await toGrab()
+      }
       else toast(msg, { isErr: true })
     } finally {
       setBusy(false)
@@ -167,7 +182,7 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
       const job = await api.startGrabJob({ ...common(), account_id: accountId, region: reg, ocpus: spec.flex ? ocpus : 1, memory_in_gbs: spec.flex ? mem : 1, os_filter: os === CUSTOM ? undefined : os, interval_sec: 40, jitter_sec: 10 })
       const key = job.request?.ssh_key_id
       const file = ssh.mode === 'auto' && key ? await exportKey(key) : null
-      toast(`已转为抢机任务，抢到后自动接入并通知${file ? `。新密钥已下载 ${file}` : ''}`)
+      toast(`现在没货，已转为后台抢机，抢到后自动接入并通知${file ? `。新密钥已下载 ${file}` : ''}`)
       onClose()
       navigate('/compute/grabber')
     } catch (e) {
@@ -184,7 +199,7 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
       onClose={onClose}
       width={640}
       title="创建实例"
-      description="立即尝试创建一次。热门规格（如 ARM）经常没货，没货时可以一键转为后台抢机任务。"
+      description="默认按剩余的免费额度选好规格，直接点创建即可。没货时自动转为后台抢机，抢到后通知你。"
       footer={
         <>
           <span className="mr-auto text-[12px] text-ink-3">
@@ -193,7 +208,7 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
           <button className="btn" onClick={onClose}>
             取消
           </button>
-          <button className="btn btn-primary" onClick={submit} disabled={busy || !imageId || !ad || Boolean(noSubnet) || choiceIncomplete(ssh)}>
+          <button className="btn btn-primary" onClick={submit} disabled={busy || !imageId || !ad || choiceIncomplete(ssh)}>
             <Plus /> {busy ? '创建中…' : '创建'}
           </button>
         </>
@@ -214,29 +229,13 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
         )}
 
         <section>
-          <h3 className="mb-2 text-[13px] font-semibold">1. 位置</h3>
-          <div className="grid gap-3 sm:grid-cols-3">
+          <h3 className="mb-2 text-[13px] font-semibold">1. 账号</h3>
+          <div className="grid gap-3">
             <Field label="账号">
               <Select className="select" value={accountId} onChange={(e) => (setAcc(e.target.value), setRegion(''))}>
                 {app.accounts.map((a) => (
                   <option key={a.id} value={a.id}>
                     {a.tenancy_name || a.name}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="区域">
-              <Select className="select" value={reg} onChange={(e) => setRegion(e.target.value)}>
-                {regionOpts.map((r) => (
-                  <option key={r}>{r}</option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="可用域">
-              <Select className="select" value={ad} onChange={(e) => setAd(e.target.value)} disabled={!ads.data}>
-                {(ads.data ?? []).map((a) => (
-                  <option key={a} value={a}>
-                    {shortAd(a)}
                   </option>
                 ))}
               </Select>
@@ -305,24 +304,8 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
                 {customAvail.length > 0 && <option value={CUSTOM}>我的自定义镜像（{customAvail.length}）</option>}
               </Select>
             </Field>
-            <Field label="镜像版本">
-              <Select className="select" value={imageId} onChange={(e) => setImageId(e.target.value)} disabled={!images.data}>
-                {(images.data ?? []).map((i) => (
-                  <option key={i.id} value={i.id}>
-                    {i.display_name}
-                  </option>
-                ))}
-              </Select>
-            </Field>
             <Field label="引导卷 (GB)" hint={audit ? `免费额度还剩 ${Math.max(0, audit.boot_volume_gb_limit - audit.boot_volume_gb_used)} / ${audit.boot_volume_gb_limit} GB` : '免费额度由引导卷和块存储共用'}>
               <input type="number" className="input" min={47} max={32768} value={disk} onChange={(e) => setDisk(Number(e.target.value))} />
-            </Field>
-            <Field label="磁盘性能（VPU/GB）" hint="10 = 均衡，免费；更高需付费">
-              <Select className="select" value={vpus} onChange={(e) => setVpus(Number(e.target.value))}>
-                <option value={10}>10 · 均衡</option>
-                <option value={20}>20 · 高性能</option>
-                <option value={30}>30 · 超高性能</option>
-              </Select>
             </Field>
           </div>
           {oses.error && <p className="mt-1 break-words text-[12px] text-bad">{oses.error}</p>}
@@ -330,38 +313,73 @@ export function CreateInstanceDrawer({ open, onClose, onCreated }: { open: boole
         </section>
 
         <section>
-          <h3 className="mb-2 text-[13px] font-semibold">4. 网络与登录</h3>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="子网">
-              <Select className="select" value={subnet} onChange={(e) => setSubnet(e.target.value)} disabled={!subnets.data}>
-                {(subnets.data ?? []).map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.display_name} · {s.cidr_block}
-                    {s.prohibit_public_ip ? '（私有）' : ''}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="实例名称">
-              <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={autoName} />
-            </Field>
-            <Field label="SSH 密钥" className="sm:col-span-2">
-              <SshKeySelect value={ssh} onChange={setSsh} keys={sshKeys.data ?? []} accountKeys={[account?.default_ssh_pub_key]} />
-            </Field>
-          </div>
-          {noSubnet && <p className="mt-2 text-[12px] text-warn">该区域还没有子网，请先到「网络 › 安全列表」点击「初始化网络」。</p>}
-          <div className="mt-3 flex flex-wrap gap-x-5 gap-y-2">
-            <label className="flex items-center gap-1.5 text-[13px]">
-              <input type="checkbox" checked={publicIp} onChange={(e) => setPublicIp(e.target.checked)} /> 分配公网 IPv4
-            </label>
-            <AgentCheckbox checked={agent} onChange={setAgent} />
-          </div>
-          <button type="button" className="mt-4 inline-flex items-center gap-1 text-[13px] font-medium text-ink-2 hover:text-ink" onClick={() => setAdvanced((v) => !v)}>
+          <p className="text-[12px] text-ink-3">
+            其余都已设好：{agent && !LOCAL_ORIGIN ? '自动装 Agent、' : ''}
+            {publicIp ? '分配公网 IP、' : ''}
+            {noSubnet ? '自动建好网络（放通全部端口）、' : ''}使用默认密钥，能登录了会通知你。
+          </p>
+          <button type="button" className="mt-2 inline-flex items-center gap-1 text-[13px] font-medium text-ink-2 hover:text-ink" onClick={() => setAdvanced((v) => !v)}>
             {advanced ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-            初始化脚本
+            更多选项
           </button>
           {advanced && (
             <div className="mt-3 space-y-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="区域">
+                  <Select className="select" value={reg} onChange={(e) => setRegion(e.target.value)}>
+                    {regionOpts.map((r) => (
+                      <option key={r}>{r}</option>
+                    ))}
+                  </Select>
+                </Field>
+                <Field label="可用域">
+                  <Select className="select" value={ad} onChange={(e) => setAd(e.target.value)} disabled={!ads.data}>
+                    {(ads.data ?? []).map((a) => (
+                      <option key={a} value={a}>
+                        {shortAd(a)}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+                <Field label="镜像版本">
+                  <Select className="select" value={imageId} onChange={(e) => setImageId(e.target.value)} disabled={!images.data}>
+                    {(images.data ?? []).map((i) => (
+                      <option key={i.id} value={i.id}>
+                        {i.display_name}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+                <Field label="磁盘性能（VPU/GB）" hint="10 = 均衡，免费；更高需付费">
+                  <Select className="select" value={vpus} onChange={(e) => setVpus(Number(e.target.value))}>
+                    <option value={10}>10 · 均衡</option>
+                    <option value={20}>20 · 高性能</option>
+                    <option value={30}>30 · 超高性能</option>
+                  </Select>
+                </Field>
+                <Field label="子网">
+                  <Select className="select" value={subnet} onChange={(e) => setSubnet(e.target.value)} disabled={!subnets.data}>
+                    {(subnets.data ?? []).map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.display_name} · {s.cidr_block}
+                        {s.prohibit_public_ip ? '（私有）' : ''}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+                <Field label="实例名称">
+                  <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={autoName} />
+                </Field>
+                <Field label="SSH 密钥" className="sm:col-span-2">
+                  <SshKeySelect value={ssh} onChange={setSsh} keys={sshKeys.data ?? []} accountKeys={[account?.default_ssh_pub_key]} />
+                </Field>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-x-5 gap-y-2">
+                <label className="flex items-center gap-1.5 text-[13px]">
+                  <input type="checkbox" checked={publicIp} onChange={(e) => setPublicIp(e.target.checked)} /> 分配公网 IPv4
+                </label>
+                <AgentCheckbox checked={agent} onChange={setAgent} />
+              </div>
               <Field label="Cloud-init 脚本" hint="首次开机时执行，例如开启 root 密码登录、安装软件">
                 <textarea rows={5} className="textarea mono" value={cloudInit} onChange={(e) => setCloudInit(e.target.value)} placeholder={'#!/bin/bash\n…'} />
               </Field>

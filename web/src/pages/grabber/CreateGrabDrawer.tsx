@@ -73,6 +73,7 @@ export function CreateGrabDrawer({
 
   useEffect(() => {
     if (!open) return
+    setTouched(false)
     setIds(initialIds?.length ? initialIds : scope !== 'ALL' ? scopedIds : [])
     setQ('')
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -135,16 +136,25 @@ export function CreateGrabDrawer({
         return ids.includes(a.id) && f && (f.c < needC || f.g < needG)
       })
     : []
+  const hasRoom = (id: string) => {
+    const f = armFree(id)
+    const a = audit.get(id)
+    if (health[id]?.status === 'AUTH_FAILED' || !f || !a) return false
+    return shape.includes('A1') ? f.c >= needC && f.g >= needG : a.amd_micro_used < a.amd_micro_limit
+  }
   const pickFree = () => {
-    const next = accounts
-      .filter((a) => {
-        const f = armFree(a.id)
-        return health[a.id]?.status !== 'AUTH_FAILED' && f && f.c >= needC && f.g >= needG
-      })
-      .map((a) => a.id)
+    const next = accounts.filter((a) => hasRoom(a.id)).map((a) => a.id)
     setIds(next)
     toast(next.length ? `已选中 ${next.length} 个剩余额度足够 ${needC}C/${needG}G 的账号` : '没有额度足够的账号（需要先在概览页巡检一次）', { isErr: !next.length })
   }
+
+  // Opened without a choice: the accounts with room for this machine.
+  const [touched, setTouched] = useState(false)
+  useEffect(() => {
+    if (!open || touched || initialIds?.length || scope !== 'ALL' || !fleet) return
+    setIds(accounts.filter((a) => hasRoom(a.id)).map((a) => a.id))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, touched, fleet, needC, needG, shape])
 
   const submit = async () => {
     if (!ids.length) return toast('请至少选择一个账号', { isErr: true })
@@ -370,10 +380,10 @@ export function CreateGrabDrawer({
               <button type="button" className="btn btn-ghost btn-sm" onClick={pickFree} title="根据最近一次巡检的额度数据自动勾选">
                 <Sparkles /> 选额度足够的
               </button>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setIds(accounts.map((a) => a.id))}>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => (setTouched(true), setIds(accounts.map((a) => a.id)))}>
                 全选
               </button>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setIds([])}>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => (setTouched(true), setIds([]))}>
                 清空
               </button>
             </div>
@@ -390,7 +400,7 @@ export function CreateGrabDrawer({
               const st = health[a.id]?.status
               return (
                 <label key={a.id} className={`flex cursor-pointer items-center gap-3 border-b border-line px-3 py-2 last:border-b-0 ${on ? 'bg-accent-soft' : 'hover:bg-surface-2'}`}>
-                  <input type="checkbox" checked={on} onChange={() => setIds(on ? ids.filter((x) => x !== a.id) : [...ids, a.id])} />
+                  <input type="checkbox" checked={on} onChange={() => (setTouched(true), setIds(on ? ids.filter((x) => x !== a.id) : [...ids, a.id]))} />
                   <span className="min-w-0 flex-1">
                     <span className="block truncate font-medium">{a.tenancy_name || a.name}</span>
                     <span className="block truncate text-[12px] text-ink-3">
@@ -413,49 +423,50 @@ export function CreateGrabDrawer({
         </section>
 
         <section>
-          <h3 className="mb-2 text-[13px] font-semibold">3. 实例</h3>
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="实例名称">
-              <input
-                value={name}
-                onChange={(e) => {
-                  setName(e.target.value)
-                  setNameTouched(true)
-                }}
-                className="input"
-              />
-            </Field>
-            <Field label="系统镜像">
-              <Select value={os} onChange={(e) => setOs(e.target.value)} className="select">
-                {osList.map((o) => (
-                  <option key={o}>{o}</option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="SSH 密钥" className="col-span-2">
-              <SshKeySelect value={ssh} onChange={setSsh} keys={sshKeys.data ?? []} accountKeys={accounts.filter((a) => ids.includes(a.id)).map((a) => a.default_ssh_pub_key)} />
-            </Field>
-          </div>
-          <span className="field-label mt-4">抢到后</span>
-          <div className="flex flex-wrap gap-x-5 gap-y-2 text-[13px]">
-            <label className="flex cursor-pointer items-center gap-1.5">
-              <input type="checkbox" checked={postOpenPorts} onChange={(e) => setPostOpenPorts(e.target.checked)} />
-              放通全部端口
-            </label>
-            <label className="flex cursor-pointer items-center gap-1.5">
-              <input type="checkbox" checked={postEnableIpv6} onChange={(e) => setPostEnableIpv6(e.target.checked)} />
-              开启 IPv6
-            </label>
-            <AgentCheckbox checked={autoAgent} onChange={setAutoAgent} />
-          </div>
-          <p className="field-hint">抢到后自动登录验证、绑定密钥，能用了再通知你。</p>
-
-          <button type="button" className="mt-5 inline-flex items-center gap-1 text-[13px] font-medium text-ink-2 hover:text-ink" onClick={() => setAdvanced((v) => !v)}>
+          <p className="text-[12px] text-ink-3">
+            其余都已设好：{os}、使用默认密钥{postOpenPorts ? '、放通端口' : ''}
+            {autoAgent && !LOCAL_ORIGIN ? '、自动装 Agent' : ''}。抢到并能登录后通知你。
+          </p>
+          <button type="button" className="mt-2 inline-flex items-center gap-1 text-[13px] font-medium text-ink-2 hover:text-ink" onClick={() => setAdvanced((v) => !v)}>
             {advanced ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-            高级选项
+            更多选项
           </button>
           {advanced && (
             <div className="mt-3 grid grid-cols-2 gap-3">
+              <Field label="实例名称">
+                <input
+                  value={name}
+                  onChange={(e) => {
+                    setName(e.target.value)
+                    setNameTouched(true)
+                  }}
+                  className="input"
+                />
+              </Field>
+              <Field label="系统镜像">
+                <Select value={os} onChange={(e) => setOs(e.target.value)} className="select">
+                  {osList.map((o) => (
+                    <option key={o}>{o}</option>
+                  ))}
+                </Select>
+              </Field>
+              <Field label="SSH 密钥" className="col-span-2">
+                <SshKeySelect value={ssh} onChange={setSsh} keys={sshKeys.data ?? []} accountKeys={accounts.filter((a) => ids.includes(a.id)).map((a) => a.default_ssh_pub_key)} />
+              </Field>
+              <div className="col-span-2">
+                <span className="field-label">抢到后</span>
+                <div className="flex flex-wrap gap-x-5 gap-y-2 text-[13px]">
+                  <label className="flex cursor-pointer items-center gap-1.5">
+                    <input type="checkbox" checked={postOpenPorts} onChange={(e) => setPostOpenPorts(e.target.checked)} />
+                    放通全部端口
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-1.5">
+                    <input type="checkbox" checked={postEnableIpv6} onChange={(e) => setPostEnableIpv6(e.target.checked)} />
+                    开启 IPv6
+                  </label>
+                  <AgentCheckbox checked={autoAgent} onChange={setAutoAgent} />
+                </div>
+              </div>
               <Field label="重试间隔（秒）" hint="太短容易被限流，建议 30–60">
                 <input type="number" min={10} value={interval} onChange={(e) => setIntervalSec(Number(e.target.value))} className="input" />
               </Field>

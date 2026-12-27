@@ -523,6 +523,21 @@ pub async fn add_ingress_port(
 }
 
 /// One-click initialize a default VCN + Internet Gateway + Route Table + Public Subnet.
+/// The subnet for a new machine; an account without any gets the default network first.
+pub async fn public_subnet(client: &OciClient) -> Result<String> {
+    // Jobs starting together must not each build a network.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    let list = list_subnets(client).await.context("读取子网失败")?;
+    if let Some(s) = list.iter().find(|s| !s.prohibit_public_ip) {
+        return Ok(s.id.clone());
+    }
+    // A private network somebody set up on purpose is not ours to extend.
+    anyhow::ensure!(list.is_empty(), "该区域只有私有子网，请在「更多选项」里选择子网");
+    let made = init_default_network(client).await.context("自动初始化网络失败")?;
+    made["subnetId"].as_str().map(String::from).context("初始化网络后没有拿到子网")
+}
+
 pub async fn init_default_network(client: &OciClient) -> Result<Value> {
     let host = client.iaas_host();
     let comp = client.compartment_id();
