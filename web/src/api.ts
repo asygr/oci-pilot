@@ -152,6 +152,12 @@ export interface LimitRow {
   available?: number | null
 }
 
+export interface AuditLog {
+  events: AuditEvent[]
+  since: string
+  complete: boolean
+}
+
 export interface AuditEvent {
   time: string
   event_name: string
@@ -352,6 +358,7 @@ export interface FreeTierAudit {
   total_instances: number
   running_instances: number
   billing_risks?: string[]
+  other_compartments?: string[]
 }
 
 export interface InstanceInfo {
@@ -686,12 +693,13 @@ export const api = {
   // governance
   limits: (id: string, region?: string, service?: string) =>
     req<LimitRow[]>(withQ(`/accounts/${id}/limits`, rq(region), service ? `service=${enc(service)}` : '')),
+  limitServices: (id: string, region?: string) => req<{ name: string; description: string }[]>(withQ(`/accounts/${id}/limit-services`, rq(region))),
   limitUsage: (id: string, service: string, name: string, region?: string, ad?: string | null) =>
     req<{ used: number; available: number }>(
       withQ(`/accounts/${id}/limits/usage`, rq(region), `service=${enc(service)}`, `name=${enc(name)}`, ad ? `ad=${enc(ad)}` : ''),
     ),
   auditEvents: (id: string, hours: number, region?: string, reads = false) =>
-    req<AuditEvent[]>(withQ(`/accounts/${id}/audit-events`, rq(region), `hours=${hours}`, reads ? 'reads=true' : '')),
+    req<AuditLog>(withQ(`/accounts/${id}/audit-events`, rq(region), `hours=${hours}`, reads ? 'reads=true' : '')),
 
   // compute
   listInstances: (id: string, region?: string) => req<InstanceInfo[]>(withQ(`/accounts/${id}/instances`, rq(region))),

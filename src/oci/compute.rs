@@ -37,8 +37,7 @@ pub async fn list_instances_raw(client: &OciClient) -> Result<Vec<Value>> {
         "/20160918/instances?compartmentId={}",
         client.compartment_id()
     );
-    let val = client.get(&client.iaas_host(), &path).await?;
-    Ok(val.as_array().cloned().unwrap_or_default())
+    client.get_all(&client.iaas_host(), &path, 20).await
 }
 
 pub async fn list_instances_enriched(client: &OciClient) -> Result<Vec<InstanceInfo>> {
@@ -46,14 +45,7 @@ pub async fn list_instances_enriched(client: &OciClient) -> Result<Vec<InstanceI
     let host = client.iaas_host();
     let comp = client.compartment_id();
 
-    let vnic_atts_val = client
-        .get(
-            &host,
-            &format!("/20160918/vnicAttachments?compartmentId={}", comp),
-        )
-        .await
-        .unwrap_or_else(|_| Value::Array(vec![]));
-    let vnic_atts = vnic_atts_val.as_array().cloned().unwrap_or_default();
+    let vnic_atts = client.get_all(&host, &format!("/20160918/vnicAttachments?compartmentId={}", comp), 20).await.unwrap_or_default();
 
     let mut out = Vec::new();
     for inst in raw {
@@ -293,7 +285,7 @@ pub async fn list_images(
     os_filter: Option<&str>,
 ) -> Result<Vec<ImageInfo>> {
     let mut path = format!(
-        "/20160918/images?compartmentId={}&shape={}&sortBy=TIMECREATED&sortOrder=DESC&limit=15",
+        "/20160918/images?compartmentId={}&shape={}&sortBy=TIMECREATED&sortOrder=DESC&limit=100",
         client.compartment_id(),
         shape
     );
@@ -461,15 +453,12 @@ pub async fn create_instance(client: &OciClient, req: &CreateInstanceReq, ssh_pu
 /// OS names available for a shape in this region (for the create wizard).
 pub async fn list_operating_systems(client: &OciClient, shape: &str) -> Result<Vec<String>> {
     let path = format!(
-        "/20160918/images?compartmentId={}&shape={}&sortBy=TIMECREATED&sortOrder=DESC&limit=200",
+        "/20160918/images?compartmentId={}&shape={}&sortBy=TIMECREATED&sortOrder=DESC&limit=100",
         client.compartment_id(),
         shape
     );
-    let v = client.get(&client.iaas_host(), &path).await?;
-    let mut os: Vec<String> = v
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+    let list = client.get_all(&client.iaas_host(), &path, 10).await?;
+    let mut os: Vec<String> = list
         .iter()
         .filter_map(|i| i.get("operatingSystem").and_then(Value::as_str).map(String::from))
         .collect();

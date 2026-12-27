@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Gauge, RefreshCw, Save, Wallet } from 'lucide-react'
-import { api2, EgressGuard, fmtBytes } from '../../api2'
+import { api2, EgressGuard } from '../../api2'
 import { useApp } from '../../app/store'
 import { errMsg, useAsync } from '../../lib/hooks'
 import { href } from '../../lib/router'
@@ -11,6 +11,8 @@ import { instPath } from '../instances/actions'
 
 const FREE_TB = 10
 const GB = 1e9
+/** Traffic is billed in decimal units: 1 TB = 1000 GB. */
+const fmtTraffic = (n: number) => (n >= 1e12 ? `${(n / 1e12).toFixed(2)} TB` : n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : `${(n / 1e6).toFixed(1)} MB`)
 
 export function TrafficPage() {
   const app = useApp()
@@ -41,7 +43,7 @@ export function TrafficPage() {
       <PageHeader
         icon={Gauge}
         title="流量"
-        description={`本月（${monthStart ? monthStart.slice(0, 10) : '月初'} 起，UTC）各账号的出站流量。Always Free 每账号每月 ${FREE_TB} TB 免费出站，超出按量计费；数据来自云监控，约有数小时延迟。`}
+        description={`本月（${monthStart ? monthStart.slice(0, 10) : '月初'} 起，UTC）各账号的出站流量。Always Free 每账号每月 ${FREE_TB} TB 免费出站，超出按量计费；账号合计以 Oracle 的计费用量为准（约有数小时延迟），各实例的数字来自云监控，加起来会略少。`}
         actions={
           <>
             {scopedRows.length > 1 && (
@@ -71,7 +73,7 @@ export function TrafficPage() {
       />
 
       <div className="mb-4 grid gap-4 lg:grid-cols-[1fr_360px]">
-        <Section title={`合计 ${fmtBytes(total)}`} pad={false}>
+        <Section title={`合计 ${fmtTraffic(total)}`} pad={false}>
           {fe.loading && !fe.data ? (
             <div className="m-4 h-32 animate-pulse rounded bg-surface-3" />
           ) : rows.length === 0 ? (
@@ -95,7 +97,9 @@ export function TrafficPage() {
                         {a.account_name}
                         {a.error && <span className="block text-[12px] font-normal text-bad">{a.error}</span>}
                       </td>
-                      <td className="text-right font-medium tabular-nums">{fmtBytes(a.total_bytes)}</td>
+                      <td className="text-right font-medium tabular-nums">{fmtTraffic(a.total_bytes)}
+                        {a.billed_bytes == null && !a.error && <span className="block text-[11px] font-normal text-ink-3">计费用量读不到，按云监控</span>}
+                      </td>
                       <td>
                         <div className="flex items-center gap-2">
                           <Bar pct={Math.max(pct, pct > 0 ? 0.5 : 0)} tone={pct >= 90 ? 'bad' : pct >= 70 ? 'warn' : 'accent'} className="h-1.5 flex-1" />
@@ -115,7 +119,7 @@ export function TrafficPage() {
                           )}
                           <span className="ml-2 text-[12px] text-ink-3">{i.region}</span>
                         </td>
-                        <td className="text-right tabular-nums text-ink-2">{fmtBytes(i.bytes)}</td>
+                        <td className="text-right tabular-nums text-ink-2">{fmtTraffic(i.bytes)}</td>
                         <td />
                       </tr>
                     )),

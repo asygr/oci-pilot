@@ -272,7 +272,7 @@ struct IdleQ {
 
 async fn idle_check(State(st): State<AppState>, Path((id, inst)): Path<(String, String)>, Query(q): Query<IdleQ>) -> ApiResult<monitoring::IdleCheck> {
     let c = client_in(&st, &id, &q.region).await?;
-    Ok(Json(monitoring::idle_check(&c, &inst, q.shape.contains("A1")).await))
+    Ok(Json(monitoring::idle_check(&c, &inst, &q.shape).await))
 }
 
 async fn enable_monitoring(State(st): State<AppState>, Path((id, inst)): Path<(String, String)>, Query(q): Query<RegionQ>) -> ApiResult<Value> {
@@ -290,6 +290,8 @@ struct FleetEgress {
     account_name: String,
     account_type: Option<String>,
     total_bytes: f64,
+    /// As billed by Oracle; None = not readable.
+    billed_bytes: Option<f64>,
     regions: Vec<monitoring::EgressReport>,
     error: Option<String>,
 }
@@ -298,26 +300,19 @@ async fn fleet_egress(State(st): State<AppState>) -> ApiResult<Vec<FleetEgress>>
     let accounts = st.config.read().await.accounts.clone();
     let mut set = JoinSet::new();
     for acc in accounts {
-        let st2 = st.clone();
         set.spawn(async move {
-            let r = across(&st2, &acc.id, &None, |c| async move { monitoring::monthly_egress(&c).await.map(|r| vec![r]) }).await;
-            match r {
-                Ok(regions) => FleetEgress {
-                    total_bytes: regions.iter().map(|r| r.total_bytes).sum(),
-                    regions,
-                    account_id: acc.id.clone(),
-                    account_name: acc.label(),
-                    account_type: acc.effective_account_type(),
-                    error: None,
-                },
-                Err(e) => FleetEgress {
-                    total_bytes: 0.0,
-                    regions: vec![],
-                    account_id: acc.id.clone(),
-                    account_name: acc.label(),
-                    account_type: acc.effective_account_type(),
-                    error: Some(format!("{:#}", e)),
-                },
+            let (regions, total_bytes, billed_bytes, error) = match OciClient::new(acc.clone()) {
+                Ok(c) => monitoring::account_egress(&c).await,
+                Err(e) => (vec![], 0.0, None, Some(e)),
+            };
+            FleetEgress {
+                total_bytes,
+                billed_bytes,
+                regions,
+                account_id: acc.id.clone(),
+                account_name: acc.label(),
+                account_type: acc.effective_account_type(),
+                error: error.map(|e| format!("{:#}", e)),
             }
         });
     }

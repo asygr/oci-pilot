@@ -32,13 +32,19 @@ export function AuditPage({ route }: { route: Route }) {
   const onlySensitive = route.query.get('sensitive') === '1'
   const [accs, setAccs] = useState<string[]>([])
 
+  // Accounts with more events than could be read: how far back theirs go.
+  const [cut, setCut] = useState<Record<string, string>>({})
+
   const targetIds = useMemo(() => (isAll ? app.scopedIds : accountId ? [accountId] : []), [isAll, app.scopedIds, accountId])
   const { rows: rawRows, errors, loading, progress, reload } = useFanout<AuditEvent>(
     `audit-${hours}-${reads}-${isAll ? 'all' : region}`,
     targetIds,
     (id) => {
       const a = app.accounts.find((x) => x.id === id)
-      return api.auditEvents(id, hours, isAll ? a?.region ?? '' : region, reads)
+      return api.auditEvents(id, hours, isAll ? a?.region ?? '' : region, reads).then((r) => {
+        setCut((c) => ({ ...c, [id]: r.complete ? '' : r.since }))
+        return r.events
+      })
     },
     [hours, reads, region, isAll],
   )
@@ -131,6 +137,11 @@ export function AuditPage({ route }: { route: Route }) {
       />
       <LoadProgress done={progress.done} total={progress.total} loading={loading} />
       <ErrorsBanner errors={errors} label={app.accountName} onRetry={reload} />
+      {targetIds.some((id) => cut[id]) && (
+        <p className="mb-4 rounded-lg border border-warn/30 bg-warn-soft px-4 py-2.5 text-[13px] text-warn">
+          记录太多，没有读完：{targetIds.filter((id) => cut[id]).map((id) => `${app.accountName(id)} 只到 ${fmtTime(cut[id])}`).join('、')}。更早的请缩小时间范围，或到 Oracle 控制台查看。
+        </p>
+      )}
       {!accountId ? (
         <EmptyState icon={ScrollText} title="还没有账号" />
       ) : (

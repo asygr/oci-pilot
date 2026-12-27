@@ -4,6 +4,7 @@ import type { LucideIcon } from 'lucide-react'
 import { api } from '../api'
 import { useApp } from '../app/store'
 import { fmtAgo } from '../lib/format'
+import { byCurrency, isCharged, isCredit, moneyText } from '../lib/money'
 import { asArray, useAsync, useInterval, useNow } from '../lib/hooks'
 import { href, navigate } from '../lib/router'
 import { Badge, Bar, EmptyState, PageHeader, Section } from '../ui/bits'
@@ -92,7 +93,7 @@ export function Dashboard() {
           action: '查看账单',
           run: () => navigate('/monitoring/billing'),
         })
-      const costRow = (usage.data ?? []).find((u) => u.account_id === a.id && !u.error && u.total_cost > 0)
+      const costRow = (usage.data ?? []).find((u) => u.account_id === a.id && isCharged(u))
       if (costRow)
         out.push({
           key: `c${a.id}`,
@@ -179,8 +180,8 @@ export function Dashboard() {
   const s = fleet?.summary
   const bad = fleet ? fleet.accounts.filter((a) => a.health.status !== 'ALIVE').length : 0
   const okUsage = (usage.data ?? []).filter((u) => !u.error)
-  const monthCost = okUsage.reduce((acc, u) => acc + u.total_cost, 0)
-  const monthCurrency = okUsage.find((u) => u.currency)?.currency || 'USD'
+  const monthSums = byCurrency(okUsage.filter(isCharged))
+  const monthCredit = moneyText(byCurrency(okUsage.filter(isCredit)))
   const maxRegion = Math.max(1, ...regions.map(([, r]) => r.accounts))
   const recentJobs = [...(jobs.data ?? [])].sort((a, b) => (a.status === 'RUNNING' ? -1 : 0) - (b.status === 'RUNNING' ? -1 : 0) || b.started_at.localeCompare(a.started_at)).slice(0, 6)
 
@@ -213,7 +214,7 @@ export function Dashboard() {
           <>
             <Tile icon={Users} label="账号" value={`${s.alive_accounts} / ${s.total_accounts}`} tone={bad ? 'bad' : 'good'} sub={bad ? `${bad} 个异常` : '全部正常'} onClick={() => navigate(bad ? '/identity/accounts?status=issue' : '/identity/accounts')} />
             <Tile icon={Server} label="运行中实例" value={`${s.running_instances}`} sub={`共 ${s.total_instances} 台`} onClick={() => goScoped('/compute/instances')} />
-            <Tile icon={Wallet} label="本月账单" value={usage.data ? `${monthCost.toFixed(2)}` : '—'} unit={usage.data ? monthCurrency : undefined} tone={usage.data ? (monthCost > 0 ? 'warn' : 'good') : undefined} sub={usage.data ? (monthCost > 0 ? '本月有费用产生' : '没有产生费用') : '加载中…'} onClick={() => navigate('/monitoring/billing')} />
+            <Tile icon={Wallet} label="本月账单" value={usage.data ? (monthSums[0]?.[1] ?? 0).toFixed(2) : '—'} unit={monthSums[0]?.[0]} tone={usage.data ? (monthSums.length ? 'warn' : 'good') : undefined} sub={usage.data ? (monthSums.length > 1 ? `另有 ${moneyText(monthSums.slice(1))}` : monthSums.length ? '本月有费用产生' : monthCredit ? `${monthCredit} 由试用额度抵扣` : '没有产生费用') : '加载中…'} onClick={() => navigate('/monitoring/billing')} />
             <Tile icon={Rocket} label="ARM 可用额度" value={`${s.arm_ocpus_free}C / ${s.arm_memory_gb_free}G`} sub="全部账号合计" onClick={() => navigate('/identity/accounts?quota=arm')} />
             <Tile icon={HardDrive} label="孤立引导卷" value={String(s.orphaned_volumes)} tone={s.orphaned_volumes ? 'warn' : undefined} sub="占用免费存储" onClick={() => goScoped('/storage/boot-volumes?orphaned=1')} />
             <Tile icon={Rocket} label="抢机中" value={String(s.active_grab_jobs)} sub="后台任务" onClick={() => navigate('/compute/grabber')} />

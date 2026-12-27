@@ -38,6 +38,9 @@ pub struct FreeTierAudit {
     pub running_instances: usize,
     #[serde(default)]
     pub billing_risks: Vec<String>,
+    /// Compartments whose resources the panel does not list.
+    #[serde(default)]
+    pub other_compartments: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,9 +229,12 @@ pub async fn health_check(client: &OciClient) -> HealthReport {
     }
 }
 
+/// Free resources exist in the home region only; what runs elsewhere is outside the allowance.
 pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
-    let instances = crate::oci::compute::list_instances_raw(client).await?;
-    let volumes = crate::oci::storage::list_boot_volumes(client).await?;
+    let home = client.account.home_region.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| client.region.clone());
+    let elsewhere: Vec<OciClient> = client.account.regions().iter().filter(|r| **r != home).map(|r| client.with_region(r)).collect();
+    let client = &client.with_region(&home);
+    let (instances, volumes) = tokio::try_join!(crate::oci::compute::list_instances_raw(client), crate::oci::storage::list_boot_volumes(client))?;
 
     let mut arm_ocpus = 0.0;
     let mut arm_mem = 0.0;
@@ -263,8 +269,26 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
         }
     }
 
+    let mut away_gb = 0i64;
+    let mut away_orphaned = 0usize;
+    for c in &elsewhere {
+        let (list, vols) = tokio::try_join!(crate::oci::compute::list_instances_raw(c), crate::oci::storage::list_boot_volumes(c))?;
+        for i in &list {
+            let get = |k: &str| i.get(k).and_then(Value::as_str).unwrap_or("");
+            if matches!(get("lifecycleState"), "TERMINATED" | "TERMINATING") {
+                continue;
+            }
+            total_instances += 1;
+            running_instances += usize::from(get("lifecycleState") == "RUNNING");
+            paid_shapes.push(format!("{}（在非主区域 {}）", get("displayName"), c.region));
+        }
+        let live = vols.iter().filter(|v| v.lifecycle_state != "TERMINATING");
+        away_gb += live.clone().map(|v| v.size_in_gbs).sum::<i64>();
+        away_orphaned += live.filter(|v| v.is_orphaned).count();
+    }
+
     let mut boot_gb = 0i64;
-    let mut orphaned = 0usize;
+    let mut orphaned = away_orphaned;
     for v in &volumes {
         if v.lifecycle_state != "TERMINATED" && v.lifecycle_state != "TERMINATING" {
             boot_gb += v.size_in_gbs;
@@ -274,13 +298,25 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
         }
     }
 
-    let (arm_c, arm_m, micro, disk, backups) = tokio::join!(
-        governance::limit_total(client, "compute", "standard-a1-core-regional-count"),
-        governance::limit_total(client, "compute", "standard-a1-memory-regional-count"),
+    let compartments = format!("/20160918/compartments?compartmentId={}&compartmentIdInSubtree=true&accessLevel=ACCESSIBLE&limit=100", client.account.tenancy);
+    let home_iam = client.home_identity_host();
+    let (arm_c, arm_m, micro, disk, backups, subs) = tokio::join!(
+        governance::availability(client, "compute", "standard-a1-core-regional-count", None),
+        governance::availability(client, "compute", "standard-a1-memory-regional-count", None),
         governance::limit_total(client, "compute", "vm-standard-e2-1-micro-count"),
         governance::availability(client, "block-storage", "total-free-storage-gb-regional", None),
         governance::limit_total(client, "block-storage", "free-backup-count"),
+        client.get_all(&home_iam, &compartments, 5),
     );
+    // The panel lists one compartment. Oracle's own count covers the tenancy.
+    let (arm_ocpus, arm_mem) = (arm_ocpus.max(arm_c.map_or(0.0, |a| a.0)), arm_mem.max(arm_m.map_or(0.0, |a| a.0)));
+    let (arm_c, arm_m) = (arm_c.map(|a| a.0 + a.1), arm_m.map(|a| a.0 + a.1));
+    let other_compartments: Vec<String> = subs
+        .unwrap_or_default()
+        .iter()
+        .filter(|c| c["lifecycleState"] == "ACTIVE" && c["name"] != "ManagedCompartmentForPaaS" && c["id"].as_str() != Some(client.compartment_id()))
+        .filter_map(|c| c["name"].as_str().map(String::from))
+        .collect();
     let kind = client.account.effective_account_type();
     let free_only = kind.as_deref() == Some("FREE");
     let (arm_c_limit, arm_m_limit) = arm_allowance(free_only, arm_c, arm_m);
@@ -306,7 +342,12 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
         billing_risks.push(format!("引导卷和块存储超出 {boot_limit} GB 免费额度（当前 {storage_gb} GB），{over}"));
     }
 
+    if away_gb > 0 {
+        billing_risks.push(format!("非主区域有 {away_gb} GB 引导卷，不在免费范围，{over}"));
+    }
+
     Ok(FreeTierAudit {
+        other_compartments,
         arm_ocpus_used: arm_ocpus,
         arm_ocpus_limit: arm_c_limit,
         arm_memory_gb_used: arm_mem,

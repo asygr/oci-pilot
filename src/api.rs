@@ -105,6 +105,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts/{id}/usage", get(account_usage))
         // Governance
         .route("/accounts/{id}/limits", get(account_limits))
+        .route("/accounts/{id}/limit-services", get(limit_services))
         .route("/accounts/{id}/limits/usage", get(account_limit_usage))
         .route("/accounts/{id}/audit-events", get(account_audit_events))
         // Compute
@@ -653,7 +654,7 @@ async fn fleet_usage(State(state): State<AppState>) -> ApiResult<Vec<Value>> {
                         "account_type": acc.effective_account_type(),
                         "month": chrono::Utc::now().format("%Y-%m").to_string(),
                         "total_cost": 0.0,
-                        "currency": "USD",
+                        "currency": "",
                         "items": [],
                         "error": format!("{:#}", e),
                     }),
@@ -664,7 +665,7 @@ async fn fleet_usage(State(state): State<AppState>) -> ApiResult<Vec<Value>> {
                     "account_type": acc.effective_account_type(),
                     "month": chrono::Utc::now().format("%Y-%m").to_string(),
                     "total_cost": 0.0,
-                    "currency": "USD",
+                    "currency": "",
                     "items": [],
                     "error": format!("{:#}", e),
                 }),
@@ -715,6 +716,11 @@ struct LimitsQ {
     service: Option<String>,
 }
 
+async fn limit_services(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<governance::LimitService>> {
+    let client = client_in(&state, &id, &q.region).await?;
+    Ok(Json(governance::limit_services(&client).await?))
+}
+
 async fn account_limits(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<LimitsQ>) -> ApiResult<Vec<governance::LimitRow>> {
     let client = client_in(&state, &id, &q.region).await?;
     Ok(Json(match q.service.as_deref().filter(|s| !s.is_empty()) {
@@ -743,7 +749,7 @@ struct AuditQ {
     reads: Option<bool>,
 }
 
-async fn account_audit_events(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<AuditQ>) -> ApiResult<Vec<governance::AuditEvent>> {
+async fn account_audit_events(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<AuditQ>) -> ApiResult<governance::AuditLog> {
     let client = client_in(&state, &id, &q.region).await?;
     Ok(Json(governance::audit_events(&client, q.hours.unwrap_or(24), q.reads.unwrap_or(false)).await?))
 }

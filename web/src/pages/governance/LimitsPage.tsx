@@ -6,17 +6,18 @@ import { errMsg, useAsync, useFanout } from '../../lib/hooks'
 import { Route, setQuery } from '../../lib/router'
 import { EmptyState, ErrorBanner, ErrorsBanner, LoadProgress, Meter, PageHeader, SearchInput, Section, Tabs } from '../../ui/bits'
 import { Column, DataTable } from '../../ui/DataTable'
+import { Select } from '../../ui/Select'
 import { useToast } from '../../ui/toast'
 import { AccountRegionPicker, useAccountRegion } from './AccountRegionPicker'
 
-const SERVICES = [
+const COMMON = [
   ['compute', '计算'],
   ['block-storage', '块存储'],
   ['vcn', '网络'],
   ['object-storage', '对象存储'],
   ['load-balancer', '负载均衡'],
   ['database', '数据库'],
-] as const
+]
 
 const fmtNum = (n: number, name: string) => (name === 'storage-bytes' ? `${(n / 1024 ** 3).toFixed(n >= 1024 ** 3 ? 0 : 2)} GB` : Number.isInteger(n) ? String(n) : n.toFixed(2))
 
@@ -32,6 +33,11 @@ export function LimitsPage({ route }: { route: Route }) {
 
   const key = useAsync(() => (!isAll && accountId && tab === 'key' ? api.limits(accountId, region) : Promise.resolve(null)), [isAll, accountId, region, tab])
   const all = useAsync(() => (!isAll && accountId && tab === 'all' ? api.limits(accountId, region, service) : Promise.resolve(null)), [isAll, accountId, region, tab, service])
+  const svc = useAsync(() => (!isAll && accountId && tab === 'all' ? api.limitServices(accountId, region) : Promise.resolve(null)), [isAll, accountId, region, tab])
+  // Before the list is read, or if it cannot be: the usual ones.
+  const services: string[][] = svc.data?.length
+    ? [...COMMON.filter(([id]) => svc.data!.some((s) => s.name === id)), ...svc.data.filter((s) => !COMMON.some(([id]) => id === s.name)).map((s) => [s.name, s.description || s.name])]
+    : COMMON
   const multi = useFanout<LimitRow>(
     'limits-key',
     isAll ? app.scopedIds : [],
@@ -188,13 +194,13 @@ export function LimitsPage({ route }: { route: Route }) {
           ) : (
             <Section pad={false}>
               <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
-                <div className="seg">
-                  {SERVICES.map(([id, label]) => (
-                    <button key={id} type="button" aria-pressed={service === id} onClick={() => setQuery({ service: id })}>
+                <Select className="select input-sm w-auto" value={service} onChange={(e) => setQuery({ service: e.target.value })} aria-label="服务">
+                  {services.map(([id, label]) => (
+                    <option key={id} value={id}>
                       {label}
-                    </button>
+                    </option>
                   ))}
-                </div>
+                </Select>
                 <SearchInput value={q} onChange={(v) => setQuery({ q: v })} placeholder="限额名称…" width={200} />
                 <span className="ml-auto flex items-center gap-1 text-[12px] text-ink-3">
                   <Search className="h-3 w-3" /> 只列出上限大于 0 的项目

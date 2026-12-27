@@ -134,7 +134,7 @@ export function MonitorTab({ inst }: { inst: FleetInstance }) {
             </div>
           )}
           <div className="mt-0.5 text-[12px] text-ink-3">
-            Always Free 实例在 7 天内 CPU（95 百分位）低于 20%{inst.shape.includes('A1') ? '、且内存低于 20%' : ''} 时可能被云厂商回收。按量付费账号不受此限制。
+            免费实例 7 天内 CPU、网络{inst.shape.includes('A1') ? '、内存' : ''}的 P95 都低于 20% 时，可能被 Oracle 回收。按量付费账号和收费规格不受此限制。
           </div>
         </div>
       </div>

@@ -86,10 +86,10 @@ pub const KEY_LIMITS: &[(&str, &str, &str)] = &[
     ("compute", "standard-e5-core-count", "AMD E5 OCPU"),
     ("block-storage", "total-storage-gb", "块存储总量 (GB)"),
     ("block-storage", "total-free-storage-gb-regional", "免费块存储 (GB)"),
-    ("block-storage", "volume-backup-count", "卷备份数量"),
+    ("block-storage", "backup-count", "卷备份数量"),
+    ("block-storage", "free-backup-count", "免费卷备份数量"),
     ("vcn", "vcn-count", "VCN 数量"),
     ("vcn", "reserved-public-ip-count", "保留公网 IP"),
-    ("vcn", "ephemeral-public-ip-count", "临时公网 IP"),
     ("object-storage", "storage-bytes", "对象存储 (字节)"),
 ];
 
@@ -137,8 +137,9 @@ pub async fn key_limits(client: &OciClient) -> Result<Vec<LimitRow>> {
     for r in rows {
         if let Some(m) = merged.iter_mut().find(|m| m.service == r.service && m.name == r.name) {
             m.limit += r.limit;
-            m.used = Some(m.used.unwrap_or(0.0) + r.used.unwrap_or(0.0));
-            m.available = Some(m.available.unwrap_or(0.0) + r.available.unwrap_or(0.0));
+            // Unknown in one domain means the sum is unknown, not 0.
+            m.used = m.used.zip(r.used).map(|(a, b)| a + b);
+            m.available = m.available.zip(r.available).map(|(a, b)| a + b);
             m.availability_domain = None;
             m.scope = "AD (合计)".into();
         } else {
@@ -147,6 +148,19 @@ pub async fn key_limits(client: &OciClient) -> Result<Vec<LimitRow>> {
     }
     merged.sort_by_key(|r| KEY_LIMITS.iter().position(|k| k.0 == r.service && k.1 == r.name).unwrap_or(99));
     Ok(merged)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LimitService {
+    pub name: String,
+    pub description: String,
+}
+
+/// Every service that has limits in this region.
+pub async fn limit_services(client: &OciClient) -> Result<Vec<LimitService>> {
+    let path = format!("/20190729/services?compartmentId={}", client.account.tenancy);
+    let list = client.get_all(&client.limits_host(), &path, 5).await?;
+    Ok(list.iter().map(|v| LimitService { name: s(v, "name"), description: s(v, "description") }).collect())
 }
 
 /// Every non-zero limit for one service (no usage — that is one call per row).
@@ -263,44 +277,99 @@ pub struct AuditEvent {
     pub region: String,
 }
 
-pub async fn audit_events(client: &OciClient, hours: i64, include_reads: bool) -> Result<Vec<AuditEvent>> {
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditLog {
+    pub events: Vec<AuditEvent>,
+    /// Everything since then is in `events`.
+    pub since: String,
+    /// false = the range held more than could be read in time.
+    pub complete: bool,
+}
+
+/// Oracle hands events out oldest first, 100 or so at a time. Read day by day from now backwards,
+/// so that what is missing when time runs out is the oldest part, never the latest.
+pub async fn audit_events(client: &OciClient, hours: i64, include_reads: bool) -> Result<AuditLog> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     let end = chrono::Utc::now();
     let start = end - chrono::Duration::hours(hours.clamp(1, 24 * 90));
-    let fmt = |t: chrono::DateTime<chrono::Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let path = format!(
-        "/20190901/auditEvents?compartmentId={}&startTime={}&endTime={}",
-        client.account.tenancy,
-        fmt(start),
-        fmt(end)
-    );
-    let v = client.get(&client.audit_host(), &path).await?;
-    let mut out: Vec<AuditEvent> = v
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .map(|e| {
-            let d = e.get("data").cloned().unwrap_or(Value::Null);
-            let idt = d.get("identity").cloned().unwrap_or(Value::Null);
-            let req = d.get("request").cloned().unwrap_or(Value::Null);
-            let resp = d.get("response").cloned().unwrap_or(Value::Null);
-            AuditEvent {
-                time: s(e, "eventTime"),
-                event_name: s(&d, "eventName"),
-                source: s(e, "source"),
-                action: s(&req, "action"),
-                principal: s(&idt, "principalName"),
-                ip: s(&idt, "ipAddress"),
-                user_agent: s(&idt, "userAgent"),
-                resource: s(&d, "resourceName"),
-                status: resp.get("status").map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).unwrap_or_default(),
-                region: client.region.clone(),
-            }
-        })
-        .filter(|e| include_reads || (e.action != "GET" && !e.action.is_empty()))
-        .collect();
-    out.sort_by(|a, b| b.time.cmp(&a.time));
-    Ok(out)
+    // Latest days first, leaving the account a slot for other requests.
+    let turns = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+    let mut set = JoinSet::new();
+    let mut to = end;
+    while to > start {
+        let from = (to - chrono::Duration::hours(24)).max(start);
+        let c = client.clone();
+        let turn = turns.clone();
+        set.spawn(async move {
+            let _turn = turn.acquire_owned().await;
+            (from, audit_window(&c, from, to, deadline).await)
+        });
+        to = from;
+    }
+    let mut days = Vec::new();
+    while let Some(Ok(d)) = set.join_next().await {
+        days.push(d);
+    }
+    days.sort_by_key(|d| std::cmp::Reverse(d.0));
+    let mut log = AuditLog { events: Vec::new(), since: fmt_utc(end), complete: true };
+    for (from, got) in days {
+        let (events, all) = match got {
+            Ok(x) => x,
+            // Newer days are fine: show them. The newest one failing is an error.
+            Err(_) if !log.events.is_empty() => (Vec::new(), false),
+            Err(e) => return Err(e),
+        };
+        if !all {
+            log.complete = false;
+            break;
+        }
+        log.since = fmt_utc(from);
+        log.events.extend(events.iter().map(|e| audit_event(e, &client.region)).filter(|e| include_reads || (e.action != "GET" && !e.action.is_empty())));
+    }
+    log.events.sort_by(|a, b| b.time.cmp(&a.time));
+    Ok(log)
+}
+
+fn fmt_utc(t: chrono::DateTime<chrono::Utc>) -> String {
+    t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+/// The raw events of one window, and whether those are all of them.
+async fn audit_window(client: &OciClient, from: chrono::DateTime<chrono::Utc>, to: chrono::DateTime<chrono::Utc>, deadline: std::time::Instant) -> Result<(Vec<Value>, bool)> {
+    let path = format!("/20190901/auditEvents?compartmentId={}&startTime={}&endTime={}", client.account.tenancy, fmt_utc(from), fmt_utc(to));
+    let mut out = Vec::new();
+    let mut next = path.clone();
+    loop {
+        if std::time::Instant::now() > deadline {
+            return Ok((out, false));
+        }
+        let r = client.request(reqwest::Method::GET, &client.audit_host(), &next, None).await?;
+        anyhow::ensure!(r.ok, "读取审计日志失败（HTTP {}）：{}", r.status, r.body);
+        out.extend(r.body.as_array().cloned().unwrap_or_default());
+        match r.next_page.filter(|p| !p.is_empty()) {
+            Some(p) => next = format!("{path}&page={}", crate::oci::urlencode(&p)),
+            None => return Ok((out, true)),
+        }
+    }
+}
+
+fn audit_event(e: &Value, region: &str) -> AuditEvent {
+    let d = e.get("data").cloned().unwrap_or(Value::Null);
+    let idt = d.get("identity").cloned().unwrap_or(Value::Null);
+    let req = d.get("request").cloned().unwrap_or(Value::Null);
+    let resp = d.get("response").cloned().unwrap_or(Value::Null);
+    AuditEvent {
+        time: s(e, "eventTime"),
+        event_name: s(&d, "eventName"),
+        source: s(e, "source"),
+        action: s(&req, "action"),
+        principal: s(&idt, "principalName"),
+        ip: s(&idt, "ipAddress"),
+        user_agent: s(&idt, "userAgent"),
+        resource: s(&d, "resourceName"),
+        status: resp.get("status").map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).unwrap_or_default(),
+        region: region.into(),
+    }
 }
 
 /// Sum of a limit's values (regional: one row; AD-scoped: summed). None when unavailable.
@@ -327,69 +396,59 @@ pub struct UsageSummary {
     pub items: Vec<ServiceCost>,
 }
 
-/// Fetch current month's cost breakdown by service via OCI Usage API (`usageapi.{home_region}`).
-pub async fn fetch_monthly_usage(client: &OciClient) -> Result<UsageSummary> {
+async fn month_usage(client: &OciClient, query: &str, group_by: &[&str]) -> Result<Vec<Value>> {
     let now = chrono::Utc::now();
-    let month_start = now.format("%Y-%m-01T00:00:00Z").to_string();
-    let month_end = (now + chrono::Duration::days(1)).format("%Y-%m-%dT00:00:00Z").to_string();
-    let month = now.format("%Y-%m").to_string();
-
-    let home = client
-        .account
-        .home_region
-        .as_deref()
-        .filter(|r| !r.is_empty())
-        .unwrap_or(&client.region);
-    let host = format!("usageapi.{}.oci.oraclecloud.com", home);
+    let home = client.account.home_region.as_deref().filter(|r| !r.is_empty()).unwrap_or(&client.region);
+    let host = format!("usageapi.{home}.oci.oraclecloud.com");
     let body = serde_json::json!({
         "tenantId": client.account.tenancy,
-        "timeUsageStarted": month_start,
-        "timeUsageEnded": month_end,
+        "timeUsageStarted": now.format("%Y-%m-01T00:00:00Z").to_string(),
+        "timeUsageEnded": (now + chrono::Duration::days(1)).format("%Y-%m-%dT00:00:00Z").to_string(),
         "granularity": "MONTHLY",
-        "queryType": "COST",
-        "groupBy": ["service"],
-        "compartmentDepth": 1,
+        "queryType": query,
+        "groupBy": group_by,
     });
-    let val = client.post(&host, "/20200107/usage", Some(&body)).await?;
+    let v = client.post(&host, "/20200107/usage", Some(&body)).await?;
+    Ok(v.get("items").and_then(Value::as_array).cloned().unwrap_or_default())
+}
+
+/// Outbound traffic of the whole tenancy this month as Oracle bills it, in bytes (1 GB = 10^9).
+pub async fn billed_egress(client: &OciClient) -> Option<f64> {
+    Some(egress_of(&month_usage(client, "USAGE", &["service", "skuName", "unit"]).await.ok()?))
+}
+
+fn egress_of(items: &[Value]) -> f64 {
+    let outbound = items.iter().filter(|i| s(i, "skuName").contains("Outbound Data Transfer") && s(i, "unit").starts_with("GB"));
+    outbound.filter_map(|i| i.get("computedQuantity").and_then(Value::as_f64)).sum::<f64>() * 1e9
+}
+
+/// Current month's cost by service via the OCI Usage API.
+pub async fn fetch_monthly_usage(client: &OciClient) -> Result<UsageSummary> {
+    Ok(summarize_cost(&month_usage(client, "COST", &["service"]).await?))
+}
+
+fn summarize_cost(rows: &[Value]) -> UsageSummary {
+    let cur = |v: &Value| Some(s(v, "currency").trim().to_string()).filter(|c| !c.is_empty());
+    // Rows without a cost carry a blank currency.
+    let currency = rows.iter().find_map(cur).unwrap_or_default();
     let mut by_svc: std::collections::HashMap<String, (f64, String)> = std::collections::HashMap::new();
-    let mut currency = "USD".to_string();
-    for it in val.get("items").and_then(Value::as_array).cloned().unwrap_or_default() {
-        let cost = it.get("computedAmount").and_then(Value::as_f64).unwrap_or(0.0);
-        let cur = it
-            .get("currency")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("USD")
-            .to_string();
-        if !cur.is_empty() {
-            currency = cur.clone();
+    for it in rows {
+        let svc = Some(s(it, "service")).filter(|x| !x.trim().is_empty()).unwrap_or_else(|| "Other".into());
+        let entry = by_svc.entry(svc).or_insert((0.0, currency.clone()));
+        entry.0 += it.get("computedAmount").and_then(Value::as_f64).unwrap_or(0.0);
+        if let Some(c) = cur(it) {
+            entry.1 = c;
         }
-        let svc = it
-            .get("service")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Other")
-            .to_string();
-        let entry = by_svc.entry(svc).or_insert((0.0, cur));
-        entry.0 += cost;
     }
+    let round = |c: f64| (c * 100.0).round() / 100.0;
+    let total_cost = round(by_svc.values().map(|v| v.0).sum());
     let mut items: Vec<ServiceCost> = by_svc
         .into_iter()
         .filter(|(_, (c, _))| *c > 0.0001)
-        .map(|(service, (cost, cur))| ServiceCost {
-            service,
-            cost: (cost * 100.0).round() / 100.0,
-            currency: cur,
-        })
+        .map(|(service, (cost, currency))| ServiceCost { service, cost: round(cost), currency })
         .collect();
     items.sort_by(|a, b| b.cost.partial_cmp(&a.cost).unwrap_or(std::cmp::Ordering::Equal));
-    let total_cost = (items.iter().map(|i| i.cost).sum::<f64>() * 100.0).round() / 100.0;
-    Ok(UsageSummary {
-        month,
-        total_cost,
-        currency,
-        items,
-    })
+    UsageSummary { month: chrono::Utc::now().format("%Y-%m").to_string(), total_cost, currency, items }
 }
 
 #[cfg(test)]
@@ -413,5 +472,22 @@ mod tests {
         // Upgraded during the trial.
         assert_eq!(kind(&paid, &org, "2026-12-01T00:00:00Z"), Some("PAYG"));
         assert_eq!(kind(&[], &[], "2026-12-01T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn usage_rows_add_up() {
+        let rows = [
+            json!({ "service": "Compute", "computedAmount": 6.887, "currency": "SGD" }),
+            json!({ "service": "Compute", "computedAmount": 0.0, "currency": " " }),
+            json!({ "service": "Block Storage", "computedAmount": 0.0, "currency": " " }),
+        ];
+        let u = summarize_cost(&rows);
+        assert_eq!((u.total_cost, u.currency.as_str(), u.items.len()), (6.89, "SGD", 1));
+        let usage = [
+            json!({ "skuName": "Outbound Data Transfer Zone 2", "unit": "GB Months", "computedQuantity": 54.4 }),
+            json!({ "skuName": "Outbound Data Transfer Zone 1", "unit": "GB Months", "computedQuantity": 0.6 }),
+            json!({ "skuName": "Block Volume - Free", "unit": "GB Months", "computedQuantity": 87.1 }),
+        ];
+        assert!((egress_of(&usage) - 55e9).abs() < 1.0);
     }
 }

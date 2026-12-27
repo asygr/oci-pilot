@@ -118,6 +118,7 @@ export interface FleetEgress {
   account_name: string
   account_type?: string | null
   total_bytes: number
+  billed_bytes?: number | null
   regions: EgressReport[]
   error?: string | null
 }

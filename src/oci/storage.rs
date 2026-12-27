@@ -29,12 +29,12 @@ pub async fn list_boot_volumes(client: &OciClient) -> Result<Vec<BootVolumeInfo>
             "/20160918/bootVolumeAttachments?availabilityDomain={}&compartmentId={}",
             ad, comp
         );
-        if let Ok(atts) = client.get(&host, &att_path).await {
-            for a in atts.as_array().cloned().unwrap_or_default() {
-                if a.get("lifecycleState").and_then(Value::as_str) == Some("ATTACHED")
-                    && let Some(bv_id) = a.get("bootVolumeId").and_then(Value::as_str) {
-                        attached_ids.insert(bv_id.to_string());
-                    }
+        // An error must not pass for "nothing attached": every disk would show up as orphaned.
+        for a in client.get_all(&host, &att_path, 20).await? {
+            if !matches!(a.get("lifecycleState").and_then(Value::as_str), Some("DETACHED"))
+                && let Some(bv_id) = a.get("bootVolumeId").and_then(Value::as_str)
+            {
+                attached_ids.insert(bv_id.to_string());
             }
         }
 
@@ -42,8 +42,8 @@ pub async fn list_boot_volumes(client: &OciClient) -> Result<Vec<BootVolumeInfo>
             "/20160918/bootVolumes?availabilityDomain={}&compartmentId={}",
             ad, comp
         );
-        if let Ok(vols) = client.get(&host, &vol_path).await {
-            for v in vols.as_array().cloned().unwrap_or_default() {
+        {
+            for v in client.get_all(&host, &vol_path, 20).await? {
                 let state = v
                     .get("lifecycleState")
                     .and_then(Value::as_str)

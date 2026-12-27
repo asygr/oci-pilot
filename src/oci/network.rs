@@ -40,11 +40,9 @@ pub async fn list_subnets(client: &OciClient) -> Result<Vec<SubnetInfo>> {
         "/20160918/subnets?compartmentId={}",
         client.compartment_id()
     );
-    let val = client.get(&client.iaas_host(), &path).await?;
-    let list = val
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+    let list = client
+        .get_all(&client.iaas_host(), &path, 20)
+        .await?
         .into_iter()
         .map(|s| SubnetInfo {
             id: s.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -87,11 +85,9 @@ pub async fn list_security_lists(client: &OciClient) -> Result<Vec<SecurityListI
         "/20160918/securityLists?compartmentId={}",
         client.compartment_id()
     );
-    let val = client.get(&client.iaas_host(), &path).await?;
-    let list = val
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+    let list = client
+        .get_all(&client.iaas_host(), &path, 20)
+        .await?
         .into_iter()
         .map(|sl| {
             let ingress = sl

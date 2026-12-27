@@ -245,13 +245,8 @@ async fn traffic_text(st: &AppState) -> String {
     let mut lines = vec!["本月出站流量（UTC 月初起）：".to_string()];
     for acc in accounts {
         let Ok(base) = OciClient::new(acc.clone()) else { continue };
-        let mut total = 0.0;
-        for r in acc.regions() {
-            if let Ok(rep) = monitoring::monthly_egress(&base.with_region(&r)).await {
-                total += rep.total_bytes;
-            }
-        }
-        lines.push(format!("• {}: {:.2} GB", acc.label(), total / 1024f64.powi(3)));
+        let (_, total, _, err) = monitoring::account_egress(&base).await;
+        lines.push(format!("• {}: {:.2} GB{}", acc.label(), total / 1e9, if err.is_some() { "（部分读取失败）" } else { "" }));
     }
     lines.join("\n")
 }

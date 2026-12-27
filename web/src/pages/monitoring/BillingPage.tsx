@@ -4,6 +4,7 @@ import { AlertTriangle, CheckCircle2, CreditCard, RefreshCw, Wallet } from 'luci
 import { api } from '../../api'
 import { useApp } from '../../app/store'
 import { useAsync } from '../../lib/hooks'
+import { byCurrency, isCharged, isCredit, moneyText } from '../../lib/money'
 import { href } from '../../lib/router'
 import { Badge, EmptyState, ErrorBanner, PageHeader, Section } from '../../ui/bits'
 import { Select } from '../../ui/Select'
@@ -61,10 +62,11 @@ export function BillingPage() {
   }, [scoped, typeFilter])
 
   const okRows = scoped.filter((u) => !u.error)
-  const totalCost = okRows.reduce((s, u) => s + u.total_cost, 0)
-  const billedCount = okRows.filter((u) => u.total_cost > 0).length
+  const charged = okRows.filter(isCharged)
+  const sums = byCurrency(charged)
+  const billedCount = charged.length
+  const credit = okRows.filter(isCredit)
   const riskOnlyCount = scoped.filter((u) => u.total_cost === 0 && u.risks.length > 0).length
-  const currency = okRows.find((u) => u.currency)?.currency || 'USD'
   const month = scoped[0]?.month || new Date().toISOString().slice(0, 7)
 
   const trialAccounts = useMemo(
@@ -113,9 +115,12 @@ export function BillingPage() {
             <Wallet className="h-3.5 w-3.5 text-ink-3" /> 本月费用
           </div>
           <div className="font-display mt-2 text-[28px] font-semibold leading-none text-ink">
-            {totalCost.toFixed(2)} <span className="font-sans text-[14px] font-medium text-ink-3">{currency}</span>
+            {(sums[0]?.[1] ?? 0).toFixed(2)} <span className="font-sans text-[14px] font-medium text-ink-3">{[sums[0]?.[0], ...sums.slice(1).map((s) => `+ ${moneyText([s])}`)].filter(Boolean).join(' ')}</span>
           </div>
-          <TileFoot tone={totalCost > 0 ? 'bad' : 'good'}>{billedCount === 0 ? '没有账号产生费用' : `${billedCount} 个账号产生费用`}</TileFoot>
+          <TileFoot tone={billedCount > 0 ? 'bad' : 'good'}>
+            {billedCount === 0 ? '没有账号要付费' : `${billedCount} 个账号要付费`}
+            {credit.length > 0 && `，另有 ${moneyText(byCurrency(credit))} 由试用额度抵扣`}
+          </TileFoot>
         </div>
 
         <div className="card p-4">
@@ -164,7 +169,8 @@ export function BillingPage() {
               </thead>
               <tbody>
                 {rows.map((u) => {
-                  const hasBill = !u.error && u.total_cost > 0
+                  const hasBill = isCharged(u)
+                  const onCredit = isCredit(u)
                   const hasRisk = u.risks.length > 0
                   return (
                     <tr key={u.account_id}>
@@ -191,6 +197,8 @@ export function BillingPage() {
                           <Badge tone="neutral">查询失败</Badge>
                         ) : hasBill ? (
                           <Badge tone="bad" dot>有费用</Badge>
+                        ) : onCredit ? (
+                          <Badge tone="info" dot>试用抵扣</Badge>
                         ) : hasRisk ? (
                           <Badge tone="warn" dot>有风险</Badge>
                         ) : (
@@ -205,7 +213,7 @@ export function BillingPage() {
                             </span>
                           )}
                           {u.items.map((it) => (
-                            <Badge key={it.service} tone="bad">
+                            <Badge key={it.service} tone={hasBill ? 'bad' : 'neutral'}>
                               {it.service}: {it.cost.toFixed(2)} {it.currency}
                             </Badge>
                           ))}
@@ -220,7 +228,7 @@ export function BillingPage() {
                         </div>
                       </td>
                       <td className={`text-right font-semibold tabular-nums ${u.error ? 'text-ink-3' : hasBill ? 'text-ink' : 'text-ink-3'}`}>
-                        {u.error ? '—' : `${u.total_cost.toFixed(2)} ${u.currency || currency}`}
+                        {u.error ? '—' : `${u.total_cost.toFixed(2)} ${u.currency}`}
                       </td>
                     </tr>
                   )

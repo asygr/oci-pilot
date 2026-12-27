@@ -213,6 +213,11 @@ export function AccountDetail({ accountId }: { accountId: string }) {
               </div>
             ))}
           </div>
+          {Boolean(a?.other_compartments?.length) && (
+            <p className="mt-3 rounded-md bg-warn-soft px-3 py-2 text-[12px] text-warn">
+              这个租户还有其他区间：{a!.other_compartments!.join('、')}。里面的实例和磁盘不会出现在面板的列表里。
+            </p>
+          )}
           <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
             <Stat label="实例" value={a ? `${a.running_instances} / ${a.total_instances}` : '—'} sub="运行中 / 全部" to={() => (app.setScope(accountId), navigate('/compute/instances'))} />
             <Stat
@@ -251,7 +256,7 @@ export function AccountDetail({ accountId }: { accountId: string }) {
                       <span className="ml-1 font-sans text-[14px] font-medium text-ink-3">{usage.data.currency}</span>
                     </span>
                     <span className="text-[12px] text-ink-3">
-                      {usage.data.total_cost === 0 ? '本月暂无计费项' : `共 ${usage.data.items.length} 项服务`}
+                      {usage.data.total_cost === 0 ? '本月暂无计费项' : acc.account_type === 'FREE' || acc.account_type === 'TRIAL' ? '由试用额度抵扣，不会扣款' : `共 ${usage.data.items.length} 项服务`}
                     </span>
                   </div>
                   {usage.data.items.length > 0 && (

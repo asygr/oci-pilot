@@ -194,43 +194,73 @@ fn percentile(mut v: Vec<f64>, p: f64) -> Option<f64> {
 pub struct IdleCheck {
     pub cpu_p95: Option<f64>,
     pub memory_p95: Option<f64>,
+    pub network_p95: Option<f64>,
     pub samples: usize,
     /// "IDLE" | "OK" | "UNKNOWN"
     pub verdict: String,
     pub note: String,
 }
 
-/// Oracle reclaims Always Free instances that over 7 days have CPU p95 < 20%
-/// and (A1 only) memory p95 < 20%. Approximated from hourly means.
-pub async fn idle_check(client: &OciClient, instance_id: &str, is_a1: bool) -> IdleCheck {
+/// Oracle may reclaim an Always Free instance when over 7 days the 95th percentile of CPU, the
+/// network and (A1 only) the memory are all under 20%.
+pub async fn idle_check(client: &OciClient, instance_id: &str, shape: &str) -> IdleCheck {
+    let is_a1 = shape == "VM.Standard.A1.Flex";
+    let exempt = if !is_a1 && shape != "VM.Standard.E2.1.Micro" {
+        Some("收费规格，不适用免费实例的闲置回收")
+    } else if client.account.effective_account_type().as_deref() == Some("PAYG") {
+        Some("按量付费账号，不受闲置回收影响")
+    } else {
+        None
+    };
     let end = Utc::now();
     let start = end - Duration::days(7);
-    let q = |m: &str| format!("{}[1h]{{resourceId = \"{}\"}}.mean()", m, instance_id);
-    let (qc, qm) = (q("CpuUtilization"), q("MemoryUtilization"));
-    let (cpu, mem) = tokio::join!(
-        summarize(client, "oci_computeagent", &qc, start, end, "1h"),
-        summarize(client, "oci_computeagent", &qm, start, end, "1h"),
+    let q = |m: &str, stat: &str| format!("{}[5m]{{resourceId = \"{}\"}}.{}", m, instance_id, stat);
+    let (qc, qm, qi, qo) = (q("CpuUtilization", "mean()"), q("MemoryUtilization", "mean()"), q("NetworksBytesIn", "rate()"), q("NetworksBytesOut", "rate()"));
+    let path = format!("/20160918/instances/{}", instance_id);
+    let host = client.iaas_host();
+    let (cpu, mem, nin, nout, inst) = tokio::join!(
+        summarize(client, "oci_computeagent", &qc, start, end, "5m"),
+        summarize(client, "oci_computeagent", &qm, start, end, "5m"),
+        summarize(client, "oci_computeagent", &qi, start, end, "5m"),
+        summarize(client, "oci_computeagent", &qo, start, end, "5m"),
+        client.get(&host, &path),
     );
     let vals = |r: Result<Vec<Series>>| r.ok().and_then(|v| v.into_iter().next()).map(|s| s.points.into_iter().map(|p| p.1).collect::<Vec<_>>()).unwrap_or_default();
     let cpu = vals(cpu);
-    let mem = vals(mem);
     let samples = cpu.len();
     let cpu_p95 = percentile(cpu, 0.95);
-    let memory_p95 = percentile(mem, 0.95);
-    let (verdict, note) = match cpu_p95 {
-        None => ("UNKNOWN", "没有 CPU 指标（实例未运行，或云代理未启用）".to_string()),
-        Some(_) if samples < 24 => ("UNKNOWN", format!("只有 {} 小时的数据，不足以判断", samples)),
-        Some(c) => {
-            let cpu_low = c < 20.0;
-            let mem_low = !is_a1 || memory_p95.map(|m| m < 20.0).unwrap_or(true);
-            if cpu_low && mem_low {
-                ("IDLE", format!("近 7 天 CPU P95 {:.1}%{}，满足闲置回收条件", c, if is_a1 { format!("，内存 P95 {:.1}%", memory_p95.unwrap_or(0.0)) } else { String::new() }))
-            } else {
-                ("OK", format!("近 7 天 CPU P95 {:.1}%{}，不会被判定闲置", c, memory_p95.map(|m| format!("，内存 P95 {:.1}%", m)).unwrap_or_default()))
-            }
-        }
+    let memory_p95 = percentile(vals(mem), 0.95);
+    // Bytes per second against the bandwidth of the machine.
+    let gbps = inst.ok().and_then(|i| i["shapeConfig"]["networkingBandwidthInGbps"].as_f64()).filter(|g| *g > 0.0);
+    let net = percentile(vals(nin), 0.95).into_iter().chain(percentile(vals(nout), 0.95)).reduce(f64::max);
+    let network_p95 = net.zip(gbps).map(|(b, g)| (b.max(0.0) * 8.0 / (g * 1e9) * 100.0).min(100.0));
+    let (verdict, note) = judge_idle(is_a1, exempt, samples / 12, cpu_p95, memory_p95, network_p95);
+    IdleCheck { cpu_p95, memory_p95, network_p95, samples, verdict: verdict.into(), note }
+}
+
+fn judge_idle(is_a1: bool, exempt: Option<&str>, hours: usize, cpu: Option<f64>, mem: Option<f64>, net: Option<f64>) -> (&'static str, String) {
+    let Some(c) = cpu else {
+        return match exempt {
+            Some(why) => ("OK", why.into()),
+            None => ("UNKNOWN", "没有 CPU 指标（实例未运行，或云代理未启用）".into()),
+        };
     };
-    IdleCheck { cpu_p95, memory_p95, samples, verdict: verdict.into(), note }
+    let part = |name: &str, v: Option<f64>| v.map(|v| format!("，{name} {v:.1}%")).unwrap_or_default();
+    let nums = format!("近 7 天 P95：CPU {c:.1}%{}{}", part("网络", net), if is_a1 { part("内存", mem) } else { String::new() });
+    if let Some(why) = exempt {
+        return ("OK", format!("{why}。{nums}"));
+    }
+    // One value that is high enough settles it, whatever is unknown.
+    let relevant = [Some(c), net, if is_a1 { mem } else { Some(0.0) }];
+    if relevant.iter().flatten().any(|v| *v >= 20.0) {
+        ("OK", format!("{nums}，不会被判定闲置"))
+    } else if hours < 24 {
+        ("UNKNOWN", format!("只有 {hours} 小时的数据，不足以判断。{nums}"))
+    } else if relevant.iter().any(Option::is_none) {
+        ("UNKNOWN", format!("{nums}，缺少其他指标，不能确定"))
+    } else {
+        ("IDLE", format!("{nums}，都低于 20%，符合闲置回收条件"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,4 +316,38 @@ pub async fn monthly_egress(client: &OciClient) -> Result<EgressReport> {
         total_bytes: items.iter().map(|i| i.bytes).sum(),
         items,
     })
+}
+
+/// The account's outbound traffic this month over all its regions. The metrics follow every VNIC
+/// but miss a few percent of what Oracle bills; the bill lags some hours. The larger one is nearer.
+pub async fn account_egress(client: &OciClient) -> (Vec<EgressReport>, f64, Option<f64>, Option<anyhow::Error>) {
+    let mut reports = Vec::new();
+    let mut error = None;
+    for r in client.account.regions() {
+        match monthly_egress(&client.with_region(&r)).await {
+            Ok(x) => reports.push(x),
+            Err(e) => error = Some(e),
+        }
+    }
+    let measured: f64 = reports.iter().map(|r| r.total_bytes).sum();
+    let billed = crate::oci::governance::billed_egress(client).await;
+    (reports, measured.max(billed.unwrap_or(0.0)), billed, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_needs_every_measure_low() {
+        let v = |a1, ex, h, c, m, n| judge_idle(a1, ex, h, c, m, n).0;
+        assert_eq!(v(true, None, 168, Some(3.0), Some(10.0), Some(0.1)), "IDLE");
+        assert_eq!(v(true, None, 168, Some(3.0), Some(35.0), Some(0.1)), "OK");
+        assert_eq!(v(true, None, 168, Some(3.0), Some(10.0), Some(25.0)), "OK");
+        // Memory does not count for the AMD micro machines.
+        assert_eq!(v(false, None, 168, Some(3.0), Some(35.0), Some(0.1)), "IDLE");
+        assert_eq!(v(true, None, 168, Some(3.0), None, Some(0.1)), "UNKNOWN");
+        assert_eq!(v(true, None, 5, Some(3.0), Some(1.0), Some(0.1)), "UNKNOWN");
+        assert_eq!(v(true, Some("x"), 168, Some(3.0), Some(1.0), Some(0.1)), "OK");
+    }
 }

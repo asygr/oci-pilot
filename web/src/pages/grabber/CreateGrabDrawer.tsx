@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { CheckCircle2, ChevronDown, ChevronRight, Rocket, Sparkles } from 'lucide-react'
 import { api, GrabJobView, GrabMode, GrabSpec } from '../../api'
 import { useApp, useFleet } from '../../app/store'
-import { errMsg } from '../../lib/hooks'
+import { errMsg, useAsync } from '../../lib/hooks'
 import { LOCAL_ORIGIN, PANEL_URL } from '../../lib/panel'
 import { AgentCheckbox } from '../../ui/AgentCheckbox'
 import { Field, SearchInput } from '../../ui/bits'
@@ -97,6 +97,11 @@ export function CreateGrabDrawer({
       setMem(12)
     }
   }
+
+  // What Oracle offers for this shape, asked of the first chosen account.
+  const osAcc = ids[0] ?? ''
+  const oses = useAsync(() => (open && osAcc ? api.listOs(osAcc, shape, region || undefined) : Promise.resolve([])), [open, osAcc, shape, region])
+  const osList = oses.data?.length ? (oses.data.includes(os) ? oses.data : [os, ...oses.data]) : Array.from(new Set([os, 'Canonical Ubuntu', 'Oracle Linux']))
 
   const audit = useMemo(() => new Map(fleet?.accounts.map((a) => [a.account.id, a.audit]) ?? []), [fleet])
   const armFree = (id: string) => {
@@ -422,9 +427,9 @@ export function CreateGrabDrawer({
             </Field>
             <Field label="系统镜像">
               <Select value={os} onChange={(e) => setOs(e.target.value)} className="select">
-                <option value="Canonical Ubuntu">Canonical Ubuntu</option>
-                <option value="Oracle Linux">Oracle Linux</option>
-                <option value="Oracle Linux Cloud Developer">Oracle Linux Cloud Developer</option>
+                {osList.map((o) => (
+                  <option key={o}>{o}</option>
+                ))}
               </Select>
             </Field>
             <Field label="SSH 密钥" className="col-span-2">

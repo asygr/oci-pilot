@@ -481,17 +481,11 @@ async fn run_egress_guard(st: &AppState) {
     // True only the first time this month, also across panel restarts.
     let first = |what: &str| patrol::update(|m| m.egress_alerted.insert(format!("{}:{}", month, what)));
     let restore = if guard.restore_next_month { "，下个月会自动开机" } else { "" };
-    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const GB: f64 = 1e9; // as Oracle bills
     for acc in accounts {
         let Ok(base) = OciClient::new(acc.clone()) else { continue };
-        let mut total = 0.0;
-        let mut items = Vec::new();
-        for r in acc.regions() {
-            if let Ok(rep) = monitoring::monthly_egress(&base.with_region(&r)).await {
-                total += rep.total_bytes;
-                items.extend(rep.items.into_iter().map(|i| (r.clone(), i)));
-            }
-        }
+        let (reports, total, ..) = monitoring::account_egress(&base).await;
+        let items: Vec<_> = reports.into_iter().flat_map(|r| r.items.into_iter().map(move |i| (r.region.clone(), i))).collect();
         // Per-instance threshold
         if guard.instance_threshold_gb > 0.0 {
             for (region, it) in &items {

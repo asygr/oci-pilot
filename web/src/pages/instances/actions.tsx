@@ -488,7 +488,7 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
           <input type="checkbox" checked={preserve} onChange={(e) => setPreserve(e.target.checked)} className="mt-0.5" />
           <span>
             <span className="font-medium">保留引导卷</span>
-            <span className="block text-[12px] text-ink-3">保留磁盘数据，但会继续占用 200 GB 免费存储额度。</span>
+            <span className="block text-[12px] text-ink-3">保留磁盘数据，但会继续占用免费存储额度。</span>
           </span>
         </label>
       </ConfirmDialog>
