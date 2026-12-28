@@ -49,6 +49,10 @@ pub async fn collect(st: &AppState) -> Vec<Todo> {
         return out;
     }
 
+    for (id, title) in crate::mcp::waiting() {
+        out.push(todo(format!("ai:{id}"), "warn", title, "批准之后才会执行", "去处理", "/settings/ai"));
+    }
+
     // ---- the panel itself
     if cfg.monitor_interval_min == 0 {
         out.push(todo("patrol", "bad", "定时巡检没有开启", "账号失效、机器停机都不会被发现，也不会提醒你", "去开启", "/settings/system"));

@@ -3,6 +3,7 @@ import {
   Activity,
   Archive,
   Bell,
+  Bot,
   Database,
   Globe2,
   Image,
@@ -97,6 +98,7 @@ export const NAV: { group: string | null; items: NavItem[] }[] = [
     group: '系统',
     items: [
       { label: '通知', lite: true, path: '/settings/notifications', icon: Bell, desc: 'Telegram、Bark、钉钉、飞书、企业微信等推送' },
+      { label: 'AI 接入', lite: true, path: '/settings/ai', icon: Bot, desc: '让 Claude Code、Codex 操作这个面板，批准它的请求' },
       { label: '安全与备份', lite: true, path: '/settings/security', icon: Lock, desc: 'SSH 密钥、两步验证、API 令牌、加密备份' },
       { label: '系统设置', lite: true, path: '/settings/system', icon: Settings, desc: '定时巡检、实例保活、面板密码、版本更新、外观' },
     ],

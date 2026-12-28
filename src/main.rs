@@ -25,6 +25,7 @@ mod inbox;
 mod todo;
 mod tasks;
 mod grabber;
+mod mcp;
 mod notify;
 mod oci;
 mod quick_import;

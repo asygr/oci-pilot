@@ -176,14 +176,20 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::inbox::routes())
         .merge(crate::todo::routes())
         .merge(crate::agent::admin_routes())
-        .layer(middleware::from_fn_with_state(state.clone(), crate::cache::cache_middleware))
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
+        .layer(middleware::from_fn_with_state(state.clone(), crate::cache::cache_middleware));
+    // AI agents bring their own token; mcp.rs decides what they may call.
+    // (The tests of mcp.rs put a made-up API in its place.)
+    if !cfg!(test) {
+        crate::mcp::init(api.clone().with_state(state.clone()));
+    }
+    // Outside of what an AI could ever reach.
+    let api = api.merge(crate::mcp::admin_routes()).layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
     let web_dist = PathBuf::from("web/dist");
     let spa = ServeDir::new(&web_dist).not_found_service(ServeFile::new(web_dist.join("index.html")));
 
     Router::new()
-        .nest("/api", public_auth.merge(crate::agent::agent_protocol_routes()).merge(api))
+        .nest("/api", public_auth.merge(crate::agent::agent_protocol_routes()).merge(crate::mcp::public_routes()).merge(api))
         .fallback_service(spa)
         .layer(middleware::from_fn(browser_cache))
         .layer(tower_http::compression::CompressionLayer::new())

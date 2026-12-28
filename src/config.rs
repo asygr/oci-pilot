@@ -270,6 +270,27 @@ pub struct SecurityConfig {
     pub totp_secret: String,
     #[serde(default)]
     pub tokens: Vec<StoredToken>,
+    /// Kept apart from `tokens`, so that they never open the panel's own API.
+    #[serde(default)]
+    pub ai_tokens: Vec<AiToken>,
+}
+
+/// A connected AI agent (see mcp.rs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiToken {
+    pub id: String,
+    pub name: String,
+    /// sha256 hex of the bearer value
+    pub hash: String,
+    /// false = may only look.
+    #[serde(default)]
+    pub can_act: bool,
+    /// Commands on machines run without asking each time.
+    #[serde(default)]
+    pub free_exec: bool,
+    pub created_at: String,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

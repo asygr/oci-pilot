@@ -562,6 +562,25 @@ export interface FleetInstance extends InstanceInfo {
   user_email?: string | null
 }
 
+export interface AiAccess {
+  tokens: { id: string; name: string; can_act: boolean; free_exec: boolean; created_at: string; last_used_at?: string | null }[]
+  log: {
+    id: string
+    at: string
+    by: string
+    tool: string
+    title: string
+    /** Not empty: it had to wait for the user. */
+    reasons: string[]
+    status: 'waiting' | 'running' | 'done' | 'failed' | 'rejected' | 'expired'
+    finished_at?: string | null
+    error?: string | null
+    command?: string | null
+    output?: string | null
+  }[]
+  valid_min: number
+}
+
 export function getPilotToken(): string {
   try {
     return localStorage.getItem('oci-pilot-token') || ''
@@ -793,6 +812,10 @@ export const api = {
   getSystemSettings: () => req<SystemSettings>('/settings/system'),
   updateSystemSettings: (payload: { monitor_interval_min?: number; panel_password?: string; watch?: SystemSettings['watch']; edition?: 'full' | 'lite'; public_url?: string }) =>
     req<SystemSettings>('/settings/system', put(payload)),
+  getAi: () => req<AiAccess>('/ai'),
+  createAiToken: (b: { name: string; can_act: boolean; free_exec: boolean }) => req<{ id: string; token: string }>('/ai/tokens', post(b)),
+  deleteAiToken: (id: string) => req(`/ai/tokens/${id}`, { method: 'DELETE' }),
+  settleAiRequest: (id: string, ok: boolean) => req(`/ai/requests/${id}/${ok ? 'approve' : 'reject'}`, post()),
   getSecurity: () => req<SecuritySettings>('/settings/security'),
   totpSetup: () => req<{ secret: string; uri: string }>('/settings/security/totp/setup', post()),
   totpEnable: (code: string) => req('/settings/security/totp/enable', post({ code })),

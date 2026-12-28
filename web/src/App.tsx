@@ -25,6 +25,7 @@ const ReservedIpsPage = lazy(() => import('./pages/network/ReservedIpsPage').the
 const IpHuntPage = lazy(() => import('./pages/network/IpHuntPage').then((m) => ({ default: m.IpHuntPage })))
 const LimitsPage = lazy(() => import('./pages/governance/LimitsPage').then((m) => ({ default: m.LimitsPage })))
 const AuditPage = lazy(() => import('./pages/governance/AuditPage').then((m) => ({ default: m.AuditPage })))
+const AiPage = lazy(() => import('./pages/system/AiPage').then((m) => ({ default: m.AiPage })))
 const SecurityPage = lazy(() => import('./pages/SecurityPage').then((m) => ({ default: m.SecurityPage })))
 const NotificationsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.NotificationsPage })))
 const SystemPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SystemPage })))
@@ -87,6 +88,7 @@ function Page({ route }: { route: Route }) {
     case 'settings':
       if (s[1] === 'notifications') return <NotificationsPage />
       if (s[1] === 'system') return <SystemPage />
+      if (s[1] === 'ai') return <AiPage />
       if (s[1] === 'security') return <SecurityPage />
       break
   }
