@@ -2,8 +2,8 @@ import { useEffect, useMemo, useState } from 'react'
 import { Activity, Download, ExternalLink, FolderTree, Globe, Pencil, Plus, RefreshCw, Rocket, Server, Shield, Trash2, Users } from 'lucide-react'
 import { AccountSummary, api, FreeTierAudit, HealthReport } from '../../api'
 import { useApp } from '../../app/store'
-import { fmtAgo, fmtTime, STATE_LABEL, stateTone } from '../../lib/format'
-import { downloadFile, errMsg, useNow } from '../../lib/hooks'
+import { fmtTime, STATE_LABEL, stateTone } from '../../lib/format'
+import { downloadFile, errMsg } from '../../lib/hooks'
 import { href, navigate, Route, setQuery } from '../../lib/router'
 import { ExitCell, ExitDialog, exitOf } from './ExitDialog'
 import { ProxyPoolDialog } from './ProxyPoolDialog'
@@ -42,7 +42,6 @@ export function AccountsPage({ route }: { route: Route }) {
   const app = useApp()
   const lite = app.edition === 'lite'
   const toast = useToast()
-  const now = useNow(15000)
   const q = route.query.get('q') ?? ''
   const importOpen = route.query.get('import') === '1'
   const [status, setStatus] = useState<string[]>(() => (route.query.get('status') === 'issue' ? ['ISSUE'] : []))
@@ -64,7 +63,7 @@ export function AccountsPage({ route }: { route: Route }) {
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    if (!app.fleet && !app.fleetLoading) app.reloadFleet(true)
+    if (!app.fleetLoading) app.reloadFleet(true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -391,13 +390,12 @@ export function AccountsPage({ route }: { route: Route }) {
         description={
           <>
             已导入 {app.accounts.length} 个云账号。
-            {app.fleetAt && <span> 健康和额度数据更新于 {fmtAgo(new Date(app.fleetAt).toISOString(), now)}。</span>}
           </>
         }
         actions={
           <>
             <button className="btn" onClick={() => app.reloadFleet()} disabled={app.fleetLoading}>
-              <RefreshCw className={app.fleetLoading ? 'animate-spin' : ''} /> {app.fleetLoading ? '巡检中…' : '巡检全部'}
+              <RefreshCw className={app.fleetLoading ? 'animate-spin' : ''} /> {app.fleetLoading ? '刷新中…' : '刷新'}
             </button>
             <button className="btn" onClick={() => setPoolOpen(true)}>
               <Globe /> 代理池

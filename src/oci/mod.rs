@@ -183,10 +183,15 @@ impl OciClient {
                 tokio::time::sleep(std::time::Duration::from_millis(base + jitter)).await;
                 continue;
             }
+            if resp.status == 401 && resp.body.get("code").and_then(Value::as_str) == Some("NotAuthenticated") {
+                crate::patrol::refused(&self.account).await;
+            } else if resp.ok {
+                crate::patrol::accepted(&self.account.id);
+            }
             // A successful write changes cloud state: drop this account's cached reads so the
             // console (and background jobs like grabber / workflows / bot) never show stale data.
-            // summarizeMetricsData is a read that happens to be a POST.
-            if method != Method::GET && resp.ok && !path_and_query.contains("/actions/summarize") {
+            // summarizeMetricsData and the usage report are reads that happen to be POSTs.
+            if method != Method::GET && resp.ok && !path_and_query.contains("/actions/summarize") && !path_and_query.ends_with("/usage") {
                 crate::cache::invalidate(&self.account.id);
             }
             return Ok(resp);

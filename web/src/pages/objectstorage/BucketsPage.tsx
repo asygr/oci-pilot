@@ -103,7 +103,7 @@ export function BucketsPage({ route }: { route: Route }) {
         }
       />
       <LoadProgress done={progress.done} total={progress.total} loading={loading} />
-      <ErrorsBanner errors={errors} label={app.accountName} onRetry={reload} />
+      <ErrorsBanner errors={errors} label={app.accountName} onRetry={() => reload()} />
       {!loading && rawRows.length === 0 && errors.length === 0 ? (
         <EmptyState
           icon={Package}

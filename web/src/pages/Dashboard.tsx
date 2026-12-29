@@ -3,9 +3,8 @@ import { AlertTriangle, ArrowRight, Bell, CheckCircle2, HardDrive, LayoutDashboa
 import type { LucideIcon } from 'lucide-react'
 import { api } from '../api'
 import { useApp } from '../app/store'
-import { fmtAgo } from '../lib/format'
 import { byCurrency, isCharged, isCredit, moneyText } from '../lib/money'
-import { asArray, useAsync, useInterval, useNow } from '../lib/hooks'
+import { asArray, useAsync, useInterval } from '../lib/hooks'
 import { href, navigate } from '../lib/router'
 import { Badge, Bar, EmptyState, PageHeader, Section } from '../ui/bits'
 
@@ -53,11 +52,10 @@ function Tile({
 
 export function Dashboard() {
   const app = useApp()
-  const now = useNow(15000)
   const { fleet, fleetLoading } = app
 
   useEffect(() => {
-    if (!fleet && !fleetLoading && app.accounts.length) app.reloadFleet(true)
+    if (!fleetLoading && app.accounts.length) app.reloadFleet(true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [app.accounts.length])
 
@@ -82,7 +80,7 @@ export function Dashboard() {
       const name = a.tenancy_name || a.name
       const to = `/identity/accounts/${encodeURIComponent(a.id)}`
       if (h.status !== 'ALIVE' && !known.some((t) => t.id === `key:${a.id}`))
-        out.push({ key: `h${a.id}`, tone: h.status === 'RATE_LIMITED' ? 'warn' : 'bad', icon: ShieldAlert, title: `${name} ${{ RATE_LIMITED: '被限流', AUTH_FAILED: '的 API 密钥已失效', ERROR: '连接失败' }[h.status] ?? h.status}`, sub: h.message, action: h.status === 'AUTH_FAILED' ? '更换密钥' : '查看', run: () => navigate(h.status === 'AUTH_FAILED' ? `${to}?edit=key` : to) })
+        out.push({ key: `h${a.id}`, tone: h.status === 'RATE_LIMITED' ? 'warn' : 'bad', icon: ShieldAlert, title: `${name} ${{ RATE_LIMITED: '被限流', AUTH_FAILED: '连不上：Oracle 拒绝了密钥', ERROR: '连接失败' }[h.status] ?? h.status}`, sub: h.message, action: h.status === 'AUTH_FAILED' ? '更换密钥' : '查看', run: () => navigate(h.status === 'AUTH_FAILED' ? `${to}?edit=key` : to) })
       if (a.account_type === 'TRIAL' && a.trial_days_left != null && a.trial_days_left <= 5)
         out.push({
           key: `t${a.id}`,
@@ -192,15 +190,15 @@ export function Dashboard() {
         title="概览"
         description={
           fleetLoading && !fleet
-            ? '正在并发巡检全部账号…'
+            ? '正在读取全部账号…'
             : app.fleetAt
-              ? `全部 ${app.accounts.length} 个账号 · 巡检于 ${fmtAgo(new Date(app.fleetAt).toISOString(), now)}`
+              ? `全部 ${app.accounts.length} 个账号`
               : undefined
         }
         actions={
           <>
             <button className="btn" onClick={() => app.reloadFleet()} disabled={fleetLoading}>
-              <RefreshCw className={fleetLoading ? 'animate-spin' : ''} /> {fleetLoading ? '巡检中…' : '巡检全部'}
+              <RefreshCw className={fleetLoading ? 'animate-spin' : ''} /> {fleetLoading ? '刷新中…' : '刷新'}
             </button>
             <button className="btn btn-primary" onClick={() => navigate('/compute/grabber?create=1')}>
               <Rocket /> 创建抢机任务
@@ -321,7 +319,7 @@ export function Dashboard() {
       {bad > 0 && fleet && (
         <p className="mt-4 flex items-center gap-1.5 text-[12px] text-ink-3">
           <AlertTriangle className="h-3.5 w-3.5 text-warn" />
-          异常账号的额度和实例数据可能缺失，处理后重新巡检即可更新。
+          异常账号的额度和实例数据可能缺失，处理后点「刷新」即可更新。
         </p>
       )}
     </>

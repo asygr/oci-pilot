@@ -205,8 +205,6 @@ export function SystemPage() {
   const app = useApp()
   const toast = useToast()
   const [s, setS] = useState<SystemSettings | null>(null)
-  const [interval, setIntervalMin] = useState(0)
-  const [watch, setWatch] = useState({ alert_unexpected_stop: true, auto_restart: false, alert_agent_offline: true, auto_onboard: true })
   const [pw, setPw] = useState('')
   const [pw2, setPw2] = useState('')
   const [busy, setBusy] = useState(false)
@@ -216,8 +214,6 @@ export function SystemPage() {
       .getSystemSettings()
       .then((r) => {
         setS(r)
-        setIntervalMin(r.monitor_interval_min)
-        setWatch(r.watch)
       })
       .catch((e) => toast(errMsg(e), { isErr: true }))
   }, [toast])
@@ -245,59 +241,20 @@ export function SystemPage() {
     <>
       <PageHeader icon={Settings} title="系统设置" />
       <div className="max-w-2xl space-y-4">
-        <Section title="定时巡检">
-          <Field label="巡检频率" hint="后台定时探测全部账号；发现账号失效或实例异常时通过「通知」推送">
-            <Select className="select" value={interval} onChange={(e) => setIntervalMin(Number(e.target.value))}>
-              <option value={0}>关闭</option>
-              <option value={5}>每 5 分钟</option>
-              <option value={10}>每 10 分钟</option>
-              <option value={15}>每 15 分钟</option>
-              <option value={30}>每 30 分钟</option>
-              <option value={60}>每 60 分钟</option>
-              <option value={180}>每 3 小时</option>
-            </Select>
-          </Field>
-          <div className="mt-4 space-y-2.5">
-            <label className="flex items-start gap-2.5">
-              <input type="checkbox" className="mt-0.5" checked={watch.alert_unexpected_stop} onChange={(e) => setWatch({ ...watch, alert_unexpected_stop: e.target.checked })} />
-              <span>
-                <span className="font-medium">实例意外停机告警</span>
-                <span className="block text-[12px] text-ink-3">实例停机、而且不是从面板操作的，就推送告警（例如被云厂商回收或宿主机故障），恢复后再通知一次。</span>
-              </span>
-            </label>
-            <label className="flex items-start gap-2.5">
-              <input type="checkbox" className="mt-0.5" checked={watch.auto_restart} onChange={(e) => setWatch({ ...watch, auto_restart: e.target.checked })} />
-              <span>
-                <span className="font-medium">自动拉起</span>
-                <span className="block text-[12px] text-ink-3">发现上述情况时自动开机，连续几次开不起来就停手并通知你。</span>
-              </span>
-            </label>
-            <label className="flex items-start gap-2.5">
-              <input type="checkbox" className="mt-0.5" checked={watch.alert_agent_offline} onChange={(e) => setWatch({ ...watch, alert_agent_offline: e.target.checked })} />
-              <span>
-                <span className="font-medium">Agent 离线告警</span>
-                <span className="block text-[12px] text-ink-3">装了 Agent 的机器失去联系时推送告警，恢复后再通知一次。</span>
-              </span>
-            </label>
-          </div>
-          <div className="mt-2.5">
-            <label className="flex items-start gap-2.5">
-              <input type="checkbox" className="mt-0.5" checked={watch.auto_onboard} onChange={(e) => setWatch({ ...watch, auto_onboard: e.target.checked })} />
-              <span>
-                <span className="font-medium">自动接入机器</span>
-                <span className="block text-[12px] text-ink-3">
-                  在 Oracle 控制台开的、或导入账号前就有的机器，只要密钥库里有它创建时用的私钥，就自动登录、绑定并装上 Agent，每台只试一次。
-                  {s && !s.public_url && '（需要先用公网地址打开一次面板）'}
-                </span>
-              </span>
-            </label>
-          </div>
-          {interval === 0 && (watch.alert_unexpected_stop || watch.auto_restart) && <p className="mt-3 text-[12px] text-warn">巡检关闭时以上几项不会生效。</p>}
-          <div className="mt-4 flex justify-end">
-            <button className="btn btn-primary" onClick={() => save({ monitor_interval_min: interval, watch }, '巡检设置已保存')} disabled={busy}>
-              保存
-            </button>
-          </div>
+        <Section title="告警">
+          <label className="flex items-start gap-2.5">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={s?.watch.alert_agent_offline ?? true}
+              disabled={busy || !s}
+              onChange={(e) => save({ watch: { alert_agent_offline: e.target.checked } }, '已保存')}
+            />
+            <span>
+              <span className="font-medium">Agent 离线告警</span>
+              <span className="block text-[12px] text-ink-3">装了 Agent 的机器失去联系时提醒你，恢复后再通知一次。由 Agent 主动上报，不访问 Oracle 接口。</span>
+            </span>
+          </label>
         </Section>
 
         <Section title={<span className="flex items-center gap-2">面板密码 {hasPw ? <Badge tone="good">已开启</Badge> : <Badge tone="warn">未设置</Badge>}</span>}>

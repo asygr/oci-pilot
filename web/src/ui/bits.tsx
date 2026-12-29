@@ -1,8 +1,9 @@
 import { ReactNode, useState } from 'react'
 import { AlertTriangle, Check, Copy, Search, X } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
-import { copyText } from '../lib/hooks'
-import { STATE_LABEL, stateTone, Tone, TRANSITIONAL } from '../lib/format'
+import { useOldest } from '../lib/dataAge'
+import { copyText, useNow } from '../lib/hooks'
+import { fmtAgo, STATE_LABEL, stateTone, Tone, TRANSITIONAL } from '../lib/format'
 import { useToast } from './toast'
 
 const TONE_CLASS: Record<Tone, string> = {
@@ -55,8 +56,23 @@ export function PageHeader({
           {description && <p className="mt-1.5 max-w-[80ch] text-[13.5px] leading-relaxed text-ink-2">{description}</p>}
         </div>
       </div>
-      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+      <div className="flex flex-wrap items-center gap-2">
+        <DataAge />
+        {actions}
+      </div>
     </div>
+  )
+}
+
+/** How old the Oracle data on this page is; nothing when there is none. */
+export function DataAge() {
+  const at = useOldest()
+  const now = useNow(15000)
+  if (!at) return null
+  return (
+    <span className="text-[12px] text-ink-3" title={`${new Date(at).toLocaleString()} 从 Oracle 获取，保存在面板本地。点「刷新」才会重新获取。`}>
+      数据获取于 {fmtAgo(new Date(at).toISOString(), now)}
+    </span>
   )
 }
 

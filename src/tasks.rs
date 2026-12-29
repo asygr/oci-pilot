@@ -306,7 +306,7 @@ impl TaskManager {
                             })
                             .await;
                             me.persist().await;
-                            crate::automation::kick_ddns();
+                            crate::automation::kick_ddns(&acc.id);
                             Msg::bad(format!("刷 IP 失败：{}", p.instance_name), format!("连续 5 次出错，任务已停止。最后的错误：{}", msg)).link(task_link(&id2)).send().await;
                             return;
                         }

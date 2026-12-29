@@ -3,10 +3,10 @@ import { ArrowLeft, ChevronDown, Download, Globe, Play, Power, RefreshCw, Rotate
 import { api, FleetInstance } from '../../api'
 import { useCrumb } from '../../app/Shell'
 import { useApp } from '../../app/store'
-import { fmtTime, shortAd, TRANSITIONAL } from '../../lib/format'
-import { useAsync, useInterval } from '../../lib/hooks'
+import { fmtTime, shortAd } from '../../lib/format'
+import { useAsync } from '../../lib/hooks'
 import { href } from '../../lib/router'
-import { Copyable, CopyButton, EmptyState, ErrorBanner, KV, Section, StateBadge, Tabs } from '../../ui/bits'
+import { Copyable, CopyButton, DataAge, EmptyState, ErrorBanner, KV, Section, StateBadge, Tabs } from '../../ui/bits'
 import { Menu } from '../../ui/Menu'
 import { findKey, useKeyExport, useSshKeys } from '../../ui/SshKeySelect'
 import { LoginCard, useAccess } from './access'
@@ -33,8 +33,6 @@ export function InstanceDetail({ accountId, instanceId }: { accountId: string; i
   const exportKey = useKeyExport()
   const sshKey = findKey(sshKeys.data ?? [], inst?.ssh_authorized_keys)
   useCrumb(inst?.display_name ?? null)
-  const transitional = inst ? TRANSITIONAL.has(inst.lifecycle_state) : false
-  useInterval(() => reload(true), transitional ? 4000 : null)
 
   const actions = useInstanceActions(reload)
 
@@ -115,6 +113,7 @@ export function InstanceDetail({ accountId, instanceId }: { accountId: string; i
               </button>
             )}
           />
+          <DataAge />
           <button className="btn btn-ghost btn-icon" title="刷新" onClick={() => reload()}>
             <RefreshCw className={loading ? 'animate-spin' : ''} />
           </button>

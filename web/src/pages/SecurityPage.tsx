@@ -239,7 +239,7 @@ export function SecurityPage() {
         </Section>
 
         <Section title="加密备份导出">
-          <p className="mb-3 text-[13px] text-ink-2">导出全部账号（含私钥）、代理、通知渠道与巡检规则，用你设置的备份密码加密（PBKDF2 + AES-256-GCM），可在另一台机器导入。</p>
+          <p className="mb-3 text-[13px] text-ink-2">导出全部账号（含私钥）、代理与通知渠道，用你设置的备份密码加密（PBKDF2 + AES-256-GCM），可在另一台机器导入。</p>
           <Field label="备份密码" hint="至少 8 位。忘记密码将无法恢复备份。">
             <input type="password" className="input" value={exportPw} onChange={(e) => setExportPw(e.target.value)} autoComplete="new-password" />
           </Field>
@@ -290,7 +290,7 @@ export function SecurityPage() {
             <Field label="导入方式">
               <Select className="select" value={importMode} onChange={(e) => setImportMode(e.target.value as 'merge' | 'replace')}>
                 <option value="merge">合并：只添加新账号</option>
-                <option value="replace">覆盖：替换账号、通知与巡检设置</option>
+                <option value="replace">覆盖：替换账号与通知设置</option>
               </Select>
             </Field>
           </div>

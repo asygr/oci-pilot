@@ -2,7 +2,7 @@
 //! VNIC / secondary IP / IPv6 / NSG, rescue, DDNS, workflows, snapshot policies.
 use crate::api::{ApiError, ApiResult, AppState, RegionQ, client_in, find_account, save};
 use crate::automation;
-use crate::config::{DdnsRecord, DnsProvider, EgressGuard, SnapshotPolicy, Workflow};
+use crate::config::{DdnsRecord, DnsProvider, SnapshotPolicy, Workflow};
 use crate::oci::{OciClient, blockstore, monitoring, objectstore, vnic};
 use crate::tasks::{RescueParams, TaskView};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -70,7 +70,6 @@ pub fn routes() -> Router<AppState> {
         .route("/automation/snapshots", get(list_snapshot_policies).post(create_snapshot_policy))
         .route("/automation/snapshots/{pid}", put(update_snapshot_policy).delete(delete_snapshot_policy))
         .route("/automation/snapshots/{pid}/run", post(run_snapshot_policy))
-        .route("/automation/egress-guard", get(get_egress_guard).put(put_egress_guard))
         .route("/automation/dns-providers", get(list_dns_providers).post(create_dns_provider))
         .route("/automation/dns-providers/{pid}", put(update_dns_provider).delete(delete_dns_provider))
         .route("/automation/dns-providers/{pid}/verify", post(verify_dns_provider))
@@ -322,18 +321,6 @@ async fn fleet_egress(State(st): State<AppState>) -> ApiResult<Vec<FleetEgress>>
     }
     out.sort_by(|a, b| b.total_bytes.partial_cmp(&a.total_bytes).unwrap_or(std::cmp::Ordering::Equal));
     Ok(Json(out))
-}
-
-async fn get_egress_guard(State(st): State<AppState>) -> ApiResult<EgressGuard> {
-    Ok(Json(st.config.read().await.automation.egress.clone()))
-}
-
-async fn put_egress_guard(State(st): State<AppState>, Json(g): Json<EgressGuard>) -> ApiResult<EgressGuard> {
-    ensure!(g.account_threshold_gb > 0.0, "账号阈值必须大于 0");
-    let mut cfg = st.config.write().await;
-    cfg.automation.egress = g.clone();
-    save(&st, &cfg).await?;
-    Ok(Json(g))
 }
 
 // ============================================================ object storage
@@ -848,7 +835,7 @@ async fn create_ddns(State(st): State<AppState>, Json(mut r): Json<DdnsRecord>) 
         cfg.automation.ddns_records.push(r.clone());
         save(&st, &cfg).await?;
     }
-    let _ = automation::sync_ddns(&st, Some(&r.id), true).await;
+    let _ = automation::sync_ddns(&st, automation::Which::Record(&r.id)).await;
     let out = st.config.read().await.automation.ddns_records.iter().find(|x| x.id == r.id).cloned().unwrap_or(r);
     Ok(Json(out))
 }
@@ -874,7 +861,7 @@ async fn update_ddns(State(st): State<AppState>, Path(rid): Path<String>, Json(r
     let out = x.clone();
     save(&st, &cfg).await?;
     drop(cfg);
-    automation::kick_ddns();
+    automation::kick_ddns(&out.account_id);
     Ok(Json(out))
 }
 
@@ -886,7 +873,7 @@ async fn delete_ddns(State(st): State<AppState>, Path(rid): Path<String>) -> Api
 }
 
 async fn sync_ddns_one(State(st): State<AppState>, Path(rid): Path<String>) -> ApiResult<DdnsRecord> {
-    automation::sync_ddns(&st, Some(&rid), true).await?;
+    automation::sync_ddns(&st, automation::Which::Record(&rid)).await?;
     let r = st
         .config
         .read()

@@ -295,23 +295,14 @@ pub struct AiToken {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchConfig {
-    /// Alert when an instance leaves RUNNING without a panel action
-    #[serde(default = "yes")]
-    pub alert_unexpected_stop: bool,
-    /// Try to START such instances automatically
-    #[serde(default)]
-    pub auto_restart: bool,
     /// Alert when an agent stops reporting while its machine should be up
     #[serde(default = "yes")]
     pub alert_agent_offline: bool,
-    /// Connect machines made outside the panel by itself: bind the login, install the agent.
-    #[serde(default = "yes")]
-    pub auto_onboard: bool,
 }
 
 impl Default for WatchConfig {
     fn default() -> Self {
-        Self { alert_unexpected_stop: true, auto_restart: false, alert_agent_offline: true, auto_onboard: true }
+        Self { alert_agent_offline: true }
     }
 }
 
@@ -346,8 +337,6 @@ pub struct AppConfig {
     pub default_ssh_key_id: Option<String>,
     #[serde(default)]
     pub notify: NotifyConfig,
-    #[serde(default)]
-    pub monitor_interval_min: u64,
     /// UI edition: "full" or "lite" (fewer menus for individual users). None = OCI_PILOT_EDITION or full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edition: Option<String>,
@@ -371,26 +360,9 @@ pub struct AppConfig {
     /// The address machines reach the panel at, learned from the browser.
     #[serde(default)]
     pub public_url: Option<String>,
-    /// Which round of defaults this file has been given (see `apply_defaults`).
+    /// Always 1: 0.6.3 and 0.6.4 switch their patrol on in a file without it (after going back to them).
     #[serde(default)]
     pub defaults_round: u32,
-}
-
-impl AppConfig {
-    /// Once per file: panels set up before watching was on by default get it too. Switching it off
-    /// afterwards sticks. True = something to save.
-    pub fn apply_defaults(&mut self) -> bool {
-        if self.defaults_round >= 1 {
-            return false;
-        }
-        self.defaults_round = 1;
-        if self.monitor_interval_min == 0 {
-            // With the patrol off none of the watch settings had any effect.
-            self.monitor_interval_min = 10;
-            self.watch = WatchConfig::default();
-        }
-        true
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,32 +413,6 @@ pub struct SnapshotPolicy {
     pub last_run_at: Option<String>,
     #[serde(default)]
     pub last_result: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EgressGuard {
-    #[serde(default)]
-    pub enabled: bool,
-    /// Per-account monthly outbound threshold (GB). Always Free includes 10 TB.
-    #[serde(default = "d_egress")]
-    pub account_threshold_gb: f64,
-    /// Per-instance monthly threshold (GB), 0 = off
-    #[serde(default)]
-    pub instance_threshold_gb: f64,
-    /// Stop the offending instance(s) instead of only alerting
-    #[serde(default)]
-    pub stop_instances: bool,
-    /// Start what the guard stopped again once the new month begins
-    #[serde(default = "yes")]
-    pub restore_next_month: bool,
-}
-fn d_egress() -> f64 {
-    9000.0
-}
-impl Default for EgressGuard {
-    fn default() -> Self {
-        Self { enabled: false, account_threshold_gb: d_egress(), instance_threshold_gb: 0.0, stop_instances: false, restore_next_month: true }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -594,8 +540,6 @@ pub struct Workflow {
 pub struct AutomationConfig {
     #[serde(default)]
     pub snapshots: Vec<SnapshotPolicy>,
-    #[serde(default)]
-    pub egress: EgressGuard,
     #[serde(default)]
     pub dns_providers: Vec<DnsProvider>,
     #[serde(default)]
@@ -766,17 +710,4 @@ pub fn parse_oci_ini(
         agent_proxy_off: false,
         exit_via: None,
     })
-}
-
-#[cfg(test)]
-mod default_tests {
-    use super::*;
-
-    #[test]
-    fn watching_is_switched_on_once() {
-        let mut c = AppConfig::default();
-        assert!(c.apply_defaults() && c.monitor_interval_min == 10 && c.watch.auto_onboard);
-        c.monitor_interval_min = 0;
-        assert!(!c.apply_defaults() && c.monitor_interval_min == 0, "switched off by the user: stays off");
-    }
 }

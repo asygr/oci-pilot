@@ -144,7 +144,7 @@ export function BackupsPage({ route }: { route: Route }) {
         ]}
       />
       <LoadProgress done={b.progress.done} total={b.progress.total} loading={b.loading} />
-      <ErrorsBanner errors={b.errors} label={app.accountName} onRetry={b.reload} />
+      <ErrorsBanner errors={b.errors} label={app.accountName} onRetry={() => b.reload()} />
       {over.length > 0 && (
         <div className="mb-4 rounded-lg border border-warn/30 bg-warn-soft px-4 py-2.5 text-[13px] text-warn">
           {over.map(([id, n]) => `${app.accountName(id)} 有 ${n} 份备份（免费 ${freeBackups(id)} 份）`).join('、')}，付费账号超出的部分会计费。

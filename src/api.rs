@@ -238,32 +238,6 @@ pub(crate) async fn save(state: &AppState, cfg: &AppConfig) -> anyhow::Result<()
 // ============================================================
 
 async fn list_accounts(State(state): State<AppState>) -> ApiResult<Vec<AccountSummary>> {
-    // Backfill identity / regions / type for accounts imported by older versions.
-    let missing: Vec<AccountConfig> = {
-        let cfg = state.config.read().await;
-        cfg.accounts
-            .iter()
-            .filter(|a| a.tenancy_name.is_none() || a.user_email.is_none() || a.subscribed_regions.is_empty() || a.created_at.is_none())
-            .cloned()
-            .collect()
-    };
-    if !missing.is_empty() {
-        let mut set = JoinSet::new();
-        for acc in missing {
-            set.spawn(async move { (acc.id.clone(), enrich(&acc).await) });
-        }
-        let mut updates = Vec::new();
-        while let Some(Ok(u)) = set.join_next().await {
-            updates.push(u);
-        }
-        let mut cfg = state.config.write().await;
-        for (id, e) in updates {
-            if let (Some(acc), Some(e)) = (cfg.accounts.iter_mut().find(|a| a.id == id), e) {
-                apply_enrich(acc, e);
-            }
-        }
-        let _ = save(&state, &cfg).await;
-    }
     let (mut out, nodes): (Vec<AccountSummary>, HashMap<String, String>) = {
         let cfg = state.config.read().await;
         (cfg.accounts.iter().map(AccountConfig::redacted).collect(), cfg.agents.iter().map(|a| (a.id.clone(), a.name.clone())).collect())
@@ -311,6 +285,9 @@ pub async fn refresh_plans(state: &AppState) {
     };
     let due: Vec<AccountConfig> = state.config.read().await.accounts.iter().filter(|a| !fresh(a)).cloned().collect();
     for acc in due {
+        if patrol::given_up(&acc.id) {
+            continue;
+        }
         let Ok(client) = OciClient::new(acc.clone()) else { continue };
         let plan = governance::account_plan(&client).await;
         if plan.kind != "UNKNOWN" {
@@ -372,8 +349,8 @@ fn rekey(slot: &mut AccountConfig, new: &AccountConfig) {
 
 /// After an account got a working key again: what stopped because of the old one goes on.
 async fn after_rekey(state: &AppState, acc: &AccountConfig) -> usize {
-    patrol::update(|m| m.accounts.remove(&acc.id));
-    state.cache.invalidate_dynamic().await;
+    patrol::update(|m| m.refused.remove(&acc.id));
+    state.cache.drop_account(&acc.id).await;
     state.grabber.revive_rejected(acc).await
 }
 
@@ -583,12 +560,11 @@ async fn delete_account(State(state): State<AppState>, Path(id): Path<String>) -
     save(&state, &cfg).await?;
     drop(cfg);
     patrol::update(|m| {
-        m.accounts.remove(&id);
+        m.refused.remove(&id);
         m.machines.retain(|_, r| r.account_id != id);
-        m.guard_stops.retain(|g| g.account_id != id);
     });
     state.health_history.remove(&id).await;
-    state.cache.invalidate_dynamic().await;
+    state.cache.drop_account(&id).await;
     Ok(Json(json!({ "deleted": id })))
 }
 
@@ -777,7 +753,7 @@ async fn account_audit_events(State(state): State<AppState>, Path(id): Path<Stri
 // Compute
 // ============================================================
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
 pub(crate) struct PartialErr {
     pub account_id: String,
     pub account_name: String,
@@ -843,7 +819,7 @@ pub(crate) async fn instances_for(acc: &AccountConfig, region: &Option<String>) 
 async fn list_instances(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<compute::InstanceInfo>> {
     let acc = find_account(&state, &id).await?;
     let list = instances_for(&acc, &q.region).await?;
-    patrol::observe(&id, list.iter());
+    patrol::observe(&id, &list, false);
     Ok(Json(list))
 }
 
@@ -1380,15 +1356,11 @@ fn effective_edition(cfg: &AppConfig) -> &'static str {
 
 fn system_settings_json(cfg: &AppConfig) -> Value {
     json!({
-        "monitor_interval_min": cfg.monitor_interval_min,
         "edition": effective_edition(cfg),
         "has_panel_password": !cfg.panel_password.trim().is_empty() || env_password().is_some(),
         "password_from_env": env_password().is_some(),
         "watch": {
-            "alert_unexpected_stop": cfg.watch.alert_unexpected_stop,
-            "auto_restart": cfg.watch.auto_restart,
             "alert_agent_offline": cfg.watch.alert_agent_offline,
-            "auto_onboard": cfg.watch.auto_onboard,
         },
         "public_url": cfg.public_url,
     })
@@ -1400,15 +1372,11 @@ async fn get_system_settings(State(state): State<AppState>) -> ApiResult<Value> 
 
 #[derive(Deserialize)]
 struct WatchReq {
-    alert_unexpected_stop: bool,
-    auto_restart: bool,
-    alert_agent_offline: Option<bool>,
-    auto_onboard: Option<bool>,
+    alert_agent_offline: bool,
 }
 
 #[derive(Deserialize)]
 struct UpdateSystemSettingsReq {
-    monitor_interval_min: Option<u64>,
     panel_password: Option<String>,
     watch: Option<WatchReq>,
     edition: Option<String>,
@@ -1418,18 +1386,12 @@ struct UpdateSystemSettingsReq {
 
 async fn update_system_settings(State(state): State<AppState>, Json(req): Json<UpdateSystemSettingsReq>) -> ApiResult<Value> {
     let mut cfg = state.config.write().await;
-    if let Some(m) = req.monitor_interval_min {
-        cfg.monitor_interval_min = m;
-    }
     if let Some(e) = req.edition {
         ensure!(e == "lite" || e == "full", "界面模式只能是 lite 或 full");
         cfg.edition = Some(e);
     }
     if let Some(w) = req.watch {
-        cfg.watch.alert_unexpected_stop = w.alert_unexpected_stop;
-        cfg.watch.auto_restart = w.auto_restart;
-        cfg.watch.alert_agent_offline = w.alert_agent_offline.unwrap_or(cfg.watch.alert_agent_offline);
-        cfg.watch.auto_onboard = w.auto_onboard.unwrap_or(cfg.watch.auto_onboard);
+        cfg.watch.alert_agent_offline = w.alert_agent_offline;
     }
     if let Some(u) = req.public_url {
         cfg.public_url = Some(crate::agent::public_server_url(Some(&u))?);
@@ -1598,8 +1560,7 @@ struct ImportReq {
 
 async fn backup_import(State(state): State<AppState>, Json(req): Json<ImportReq>) -> ApiResult<Value> {
     let plain = crypto::backup_open(&req.password, &req.backup)?;
-    let mut incoming: AppConfig = serde_json::from_str(&plain)?;
-    incoming.apply_defaults(); // a backup from before these defaults
+    let incoming: AppConfig = serde_json::from_str(&plain)?;
     let mut cfg = state.config.write().await;
     let replace = req.mode.as_deref() == Some("replace");
     let keys_before = cfg.ssh_keys.len();
@@ -1626,7 +1587,6 @@ async fn backup_import(State(state): State<AppState>, Json(req): Json<ImportReq>
         cfg.accounts = incoming.accounts;
         cfg.notify = incoming.notify;
         cfg.watch = incoming.watch;
-        cfg.monitor_interval_min = incoming.monitor_interval_min;
         cfg.agents = incoming.agents;
         cfg.automation = incoming.automation;
     } else {
@@ -1677,7 +1637,7 @@ async fn backup_import(State(state): State<AppState>, Json(req): Json<ImportReq>
             let _ = state.grabber.stop_job(&j.id).await;
         }
     }
-    state.cache.invalidate_dynamic().await;
+    state.cache.clear().await;
     Ok(Json(json!({ "added": added, "skipped": skipped, "ssh_keys_added": ssh_keys_added, "mode": if replace { "replace" } else { "merge" } })))
 }
 
@@ -1711,7 +1671,16 @@ struct FleetOverviewResp {
     accounts: Vec<FleetAccountItem>,
 }
 
-async fn fleet_overview(State(state): State<AppState>) -> ApiResult<FleetOverviewResp> {
+/// One account's part of the overview, kept until refresh or a change in that account.
+type Checked = (identity::HealthReport, Option<identity::FreeTierAudit>);
+
+#[derive(Deserialize)]
+struct FreshQ {
+    /// "1": the user asked for new figures
+    refresh: Option<String>,
+}
+
+async fn fleet_overview(State(state): State<AppState>, Query(q): Query<FreshQ>) -> Result<Response, ApiError> {
     let accounts = state.config.read().await.accounts.clone();
     let active_grab_jobs = state.grabber.list_jobs().await.into_iter().filter(|j| j.status == "RUNNING").count();
     let active_tasks = state.tasks.list().await.into_iter().filter(|t| t.status == "RUNNING").count();
@@ -1721,29 +1690,36 @@ async fn fleet_overview(State(state): State<AppState>) -> ApiResult<FleetOvervie
     // server's IP don't all call the cloud API in the same second.
     let gate = Arc::new(tokio::sync::Semaphore::new(3));
     for (idx, acc) in accounts.into_iter().enumerate() {
-        let gate = gate.clone();
+        let (gate, cache, fresh) = (gate.clone(), state.cache.clone(), q.refresh.is_some());
         set.spawn(async move {
+            let summary = acc.redacted();
+            let key = format!("/accounts/{}/~overview", acc.id);
+            if !fresh && let Some(((health, audit), at)) = cache.get_part::<Checked>(&key).await {
+                return (idx, at, FleetAccountItem { account: summary, health, audit });
+            }
             let _permit = gate.acquire_owned().await;
             if idx > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(rand::random_range(150..600))).await;
             }
-            let summary = acc.redacted();
-            match OciClient::new(acc.clone()) {
+            let (health, audit) = match OciClient::new(acc.clone()) {
                 Ok(client) => {
                     let health = identity::health_check(&client).await;
                     let audit = if health.status == "ALIVE" { identity::free_tier_audit(&client).await.ok() } else { None };
-                    (idx, FleetAccountItem { account: summary, health, audit })
+                    (health, audit)
                 }
-                Err(e) => (idx, FleetAccountItem { account: summary, health: key_error_report(&acc, e), audit: None }),
-            }
+                Err(e) => (key_error_report(&acc, e), None),
+            };
+            cache.put_part(key, &(&health, &audit)).await;
+            (idx, now_sec(), FleetAccountItem { account: summary, health, audit })
         });
     }
     let mut indexed = Vec::new();
     while let Some(Ok(item)) = set.join_next().await {
         indexed.push(item);
     }
-    indexed.sort_by_key(|(idx, _)| *idx);
-    let items: Vec<FleetAccountItem> = indexed.into_iter().map(|(_, item)| item).collect();
+    indexed.sort_by_key(|(idx, ..)| *idx);
+    let at = indexed.iter().map(|x| x.1).min().unwrap_or_else(now_sec);
+    let items: Vec<FleetAccountItem> = indexed.into_iter().map(|x| x.2).collect();
 
     let mut s = FleetSummary {
         total_accounts: items.len(),
@@ -1768,7 +1744,11 @@ async fn fleet_overview(State(state): State<AppState>) -> ApiResult<FleetOvervie
             s.orphaned_volumes += a.orphaned_volumes_count;
         }
     }
-    Ok(Json(FleetOverviewResp { summary: s, accounts: items }))
+    // Account types are looked up along with the rest, at most once a day.
+    if q.refresh.is_some() {
+        tokio::spawn(async move { refresh_plans(&state).await });
+    }
+    Ok(([(crate::cache::FETCHED_AT, at.to_string())], Json(FleetOverviewResp { summary: s, accounts: items })).into_response())
 }
 
 #[derive(serde::Serialize)]
@@ -1784,15 +1764,45 @@ struct FleetInstance {
 #[derive(Deserialize)]
 struct FleetInstancesQ {
     with_errors: Option<bool>,
+    refresh: Option<String>,
 }
 
-async fn fleet_instances(State(state): State<AppState>, Query(q): Query<FleetInstancesQ>) -> ApiResult<Value> {
+fn now_sec() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
+}
+
+/// Every machine of an account, as kept or (nothing kept, or `fresh`) from Oracle, and since when.
+/// A complete list is the same thing as the account's own instances page, and shares its place.
+async fn machines_of(cache: &crate::cache::ApiCache, acc: &AccountConfig, fresh: bool) -> (Vec<compute::InstanceInfo>, Vec<PartialErr>, u64) {
+    let whole = format!("/accounts/{}/instances", acc.id);
+    let partial = format!("/accounts/{}/~instances", acc.id);
+    if !fresh {
+        if let Some((list, at)) = cache.get_part(&whole).await {
+            return (list, vec![], at);
+        }
+        if let Some(((list, errs), at)) = cache.get_part(&partial).await {
+            return (list, errs, at);
+        }
+    }
+    let (list, errs) = instances_for_report(acc, &None).await;
+    patrol::observe(&acc.id, &list, errs.is_empty());
+    if errs.is_empty() {
+        cache.remove(&partial).await;
+        cache.put_part(whole, &list).await;
+    } else {
+        cache.remove(&whole).await;
+        cache.put_part(partial, &(&list, &errs)).await;
+    }
+    (list, errs, now_sec())
+}
+
+async fn fleet_instances(State(state): State<AppState>, Query(q): Query<FleetInstancesQ>) -> Result<Response, ApiError> {
     let accounts = state.config.read().await.accounts.clone();
     let mut set = JoinSet::new();
     for acc in accounts {
+        let (cache, fresh) = (state.cache.clone(), q.refresh.is_some());
         set.spawn(async move {
-            let (insts, errs) = instances_for_report(&acc, &None).await;
-            patrol::observe(&acc.id, insts.iter());
+            let (insts, errs, at) = machines_of(&cache, &acc, fresh).await;
             let mapped = insts
                 .into_iter()
                 .map(|instance| FleetInstance {
@@ -1803,23 +1813,26 @@ async fn fleet_instances(State(state): State<AppState>, Query(q): Query<FleetIns
                     instance,
                 })
                 .collect::<Vec<_>>();
-            (mapped, errs)
+            (mapped, errs, at)
         });
     }
     let mut all = Vec::new();
     let mut errors = Vec::new();
+    let mut oldest = now_sec();
     while let Some(res) = set.join_next().await {
-        if let Ok((mut list, mut errs)) = res {
+        if let Ok((mut list, mut errs, at)) = res {
+            oldest = oldest.min(at);
             all.append(&mut list);
             errors.append(&mut errs);
         }
     }
     all.sort_by(|a, b| a.instance.region.cmp(&b.instance.region).then_with(|| a.instance.display_name.cmp(&b.instance.display_name)));
-    if q.with_errors == Some(true) {
-        Ok(Json(json!({ "items": all, "errors": errors })))
+    let body = if q.with_errors == Some(true) {
+        json!({ "items": all, "errors": errors })
     } else {
-        Ok(Json(serde_json::to_value(all)?))
-    }
+        serde_json::to_value(all)?
+    };
+    Ok(([(crate::cache::FETCHED_AT, oldest.to_string())], Json(body)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -2063,7 +2076,7 @@ pub async fn run_server(host: &str, port: u16) -> anyhow::Result<()> {
     let config_path = crate::config::default_config_path();
     let data_dir = config_path.parent().unwrap_or_else(|| std::path::Path::new("data")).to_path_buf();
     let mut cfg = load_config(&config_path)?;
-    let new_defaults = cfg.apply_defaults();
+    cfg.defaults_round = 1;
     crate::inbox::init(&data_dir);
     patrol::init(&data_dir);
     let state = AppState {
@@ -2102,9 +2115,7 @@ pub async fn run_server(host: &str, port: u16) -> anyhow::Result<()> {
             s2.tasks.resume_all(&s2).await;
         });
     }
-    if new_defaults {
-        save(&state, &*state.config.read().await).await?;
-    }
+    save(&state, &*state.config.read().await).await?;
     apply_pending_reset(&state).await;
     crate::backup::spawn(data_dir.clone());
     crate::selfupdate::spawn_auto(data_dir.clone());
@@ -2301,11 +2312,6 @@ async fn auth_setup(State(state): State<AppState>, ConnectInfo(peer): ConnectInf
         return (StatusCode::CONFLICT, Json(json!({ "error": "面板已经设置过密码，请直接登录" }))).into_response();
     }
     cfg.panel_password = crypto::hash_password(&pw);
-    // A brand-new panel watches from the start.
-    if cfg.accounts.is_empty() && cfg.monitor_interval_min == 0 {
-        cfg.monitor_interval_min = 10;
-        cfg.watch = Default::default();
-    }
     cfg.security.tokens.retain(|t| t.kind != "session");
     let raw = new_session(&mut cfg);
     if let Err(e) = save(&state, &cfg).await {

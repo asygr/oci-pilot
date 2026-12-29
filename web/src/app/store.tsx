@@ -1,5 +1,5 @@
 import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { AccountSummary, api, FleetInstance, FleetOverviewResp, HealthReport } from '../api'
+import { AccountSummary, api, FleetInstance, FleetOverviewResp, freshly, HealthReport } from '../api'
 import { errMsg, usePersistent } from '../lib/hooks'
 import { useToast } from '../ui/toast'
 
@@ -114,12 +114,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const reloadFleet = useCallback(
     async (silent = false) => {
+      // silent = what the panel keeps will do; otherwise the user asked for new figures.
       // Share one in-flight request between callers (dashboard + sidebar + accounts page).
       if (fleetReq.current) return fleetReq.current
       const run = (async () => {
         setFleetLoading(true)
         try {
-          const res = await api.fleetOverview()
+          const res = await (silent ? api.fleetOverview() : freshly(() => api.fleetOverview()))
           setFleet(res)
           setFleetAt(Date.now())
           mergeHealth(res.accounts.map((a) => a.health))

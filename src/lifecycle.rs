@@ -44,16 +44,6 @@ pub async fn fresh(c: &OciClient) -> OciClient {
     }
 }
 
-/// "ocid1.instance.oc1.eu-frankfurt-1.xxxx" -> "eu-frankfurt-1" (the oldest regions use short codes).
-pub fn region_of(ocid: &str) -> Option<String> {
-    match ocid.split('.').nth(3)? {
-        "iad" => Some("us-ashburn-1".into()),
-        "phx" => Some("us-phoenix-1".into()),
-        r if r.matches('-').count() >= 2 => Some(r.into()),
-        _ => None,
-    }
-}
-
 /// Refuse to touch a machine whose disk is being worked on.
 pub async fn ensure_free(st: &AppState, instance_id: &str) -> Result<()> {
     if let Some(t) = st.tasks.machine_task(instance_id).await {
@@ -77,7 +67,7 @@ pub async fn ip_changed(c: &OciClient, instance_id: &str, name: Option<&str>, ol
             r.ip = new.map(String::from);
         }
     });
-    kick_ddns();
+    kick_ddns(&c.account.id);
     let detail = format!("{}：{} → {}", how, old.unwrap_or("无"), new.unwrap_or("无公网 IP"));
     if !chained {
         emit(Event::new("ip_changed", &c.account, &c.region).instance(instance_id, &name).ip(new.map(String::from)).detail(detail.clone()));
@@ -98,20 +88,6 @@ pub async fn name_of(c: &OciClient, instance_id: &str) -> String {
 }
 
 // ------------------------------------------------------------ the machine is gone
-
-/// Instances of an account that something in the config points at.
-pub fn known_instances(cfg: &AppConfig, account_id: &str) -> Vec<String> {
-    let mut out: Vec<String> = cfg.instance_logins.iter().filter(|l| l.account_id == account_id).map(|l| l.instance_id.clone()).collect();
-    out.extend(cfg.agents.iter().filter(|a| a.account_id.as_deref() == Some(account_id)).filter_map(|a| a.instance_id.clone()));
-    out.extend(cfg.automation.ddns_records.iter().filter(|r| r.account_id == account_id && r.enabled).map(|r| r.instance_id.clone()));
-    for w in &cfg.automation.workflows {
-        out.extend(w.actions.iter().filter_map(target_of).filter(|t| t.account_id == account_id).map(|t| t.instance_id.clone()));
-    }
-    out.retain(|i| i.starts_with("ocid1.instance."));
-    out.sort();
-    out.dedup();
-    out
-}
 
 fn target_of(a: &WfAction) -> Option<&crate::config::InstanceRef> {
     match a {
@@ -194,7 +170,6 @@ pub async fn forget_instance(st: &AppState, instance_id: &str, volume_id: Option
     patrol::update(|m| {
         m.machines.remove(instance_id);
         m.manual.remove(instance_id);
-        m.guard_stops.retain(|g| g.instance_id != instance_id);
     });
     notes
 }
@@ -335,7 +310,7 @@ async fn settle(ctx: &TaskCtx, st: &AppState, c: &OciClient, acc: &AccountConfig
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     };
-    patrol::observe(&acc.id, std::iter::once(&inst));
+    patrol::observe(&acc.id, std::slice::from_ref(&inst), false);
     let mut m = Machine::of(&acc.id, &inst);
     ctx.log(format!("机器已运行，公网 IP：{}", if m.ip.is_empty() { "无" } else { &m.ip })).await;
 
@@ -413,7 +388,9 @@ async fn settle(ctx: &TaskCtx, st: &AppState, c: &OciClient, acc: &AccountConfig
 
 fn ready(acc: &AccountConfig, c: &OciClient, m: &Machine, detail: &str) {
     emit(Event::new("machine_ready", acc, &c.region).instance(&m.instance_id, &m.name).ip(Some(m.ip.clone()).filter(|i| !i.is_empty())).detail(detail));
-    kick_ddns();
+    kick_ddns(&acc.id);
+    // What was read while it was starting is out of date.
+    crate::cache::invalidate(&acc.id);
 }
 
 async fn is_windows(c: &OciClient, iid: &str) -> bool {
@@ -751,8 +728,6 @@ mod tests {
     #[test]
     fn a_terminated_machine_leaves_nothing_pointing_at_it() {
         let mut c = cfg();
-        assert_eq!(known_instances(&c, "a").len(), 2);
-        assert!(known_instances(&c, "other").is_empty());
         let (notes, agents) = forget_in(&mut c, I, None, "实例已终止");
         assert_eq!((notes.len(), agents.len()), (4, 1));
         assert_eq!((c.instance_logins.len(), c.agents.len()), (1, 1));
@@ -782,14 +757,6 @@ mod tests {
         assert!(can_switch("Canonical Ubuntu", "Canonical Ubuntu"));
         assert!(!can_switch("Canonical Ubuntu", "Oracle Linux"));
         assert!(!can_switch("Windows", "Windows"));
-    }
-
-    #[test]
-    fn region_comes_from_the_ocid() {
-        assert_eq!(region_of(I).as_deref(), Some("eu-frankfurt-1"));
-        assert_eq!(region_of("ocid1.instance.oc1.iad.xx").as_deref(), Some("us-ashburn-1"));
-        assert_eq!(region_of("ocid1.instance.oc1.zzz.xx"), None);
-        assert_eq!(region_of("junk"), None);
     }
 
     #[test]

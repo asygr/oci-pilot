@@ -1,13 +1,13 @@
-//! Panel-side automation: event bus, workflows, scheduled snapshots, DDNS sync, egress guard.
+//! Panel-side automation: event bus, workflows, scheduled snapshots, DDNS sync.
 use crate::api::AppState;
 use crate::config::{AccountConfig, InstanceRef, WfAction, WfTrigger, Workflow};
 use crate::notify::Msg;
-use crate::oci::{OciClient, blockstore, compute, monitoring, network};
-use crate::patrol::{self, GuardStop};
+use crate::oci::{OciClient, blockstore, compute, network};
+use crate::patrol;
 use crate::{ddns, lifecycle};
 use chrono::{DateTime, Duration, FixedOffset, Timelike, Utc};
 use serde::Serialize;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use tokio::sync::{Notify, mpsc};
 
 // ---------------------------------------------------------------- event bus
@@ -63,8 +63,11 @@ pub fn emit(e: Event) {
     }
 }
 
-/// Ask the DDNS loop to re-check now (e.g. right after an IP change).
-pub fn kick_ddns() {
+static DDNS_ACCOUNTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// An address of this account changed: bring its DNS records up to date.
+pub fn kick_ddns(account_id: &str) {
+    DDNS_ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).push(account_id.into());
     DDNS_KICK.get_or_init(Notify::new).notify_one();
 }
 
@@ -103,28 +106,23 @@ pub fn spawn(state: AppState) {
         }
     });
 
-    // DDNS: every 5 minutes or when kicked
-    let st = state.clone();
+    // DDNS: only after something happened to a machine's address. A few tries, then it waits for the
+    // next change or for the user.
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
         loop {
-            let _ = sync_ddns(&st, None, false).await;
-            let kick = DDNS_KICK.get_or_init(Notify::new);
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {}
-                _ = kick.notified() => { tokio::time::sleep(std::time::Duration::from_secs(15)).await; }
+            DDNS_KICK.get_or_init(Notify::new).notified().await;
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            let ids = std::mem::take(&mut *DDNS_ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()));
+            for wait in [60, 120, 0] {
+                let failed = sync_ddns(&state, Which::Accounts(&ids)).await.map(|r| r.1).unwrap_or_default();
+                if failed.is_empty() {
+                    break;
+                }
+                if wait == 0 {
+                    Msg::bad("动态域名更新失败", format!("{}\n域名可能还指向旧 IP，请到「动态域名」查看原因后手动同步。", failed.join("、"))).link("/automation/ddns").send().await;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
             }
-        }
-    });
-
-    // Egress guard: hourly
-    let st = state;
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(90)).await;
-        loop {
-            restore_guarded(&st).await;
-            run_egress_guard(&st).await;
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     });
 }
@@ -188,6 +186,7 @@ async fn resolve_target(st: &AppState, target: &Option<InstanceRef>, ev: &Event)
             ev.instance_name.clone().unwrap_or_default(),
         ),
     };
+    anyhow::ensure!(!patrol::given_up(&acc_id), "Oracle 拒绝了这个账号的密钥，没有执行");
     let acc = crate::api::find_account(st, &acc_id).await?;
     Ok((OciClient::new(acc)?.with_region(&region), inst, name))
 }
@@ -215,7 +214,7 @@ async fn run_action(st: &AppState, a: &WfAction, ev: &Event) -> anyhow::Result<S
             Ok(format!("{} 换 IP → {}", name, r.new_ip))
         }
         WfAction::DdnsSync => {
-            let n = sync_ddns(st, None, true).await?;
+            let (n, _) = sync_ddns(st, Which::All).await?;
             Ok(format!("DDNS 同步 {} 条", n))
         }
         WfAction::Webhook { url, body } => {
@@ -315,7 +314,7 @@ async fn run_snapshots(st: &AppState) {
         if !(elapsed_ok && hour_ok) {
             continue;
         }
-        let Some(acc) = accounts.iter().find(|a| a.id == p.account_id).cloned() else { continue };
+        let Some(acc) = accounts.iter().find(|a| a.id == p.account_id && !patrol::given_up(&a.id)).cloned() else { continue };
         let res = run_snapshot_policy(&acc, &p).await;
         let gone = matches!(&res, Err(e) if format!("{:#}", e).contains("HTTP 404"));
         let mut cfg = st.config.write().await;
@@ -360,14 +359,32 @@ pub async fn run_snapshot_policy(acc: &AccountConfig, p: &crate::config::Snapsho
 
 // ---------------------------------------------------------------- DDNS
 
-/// Sync DDNS records (all, or only those for one instance). Returns how many were checked.
-pub async fn sync_ddns(st: &AppState, only_record: Option<&str>, force: bool) -> anyhow::Result<usize> {
+/// Which DDNS records to bring up to date.
+#[derive(Clone, Copy)]
+pub enum Which<'a> {
+    /// Asked for by the user or a workflow.
+    All,
+    /// One record, also a paused one.
+    Record(&'a str),
+    /// Those of accounts where an address changed.
+    Accounts(&'a [String]),
+}
+
+/// Sync DDNS records. Returns how many were checked, and the domains that failed.
+pub async fn sync_ddns(st: &AppState, which: Which<'_>) -> anyhow::Result<(usize, Vec<String>)> {
     let (records, providers, accounts) = {
         let c = st.config.read().await;
         (c.automation.ddns_records.clone(), c.automation.dns_providers.clone(), c.accounts.clone())
     };
+    let force = !matches!(which, Which::Accounts(_));
+    let mine = |r: &crate::config::DdnsRecord| match which {
+        Which::All => r.enabled,
+        Which::Record(id) => r.id == id,
+        Which::Accounts(ids) => r.enabled && ids.contains(&r.account_id),
+    };
     let mut n = 0;
-    for r in records.into_iter().filter(|r| (r.enabled || only_record.is_some()) && only_record.map(|id| id == r.id).unwrap_or(true)) {
+    let mut failed = Vec::new();
+    for r in records.into_iter().filter(mine) {
         n += 1;
         let res: anyhow::Result<(String, Option<String>)> = async {
             let p = providers.iter().find(|p| p.id == r.provider_id).ok_or_else(|| anyhow::anyhow!("DNS 服务商已删除"))?;
@@ -385,7 +402,9 @@ pub async fn sync_ddns(st: &AppState, only_record: Option<&str>, force: bool) ->
         if matches!(&res, Ok((m, _)) if m.is_empty()) {
             continue;
         }
-        report_ddns(&r, res.as_ref().err()).await;
+        if res.is_err() {
+            failed.push(r.fqdn.clone());
+        }
         let mut cfg = st.config.write().await;
         if let Some(x) = cfg.automation.ddns_records.iter_mut().find(|x| x.id == r.id) {
             x.last_sync_at = Some(Utc::now().to_rfc3339());
@@ -399,132 +418,7 @@ pub async fn sync_ddns(st: &AppState, only_record: Option<&str>, force: bool) ->
         }
         let _ = crate::api::save(st, &cfg).await;
     }
-    Ok(n)
-}
-
-/// Three failures in a row (about 15 minutes) are a problem; one is usually an IP change in progress.
-async fn report_ddns(r: &crate::config::DdnsRecord, err: Option<&anyhow::Error>) {
-    let n = patrol::update(|m| {
-        let n = m.ddns_fails.entry(r.id.clone()).or_default();
-        let before = *n;
-        *n = if err.is_some() { before + 1 } else { 0 };
-        (before, *n)
-    });
-    match (n, err) {
-        ((_, 3), Some(e)) => {
-            Msg::bad(format!("动态域名 {} 更新失败", r.fqdn), format!("连续 3 次失败：{:#}\n域名可能还指向旧 IP。", e)).link("/automation/ddns").send().await;
-        }
-        ((3.., _), None) => {
-            Msg::good(format!("动态域名 {} 已恢复", r.fqdn), "解析已更新到当前 IP。").link("/automation/ddns").send().await;
-        }
-        _ => {}
-    }
-}
-
-// ---------------------------------------------------------------- egress guard
-
-/// The free allowance starts over each month: switch on again what the guard switched off.
-async fn restore_guarded(st: &AppState) {
-    if !st.config.read().await.automation.egress.restore_next_month {
-        return;
-    }
-    let month = Utc::now().format("%Y-%m").to_string();
-    let due: Vec<GuardStop> = patrol::read(|m| m.guard_stops.iter().filter(|g| g.month != month).cloned().collect());
-    let mut back = Vec::new();
-    for g in due {
-        let Ok(acc) = crate::api::find_account(st, &g.account_id).await else {
-            patrol::update(|m| m.guard_stops.retain(|x| x.instance_id != g.instance_id));
-            continue;
-        };
-        let Ok(c) = OciClient::new(acc.clone()).map(|c| c.with_region(&g.region)) else { continue };
-        let Ok(v) = blockstore::get_instance(&c, &g.instance_id).await else { continue };
-        if v.get("lifecycleState").and_then(|s| s.as_str()) == Some("STOPPED") {
-            if lifecycle::ensure_free(st, &g.instance_id).await.is_err() {
-                continue;
-            }
-            patrol::mark_manual(&g.instance_id);
-            if compute::instance_action(&c, &g.instance_id, "START").await.is_err() {
-                continue; // next hour
-            }
-            back.push(format!("• {} / {}", acc.label(), g.name));
-        }
-        patrol::update(|m| m.guard_stops.retain(|x| x.instance_id != g.instance_id));
-    }
-    if !back.is_empty() {
-        Msg::good("新的一个月，已重新开机", format!("上个月因流量超限关停的机器：\n{}", back.join("\n"))).link("/monitoring/traffic").send().await;
-    }
-}
-
-/// Stop a machine for its traffic and remember to bring it back.
-async fn guard_stop(st: &AppState, c: &OciClient, iid: &str, name: &str) -> anyhow::Result<()> {
-    lifecycle::ensure_free(st, iid).await?;
-    patrol::mark_manual(iid);
-    compute::instance_action(c, iid, "SOFTSTOP").await?;
-    let g = GuardStop { month: Utc::now().format("%Y-%m").to_string(), account_id: c.account.id.clone(), region: c.region.clone(), instance_id: iid.into(), name: name.into() };
-    patrol::update(|m| {
-        m.guard_stops.retain(|x| x.instance_id != g.instance_id);
-        m.guard_stops.push(g);
-    });
-    Ok(())
-}
-
-async fn run_egress_guard(st: &AppState) {
-    let (guard, accounts) = {
-        let c = st.config.read().await;
-        (c.automation.egress.clone(), c.accounts.clone())
-    };
-    if !guard.enabled {
-        return;
-    }
-    let month = Utc::now().format("%Y-%m").to_string();
-    patrol::update(|m| m.egress_alerted.retain(|k| k.starts_with(&month)));
-    // True only the first time this month, also across panel restarts.
-    let first = |what: &str| patrol::update(|m| m.egress_alerted.insert(format!("{}:{}", month, what)));
-    let restore = if guard.restore_next_month { "，下个月会自动开机" } else { "" };
-    const GB: f64 = 1e9; // as Oracle bills
-    for acc in accounts {
-        let Ok(base) = OciClient::new(acc.clone()) else { continue };
-        let (reports, total, ..) = monitoring::account_egress(&base).await;
-        let items: Vec<_> = reports.into_iter().flat_map(|r| r.items.into_iter().map(move |i| (r.region.clone(), i))).collect();
-        // Per-instance threshold
-        if guard.instance_threshold_gb > 0.0 {
-            for (region, it) in &items {
-                let (Some(iid), Some(name)) = (&it.instance_id, &it.instance_name) else { continue };
-                if it.bytes / GB < guard.instance_threshold_gb {
-                    continue;
-                }
-                if !first(iid) {
-                    continue;
-                }
-                let mut detail = format!("实例 {} 本月出站 {:.1} GB，超过阈值 {} GB", name, it.bytes / GB, guard.instance_threshold_gb);
-                if guard.stop_instances {
-                    match guard_stop(st, &base.with_region(region), iid, name).await {
-                        Ok(_) => detail.push_str(&format!("，已自动关机{}", restore)),
-                        Err(e) => detail.push_str(&format!("，自动关机失败：{:#}", e)),
-                    }
-                }
-                Msg::bad("出站流量超限 ⛔", format!("{} ({})\n{}", acc.label(), region, detail)).link("/monitoring/traffic").send().await;
-                emit(Event::new("egress_exceeded", &acc, region).instance(iid, name).detail(detail));
-            }
-        }
-        // Per-account threshold
-        if total / GB >= guard.account_threshold_gb && first(&acc.id) {
-            let mut detail = format!("账号本月出站 {:.1} GB，超过阈值 {} GB", total / GB, guard.account_threshold_gb);
-            if guard.stop_instances {
-                let mut stopped = 0;
-                for (region, it) in &items {
-                    if let Some(iid) = &it.instance_id
-                        && guard_stop(st, &base.with_region(region), iid, it.instance_name.as_deref().unwrap_or("")).await.is_ok()
-                    {
-                        stopped += 1;
-                    }
-                }
-                detail.push_str(&format!("，已关停 {} 台实例{}", stopped, restore));
-            }
-            Msg::bad("出站流量超限 ⛔", format!("{}\n{}", acc.label(), detail)).link("/monitoring/traffic").send().await;
-            emit(Event::new("egress_exceeded", &acc, &acc.region).detail(detail));
-        }
-    }
+    Ok((n, failed))
 }
 
 pub fn test_event() -> Event {

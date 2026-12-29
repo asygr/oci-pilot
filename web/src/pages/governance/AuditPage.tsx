@@ -136,7 +136,7 @@ export function AuditPage({ route }: { route: Route }) {
         }
       />
       <LoadProgress done={progress.done} total={progress.total} loading={loading} />
-      <ErrorsBanner errors={errors} label={app.accountName} onRetry={reload} />
+      <ErrorsBanner errors={errors} label={app.accountName} onRetry={() => reload()} />
       {targetIds.some((id) => cut[id]) && (
         <p className="mb-4 rounded-lg border border-warn/30 bg-warn-soft px-4 py-2.5 text-[13px] text-warn">
           记录太多，没有读完：{targetIds.filter((id) => cut[id]).map((id) => `${app.accountName(id)} 只到 ${fmtTime(cut[id])}`).join('、')}。更早的请缩小时间范围，或到 Oracle 控制台查看。

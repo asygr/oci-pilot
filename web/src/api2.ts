@@ -122,14 +122,6 @@ export interface FleetEgress {
   regions: EgressReport[]
   error?: string | null
 }
-export interface EgressGuard {
-  enabled: boolean
-  account_threshold_gb: number
-  instance_threshold_gb: number
-  stop_instances: boolean
-  restore_next_month: boolean
-}
-
 export interface BucketInfo {
   name: string
   namespace: string
@@ -317,8 +309,7 @@ export const api2 = {
   enableMonitoring: (id: string, inst: string, region: string) => req(withQ(`/accounts/${id}/instances/${inst}/enable-monitoring`, rq(region)), post()),
   accountEgress: (id: string, region?: string) => req<EgressReport[]>(withQ(`/accounts/${id}/egress`, rq(region))),
   fleetEgress: () => req<FleetEgress[]>('/fleet/egress'),
-  getEgressGuard: () => req<EgressGuard>('/automation/egress-guard'),
-  putEgressGuard: (g: EgressGuard) => req<EgressGuard>('/automation/egress-guard', put(g)),
+
 
   // object storage
   listBuckets: (id: string, region?: string) => req<BucketInfo[]>(withQ(`/accounts/${id}/buckets`, rq(region))),

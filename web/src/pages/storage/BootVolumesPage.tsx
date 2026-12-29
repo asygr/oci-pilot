@@ -165,7 +165,7 @@ export function BootVolumesPage({ route }: { route: Route }) {
       />
 
       <LoadProgress done={progress.done} total={progress.total} loading={loading} />
-      <ErrorsBanner errors={errors} label={app.accountName} onRetry={reload} />
+      <ErrorsBanner errors={errors} label={app.accountName} onRetry={() => reload()} />
 
       {ids.length === 1 && rows.length > 0 && (
         <div className="card mb-4 max-w-md p-4">

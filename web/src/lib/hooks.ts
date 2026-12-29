@@ -1,20 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { wantFresh } from '../api'
+import { freshly } from '../api'
+import { currentOldest, noteFetched } from './dataAge'
 
 export const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
-/** Fetch on mount / when deps change; reload(true) refreshes silently. */
+/**
+ * Fetch on mount / when deps change, from what the panel keeps. reload() = the user wants new data:
+ * Oracle is asked. reload(true) = read again quietly (after an action, or following a running job):
+ * kept data is fine.
+ */
 export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]) {
   const [data, setData] = useState<T | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const seq = useRef(0)
 
-  const load = useCallback(async (silent = false) => {
+  const load = useCallback(async (silent = false, fresh = false) => {
     const id = ++seq.current
     if (!silent) setLoading(true)
     try {
-      const res = await fn()
+      const res = await (fresh ? freshly(fn) : fn())
       if (id === seq.current) {
         setData(res)
         setError(null)
@@ -28,16 +33,11 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps)
 
-  // First load may use the server cache; any explicit reload (refresh button, after an action,
-  // polling) asks for fresh data.
   useEffect(() => {
     load()
   }, [load])
   const reload = useCallback(
-    (silent = false) => {
-      wantFresh()
-      return load(silent)
-    },
+    (silent = false) => load(silent, !silent),
     [load],
   )
 
@@ -83,7 +83,7 @@ export function useNow(ms = 1000) {
 export type FanoutError = { account_id: string; error: string }
 export type FanoutResult<T> = { rows: (T & { account_id: string })[]; errors: FanoutError[] }
 
-const fanoutCache = new Map<string, { at: number; rows: unknown[]; errors: FanoutError[] }>()
+const fanoutCache = new Map<string, { at: number; oldest: number; rows: unknown[]; errors: FanoutError[] }>()
 // Any successful write (see api.ts req) makes cached lists stale.
 window.addEventListener('oci-data-changed', () => fanoutCache.clear())
 export function clearFanoutCache(prefix?: string) {
@@ -130,10 +130,10 @@ export async function fanout<T>(
 }
 
 /**
- * Progressive multi-account fanout with short-TTL cache (default 30s):
+ * Progressive multi-account fanout:
  * - Renders rows as each account finishes instead of waiting for the slowest account.
- * - Shows cached results instantly when switching pages within TTL.
- * - Call reload() to force a fresh fetch (bypassing cache).
+ * - Rows seen before are shown at once; beyond `ttlMs` they are read again from the panel (not Oracle).
+ * - reload() asks Oracle; reload(true) only reads again what the panel keeps.
  */
 export function useFanout<T>(
   cachePrefix: string,
@@ -155,7 +155,7 @@ export function useFanout<T>(
   const seq = useRef(0)
 
   const run = useCallback(
-    async (force = false) => {
+    async (force = false, fresh = false) => {
       const id = ++seq.current
       if (accountIds.length === 0) {
         setRows([])
@@ -166,6 +166,7 @@ export function useFanout<T>(
       }
       const hit = !force ? fanoutCache.get(key) : undefined
       if (hit && Date.now() - hit.at < ttlMs) {
+        noteFetched(key, hit.oldest)
         setRows(hit.rows as (T & { account_id: string })[])
         setErrors(hit.errors)
         setProgress({ done: accountIds.length, total: accountIds.length })
@@ -178,14 +179,14 @@ export function useFanout<T>(
         setRows([])
         setErrors([])
       }
-      const res = await fanout(accountIds, fn, 6, (p) => {
+      const res = await fanout(accountIds, fresh ? (a) => freshly(() => fn(a)) : fn, 6, (p) => {
         if (id !== seq.current) return
         setRows(p.rows)
         setErrors(p.errors)
         setProgress({ done: p.done, total: p.total })
       })
       if (id === seq.current) {
-        fanoutCache.set(key, { at: Date.now(), rows: res.rows, errors: res.errors })
+        fanoutCache.set(key, { at: Date.now(), oldest: currentOldest() ?? Date.now(), rows: res.rows, errors: res.errors })
         setRows(res.rows)
         setErrors(res.errors)
         setProgress({ done: accountIds.length, total: accountIds.length })
@@ -201,10 +202,7 @@ export function useFanout<T>(
   }, [run])
 
   const reload = useCallback(
-    (_silent?: boolean) => {
-      wantFresh()
-      return run(true)
-    },
+    (silent?: boolean) => run(true, silent !== true),
     [run],
   )
   return { data: { rows, errors }, rows, errors, loading, progress, reload }

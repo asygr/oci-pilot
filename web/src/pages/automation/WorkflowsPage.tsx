@@ -15,14 +15,16 @@ type AType = WfAction['type']
 
 const TRIGGERS: Record<TType, string> = {
   schedule: '定时',
-  instance_stopped: '实例意外停机',
-  egress_exceeded: '流量超限',
+  instance_stopped: '实例意外停机（已停用）',
+  egress_exceeded: '流量超限（已停用）',
   grab_succeeded: '抢机成功',
   ip_changed: '公网 IP 变化',
   account_failed: '账号连接失败',
   agent_offline: 'Agent 离线',
   machine_ready: '新机器可以使用了',
 }
+/** These needed the panel to keep asking Oracle, which it no longer does. */
+const RETIRED = ['instance_stopped', 'egress_exceeded']
 const ACTIONS: Record<AType, string> = {
   notify: '发送通知',
   power: '开关机',
@@ -43,7 +45,7 @@ const newAction = (t: AType): WfAction =>
           ? { type: 'webhook', url: '', body: '' }
           : { type: 'ddns_sync' }
 
-const EMPTY: Workflow = { name: '', enabled: true, trigger: { type: 'instance_stopped' }, account_ids: [], instance_match: '', actions: [{ type: 'notify', title: '', message: '' }] }
+const EMPTY: Workflow = { name: '', enabled: true, trigger: { type: 'agent_offline' }, account_ids: [], instance_match: '', actions: [{ type: 'notify', title: '', message: '' }] }
 
 function triggerText(t: WfTrigger) {
   if (t.type !== 'schedule') return TRIGGERS[t.type]
@@ -83,7 +85,7 @@ export function WorkflowsPage() {
       <PageHeader
         icon={WfIcon}
         title="工作流"
-        description="「当……时，做……」的自动化规则，例如实例意外停机时通知并开机、每天定时换 IP 并同步域名、流量超限时调用 Webhook。"
+        description="「当……时，做……」的自动化规则，例如 Agent 离线时通知并开机、每天定时换 IP 并同步域名、抢机成功时调用 Webhook。"
         actions={
           <>
             <button className="btn" onClick={() => list.reload()} disabled={list.loading}>
@@ -106,7 +108,7 @@ export function WorkflowsPage() {
             </button>
           }
         >
-          保活、通知这些基础功能已内置；工作流用来组合更多动作。
+          工作流用来把几个动作串起来，在某件事发生时自动执行。
         </EmptyState>
       ) : (
         <Section pad={false}>
@@ -257,7 +259,7 @@ function Editor({ wf, onClose, onSaved }: { wf: Workflow | null; onClose: () => 
                   set({ trigger: t === 'schedule' ? { type: 'schedule', every_min: 0, daily_at: '04:00' } : { type: t } })
                 }}
               >
-                {Object.entries(TRIGGERS).map(([k, l]) => (
+                {Object.entries(TRIGGERS).filter(([k]) => !RETIRED.includes(k) || k === cur.trigger.type).map(([k, l]) => (
                   <option key={k} value={k}>
                     {l}
                   </option>

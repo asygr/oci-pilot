@@ -87,7 +87,7 @@ export const NAV: { group: string | null; items: NavItem[] }[] = [
   {
     group: '监控与治理',
     items: [
-      { label: '出站流量', lite: true, path: '/monitoring/traffic', icon: Activity, desc: '本月出站流量（10TB 免费额度）与超限熔断' },
+      { label: '出站流量', lite: true, path: '/monitoring/traffic', icon: Activity, desc: '本月出站流量（10TB 免费额度）' },
       { label: '动态域名', path: '/automation/ddns', icon: Globe2, desc: 'IP 变化后自动更新 Cloudflare / 阿里云 / DNSPod / Namecheap' },
       { label: '工作流', path: '/automation/workflows', icon: Workflow, desc: '触发条件 + 动作的自动化规则' },
       { label: '服务限额', path: '/governance/limits', icon: Gauge, desc: '各区域 ARM/AMD/存储/IP 配额与用量' },
@@ -100,7 +100,7 @@ export const NAV: { group: string | null; items: NavItem[] }[] = [
       { label: '通知', lite: true, path: '/settings/notifications', icon: Bell, desc: 'Telegram、Bark、钉钉、飞书、企业微信等推送' },
       { label: 'AI 接入', lite: true, path: '/settings/ai', icon: Bot, desc: '让 Claude Code、Codex 操作这个面板，批准它的请求' },
       { label: '安全与备份', lite: true, path: '/settings/security', icon: Lock, desc: 'SSH 密钥、两步验证、API 令牌、加密备份' },
-      { label: '系统设置', lite: true, path: '/settings/system', icon: Settings, desc: '定时巡检、实例保活、面板密码、版本更新、外观' },
+      { label: '系统设置', lite: true, path: '/settings/system', icon: Settings, desc: '告警、面板密码、版本更新、外观' },
     ],
   },
 ]
@@ -134,7 +134,7 @@ function healthTone(s?: string) {
 
 // A status colour never stands alone: the dot always carries the words too.
 function healthLabel(s?: string) {
-  return s === 'ALIVE' ? '正常' : s === 'RATE_LIMITED' ? '限流' : s ? '异常' : '未巡检'
+  return s === 'ALIVE' ? '正常' : s === 'RATE_LIMITED' ? '限流' : s ? '异常' : '未读取'
 }
 
 function HealthDot({ status }: { status?: string }) {

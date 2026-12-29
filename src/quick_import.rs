@@ -206,8 +206,8 @@ async fn deliver(State(state): State<AppState>, Path(token): Path<String>, _h: H
             s.error = None;
             s.account = Some(summary.clone());
             drop(map);
-            let cache = state.cache.clone();
-            tokio::spawn(async move { cache.invalidate_dynamic().await });
+            let (cache, id) = (state.cache.clone(), summary.id.clone());
+            tokio::spawn(async move { cache.drop_account(&id).await });
             (StatusCode::OK, Json(json!({ "ok": true, "account": summary }))).into_response()
         }
         Err(e) => {

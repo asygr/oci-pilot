@@ -377,7 +377,7 @@ export function CreateGrabDrawer({
               2. 目标账号 <span className="font-normal text-ink-3">（已选 {ids.length} / {accounts.length}）</span>
             </h3>
             <div className="flex items-center gap-1">
-              <button type="button" className="btn btn-ghost btn-sm" onClick={pickFree} title="根据最近一次巡检的额度数据自动勾选">
+              <button type="button" className="btn btn-ghost btn-sm" onClick={pickFree} title="根据面板保存的额度数据自动勾选">
                 <Sparkles /> 选额度足够的
               </button>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => (setTouched(true), setIds(accounts.map((a) => a.id)))}>

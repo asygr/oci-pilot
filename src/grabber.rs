@@ -1025,6 +1025,10 @@ impl GrabberManager {
             let client = &crate::lifecycle::fresh(base).await;
             let inst = match get_instance(client, inst_id).await {
                 Ok(i) => i,
+                Err(e) if ["HTTP 401", "HTTP 403"].iter().any(|c| format!("{:#}", e).contains(c)) => {
+                    self.fail(id, "Oracle 拒绝了这个账号的密钥，任务停止".to_string()).await;
+                    return None;
+                }
                 Err(e) => {
                     let wait = interval_sec + rand::rng().random_range(0..=req.jitter_sec);
                     self.note_net_error(id, *attempt, "读取实例", &e, wait).await;

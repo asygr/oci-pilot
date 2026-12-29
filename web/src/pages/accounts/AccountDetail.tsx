@@ -426,7 +426,7 @@ export function AccountDetail({ accountId }: { accountId: string }) {
           </Section>
 
           <Section
-            title="巡检历史（最近 30 次）"
+            title="检查历史（最近 30 次）"
             actions={
               history.data && history.data.consecutive_failures > 0 ? (
                 <Badge tone="bad" dot>连续失败 {history.data.consecutive_failures} 次</Badge>
@@ -460,7 +460,7 @@ export function AccountDetail({ accountId }: { accountId: string }) {
                 </tbody>
               </table>
             ) : (
-              <p className="px-4 py-6 text-center text-[13px] text-ink-3">暂无巡检历史记录。</p>
+              <p className="px-4 py-6 text-center text-[13px] text-ink-3">暂无检查记录。</p>
             )}
           </Section>
         </div>

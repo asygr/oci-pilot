@@ -3,7 +3,7 @@ import { ChevronDown, Copy, Cpu, Download, Globe, Play, Plus, Power, RefreshCw, 
 import { api, FleetInstance } from '../../api'
 import { useApp } from '../../app/store'
 import { fmtTime, shortAd, STATE_LABEL, stateTone, TRANSITIONAL } from '../../lib/format'
-import { copyText, downloadFile, useFanout, useInterval } from '../../lib/hooks'
+import { copyText, downloadFile, useFanout } from '../../lib/hooks'
 import { href, navigate, Route, setQuery } from '../../lib/router'
 import { BulkBar, Copyable, EmptyState, ErrorsBanner, FilterGroup, FilterPanel, LoadProgress, PageHeader, SearchInput, StateBadge } from '../../ui/bits'
 import { Column, DataTable } from '../../ui/DataTable'
@@ -61,8 +61,7 @@ export function InstancesPage({ route }: { route: Route }) {
 
   useEffect(() => setSelected([]), [scope])
 
-  const transitional = rows.some((i) => TRANSITIONAL.has(i.lifecycle_state))
-  useInterval(() => reload(), transitional ? 5000 : null)
+  const changing = rows.filter((i) => TRANSITIONAL.has(i.lifecycle_state)).length
 
   const actions = useInstanceActions(reload)
   const access = useAccess()
@@ -189,7 +188,7 @@ export function InstancesPage({ route }: { route: Route }) {
         description={
           <>
             {scope === 'ALL' ? `全部 ${accounts.length} 个账号` : scope.startsWith('GROUP:') ? `分组「${scope.slice(6)}」的 ${scopedIds.length} 个账号` : `账号「${accountName(scope)}」`}下的计算实例。点名称查看详情，行尾 ⋯ 打开全部操作。
-            {transitional && <span className="ml-1 text-warn">有实例在状态切换中，每 5 秒自动刷新。</span>}
+            {changing > 0 && <span className="ml-1 text-warn">{changing} 台机器的状态正在变化，过一会儿点「刷新」查看结果。</span>}
           </>
         }
         actions={
@@ -227,7 +226,7 @@ export function InstancesPage({ route }: { route: Route }) {
       />
 
       <LoadProgress done={progress.done} total={progress.total} loading={loading} />
-      <ErrorsBanner errors={errors} label={accountName} onRetry={reload} />
+      <ErrorsBanner errors={errors} label={accountName} onRetry={() => reload()} />
 
       {!loading && rows.length === 0 && errors.length === 0 ? (
         <EmptyState

@@ -70,8 +70,17 @@ async fn send(c: &Call) -> Result<Value> {
     Ok(v)
 }
 
+tokio::task_local! {
+    /// The user wants new figures: ask Oracle instead of using what the panel keeps.
+    static FRESH: bool;
+}
+
 async fn fetch(path: impl Into<String>) -> Result<Value> {
-    send(&call("GET", path.into(), Value::Null)).await
+    let mut path = path.into();
+    if FRESH.try_with(|f| *f).unwrap_or(false) && !path.contains("refresh=1") {
+        path.push_str(if path.contains('?') { "&refresh=1" } else { "?refresh=1" });
+    }
+    send(&call("GET", path, Value::Null)).await
 }
 
 fn enc(s: &str) -> String {
@@ -242,11 +251,15 @@ const TOOLS: &[Tool] = &[
     Tool { name: "open_port", kind: Kind::Act, about: "在安全列表放行入站端口。一次超过 100 个端口时需要用户批准。", args: &[ACC, REGION, ("protocol", "string", true, "tcp 或 udp"), ("port", "integer", true, "端口（范围的起点）"), ("port_end", "integer", false, "范围的终点"), ("cidr", "string", false, "允许的来源，默认 0.0.0.0/0"), ("security_list_id", "string", false, "账号下有多个安全列表时必填，见 list_firewall")] },
     Tool { name: "backup_boot_volume", kind: Kind::Act, about: "给引导卷做一份备份。超出免费备份数时需要用户批准。", args: &[ACC, REGION, ("volume_id", "string", true, "引导卷 OCID，见 list_storage"), ("name", "string", true, "备份名称")] },
     Tool { name: "install_agent", kind: Kind::Act, about: "给机器装上面板的监控 Agent，之后才能看实时负载和执行命令。需要密钥库里有这台机器的私钥。", args: &[INST] },
-    Tool { name: "run_patrol", kind: Kind::Act, about: "立即巡检一次所有账号和机器。", args: &[] },
     Tool { name: "run_command", kind: Kind::Ask, about: "以 root 在机器上执行一条 shell 命令，返回输出。机器要装有在线的 Agent。默认需要用户批准。", args: &[INST, ("command", "string", true, "命令"), ("timeout_sec", "integer", false, "默认 30，最多 80")] },
     Tool { name: "terminate_instance", kind: Kind::Ask, about: "永久删除机器。需要用户批准。", args: &[INST, ("keep_boot_volume", "boolean", false, "保留系统盘，默认不保留")] },
     Tool { name: "delete_boot_volume", kind: Kind::Ask, about: "永久删除引导卷。需要用户批准。", args: &[ACC, REGION, ("volume_id", "string", true, "引导卷 OCID，见 list_storage")] },
     Tool { name: "reinstall_system", kind: Kind::Ask, about: "把机器重装成另一个 Linux 系统，系统盘会清空。需要用户批准。", args: &[INST, ("os", "string", true, "例如 debian、ubuntu、rocky、alpine"), ("version", "string", false, "例如 12；不填 = 推荐版本")] },
+];
+
+/// Tools whose answer comes from Oracle; the panel keeps it until told to `refresh`.
+const FROM_ORACLE: &[&str] = &[
+    "overview", "list_instances", "instance_metrics", "costs", "traffic", "service_limits", "list_storage", "list_firewall", "list_public_ips", "list_images", "audit_events",
 ];
 
 fn schema(t: &Tool) -> Value {
@@ -257,6 +270,9 @@ fn schema(t: &Tool) -> Value {
             p["items"] = json!({ "type": "string" });
         }
         props.insert((*n).into(), p);
+    }
+    if FROM_ORACLE.contains(&t.name) {
+        props.insert("refresh".into(), json!({ "type": "boolean", "description": "默认返回面板保存的数据，可能不是最新的。只有用户要看最新数据、或刚做完操作要确认结果时才填 true，会去访问 Oracle 接口；不要反复调用" }));
     }
     json!({
         "name": t.name,
@@ -329,7 +345,15 @@ async fn account(want: &str) -> Result<Value> {
 }
 
 async fn instance(want: &str) -> Result<Value> {
-    let v = fetch("/fleet/instances?with_errors=true&refresh=1").await?;
+    // Made or renamed since the panel last looked? Then look once more.
+    match instance_in(want, "/fleet/instances?with_errors=true").await {
+        Ok(i) => Ok(i),
+        Err(_) => instance_in(want, "/fleet/instances?with_errors=true&refresh=1").await,
+    }
+}
+
+async fn instance_in(want: &str, path: &str) -> Result<Value> {
+    let v = fetch(path).await?;
     let live: Vec<Value> = rows(v["items"].clone()).into_iter().filter(|i| !matches!(i["lifecycle_state"].as_str(), Some("TERMINATED" | "TERMINATING"))).collect();
     let errs = rows(v["errors"].clone());
     one(&live, want, "id", &["display_name", "public_ip"], "台机器").cloned().map_err(|e| {
@@ -749,7 +773,6 @@ async fn plan(st: &AppState, tool: &str, a: &Args<'_>, me: &AiToken) -> Result<P
             let server = public_url(st).await.context("面板还不知道自己的公网地址：请用户用公网地址打开一次面板")?;
             now(format!("安装 Agent：{}", s(&i, "display_name")), call("POST", inst_path(&i, "/agent-install"), json!({ "server_url": server })))
         }
-        "run_patrol" => now("立即巡检".into(), call("POST", "/patrol/run".into(), Value::Null)),
         "run_command" => {
             let i = instance(&a.text("instance")?).await?;
             let cmd = a.text("command")?;
@@ -863,7 +886,8 @@ fn push(v: &mut Vec<Entry>, e: Entry) {
 async fn use_tool(st: &AppState, me: &AiToken, name: &str, args: &Value) -> Result<Value> {
     let t = TOOLS.iter().find(|t| t.name == name).with_context(|| format!("没有这个工具：{name}"))?;
     if t.kind == Kind::Read {
-        return look(t.name, &Args(args), me).await.map(scrub);
+        let a = Args(args);
+        return FRESH.scope(a.yes("refresh"), look(t.name, &a, me)).await.map(scrub);
     }
     ensure!(me.can_act, "这个连接只能查看。要操作，请用户在面板「AI 接入」里新建一个可以操作的连接");
     act(st, t, &Args(args), me).await.map(scrub)

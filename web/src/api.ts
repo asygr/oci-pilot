@@ -1,3 +1,4 @@
+import { noteFetched } from './lib/dataAge'
 export interface AccountSummary {
   id: string
   name: string
@@ -303,12 +304,11 @@ export interface LocalBackup {
 }
 
 export interface SystemSettings {
-  monitor_interval_min: number
   /** lite = fewer menus for individual users; full = everything */
   edition?: 'full' | 'lite'
   has_panel_password: boolean
   password_from_env: boolean
-  watch: { alert_unexpected_stop: boolean; auto_restart: boolean; alert_agent_offline: boolean; auto_onboard: boolean }
+  watch: { alert_agent_offline: boolean }
   public_url?: string | null
   token?: string | null
 }
@@ -598,17 +598,28 @@ export function setPilotToken(token: string) {
   }
 }
 
-/** Until this time, GET requests ask the server to skip its response cache. */
-let freshUntil = 0
-/** Make reads in the next `ms` bypass the server cache (explicit refresh, polling after an action). */
-export function wantFresh(ms = 4000) {
-  freshUntil = Math.max(freshUntil, Date.now() + ms)
+let fresh = false
+let lastWrite = 0
+/**
+ * Run `fn` for a press on 刷新 / 重试: the requests it starts at once go to Oracle instead of being
+ * answered from what the panel keeps. Right after a change that is not needed: the panel has just
+ * dropped what the change touched, and only that is read again.
+ */
+export function freshly<T>(fn: () => T): T {
+  const before = fresh
+  fresh = Date.now() - lastWrite > 5000
+  try {
+    return fn()
+  } finally {
+    fresh = before
+  }
 }
 
 export async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const token = getPilotToken()
   const method = (init?.method ?? 'GET').toUpperCase()
-  if (method === 'GET' && Date.now() < freshUntil && !/[?&]refresh=/.test(path)) {
+  const key = path
+  if (method === 'GET' && fresh) {
     path += `${path.includes('?') ? '&' : '?'}refresh=1`
   }
   const res = await fetch(`/api${path}`, {
@@ -620,18 +631,20 @@ export async function req<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   })
   const data = await res.json().catch(() => ({}))
+  const at = Number(res.headers.get('x-fetched-at'))
+  if (at) noteFetched(key, at * 1000)
   if (res.status === 401 && !path.startsWith('/auth/')) {
     window.dispatchEvent(new CustomEvent('oci-auth-required'))
   }
   if (!res.ok) {
     const msg = String(data?.error || `HTTP ${res.status}`)
     // Oracle's own wording says nothing about what to do.
-    if (msg.includes('NotAuthenticated')) throw new Error('这个账号的 API 密钥已失效（HTTP 401），请在账号的「编辑」里更换密钥')
+    if (msg.includes('NotAuthenticated')) throw new Error('Oracle 拒绝了这个账号的密钥（HTTP 401）。先登录 Oracle 控制台确认账号没有被停用，能登录再到「编辑」里更换密钥')
     throw new Error(msg)
   }
   if (method !== 'GET' && !path.startsWith('/auth/')) {
-    // A write changed something: client list caches are stale and the next reads should be fresh.
-    wantFresh(8000)
+    // A write changed something: client list caches are stale.
+    lastWrite = Date.now()
     window.dispatchEvent(new Event('oci-data-changed'))
   }
   return data as T
@@ -694,7 +707,6 @@ export const api = {
   deleteSshKey: (id: string) => req(`/ssh-keys/${id}`, { method: 'DELETE' }),
   exportSshKey: (id: string) => req<{ filename: string; private_key: string; public_key: string }>(`/ssh-keys/${id}/export`),
 
-  healthAll: () => req<HealthReport[]>('/health'),
   healthOne: (id: string) => req<HealthReport>(`/accounts/${id}/health`),
   healthHistory: (id: string) => req<AccountHealthHistory>(`/accounts/${id}/health-history`),
   audit: (id: string) => req<FreeTierAudit>(`/accounts/${id}/audit`),
@@ -787,8 +799,7 @@ export const api = {
   deleteTask: (id: string) => req(`/tasks/${id}`, { method: 'DELETE' }),
 
   // what needs attention, and what happened
-  todo: () => req<{ items: Todo[]; last_patrol?: string | null }>('/todo'),
-  patrolNow: () => req('/patrol/run', post()),
+  todo: () => req<{ items: Todo[] }>('/todo'),
   listNotices: () => req<{ items: Notice[]; unread: number }>('/notices'),
   readNotices: (ids: string[] = []) => req('/notices/read', post({ ids })),
   clearNotices: () => req('/notices', { method: 'DELETE' }),
@@ -810,7 +821,7 @@ export const api = {
   updateNotify: (cfg: NotifyConfig) => req<NotifyConfig>('/notify', put(cfg)),
   testNotify: () => req<{ results: string[] }>('/notify/test', post()),
   getSystemSettings: () => req<SystemSettings>('/settings/system'),
-  updateSystemSettings: (payload: { monitor_interval_min?: number; panel_password?: string; watch?: SystemSettings['watch']; edition?: 'full' | 'lite'; public_url?: string }) =>
+  updateSystemSettings: (payload: { panel_password?: string; watch?: SystemSettings['watch']; edition?: 'full' | 'lite'; public_url?: string }) =>
     req<SystemSettings>('/settings/system', put(payload)),
   getAi: () => req<AiAccess>('/ai'),
   createAiToken: (b: { name: string; can_act: boolean; free_exec: boolean }) => req<{ id: string; token: string }>('/ai/tokens', post(b)),

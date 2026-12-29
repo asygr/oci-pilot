@@ -121,7 +121,7 @@ export function LimitsPage({ route }: { route: Route }) {
       ) : isAll ? (
         <>
           <LoadProgress done={multi.progress.done} total={multi.progress.total} loading={multi.loading} />
-          <ErrorsBanner errors={multi.errors} label={app.accountName} onRetry={multi.reload} />
+          <ErrorsBanner errors={multi.errors} label={app.accountName} onRetry={() => multi.reload()} />
           <div className="space-y-4">
             {app.scopedIds.map((aid) => {
               const items = multi.rows.filter((r) => r.account_id === aid)

@@ -95,7 +95,7 @@ export function ImagesPage({ route }: { route: Route }) {
         }
       />
       <LoadProgress done={progress.done} total={progress.total} loading={loading} />
-      <ErrorsBanner errors={errors} label={app.accountName} onRetry={reload} />
+      <ErrorsBanner errors={errors} label={app.accountName} onRetry={() => reload()} />
       {!loading && rawRows.length === 0 && errors.length === 0 ? (
         <EmptyState icon={Image} title="还没有自定义镜像">
           在实例的「…」菜单里选择「创建自定义镜像」。

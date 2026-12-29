@@ -3,7 +3,7 @@
 use crate::api::{ApiResult, AppState};
 use crate::patrol;
 use axum::extract::State;
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -26,16 +26,11 @@ fn todo(id: impl Into<String>, level: &'static str, title: impl Into<String>, de
 }
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/todo", get(list)).route("/patrol/run", post(run_now))
+    Router::new().route("/todo", get(list))
 }
 
 async fn list(State(st): State<AppState>) -> ApiResult<Value> {
-    Ok(Json(json!({ "items": collect(&st).await, "last_patrol": patrol::read(|m| m.last_run.clone()) })))
-}
-
-async fn run_now(State(st): State<AppState>) -> ApiResult<Value> {
-    tokio::spawn(async move { patrol::run(&st).await });
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "items": collect(&st).await })))
 }
 
 fn recent(iso: &str) -> bool {
@@ -54,9 +49,6 @@ pub async fn collect(st: &AppState) -> Vec<Todo> {
     }
 
     // ---- the panel itself
-    if cfg.monitor_interval_min == 0 {
-        out.push(todo("patrol", "bad", "定时巡检没有开启", "账号失效、机器停机都不会被发现，也不会提醒你", "去开启", "/settings/system"));
-    }
     if !cfg.notify.any_channel() {
         out.push(todo("notify", "warn", "没有配置推送渠道", "提醒只会留在面板的通知中心，不会发到手机", "去配置", "/settings/notifications"));
     } else if let Some(f) = crate::inbox::last_failure() {
@@ -65,17 +57,14 @@ pub async fn collect(st: &AppState) -> Vec<Todo> {
 
     // ---- accounts
     for a in &cfg.accounts {
-        if patrol::read(|m| m.accounts.get(&a.id).is_some_and(|r| r.status == "AUTH_FAILED")) {
-            out.push(todo(format!("key:{}", a.id), "bad", format!("{} 的 API 密钥已失效", a.label()), "换一把新密钥即可恢复，任务和绑定都会保留", "更换密钥", format!("/identity/accounts/{}?edit=key", a.id)));
+        if patrol::given_up(&a.id) {
+            out.push(todo(format!("key:{}", a.id), "bad", format!("{} 连不上：Oracle 拒绝了密钥", a.label()), "先登录 Oracle 控制台确认账号没有被停用；能登录的话，换一把新密钥就能恢复", "更换密钥", format!("/identity/accounts/{}?edit=key", a.id)));
         }
     }
 
     // ---- machines
     let tasks = st.tasks.list().await;
     let machines = patrol::read(|m| m.machines.clone());
-    for (id, m) in machines.iter().filter(|(_, m)| m.down_since.is_some()) {
-        out.push(todo(format!("down:{}", id), "bad", format!("{} 意外停止", m.name), m.region.clone(), "查看", format!("/compute/instances/{}/{}", m.account_id, id)));
-    }
     for t in st.tasks.open_rescues().await {
         let name = t.params.get("instance_name").and_then(Value::as_str).unwrap_or("");
         out.push(todo(format!("rescue:{}", t.id), "warn", format!("{} 还在救援模式", name), "系统盘挂在救援机上，机器处于关机状态", "结束救援", format!("/compute/tasks?view={}", t.id)));
@@ -95,13 +84,6 @@ pub async fn collect(st: &AppState) -> Vec<Todo> {
         let names: Vec<&str> = stranger.iter().map(|(_, m)| m.name.as_str()).collect();
         out.push(todo("access", "warn", format!("{} 台机器还没有接入面板", stranger.len()), names.join("、"), "接入", "/compute/instances?access=none"));
     }
-    let stopped = patrol::read(|m| m.guard_stops.clone());
-    if !stopped.is_empty() {
-        let names: Vec<&str> = stopped.iter().map(|g| g.name.as_str()).collect();
-        let when = if cfg.automation.egress.restore_next_month { "，下个月自动开机" } else { "" };
-        out.push(todo("guard", "info", format!("{} 台机器因流量超限已关停", stopped.len()), format!("{}{}", names.join("、"), when), "查看流量", "/monitoring/traffic"));
-    }
-
     // ---- agents
     let off: Vec<&str> = cfg.agents.iter().filter(|a| patrol::read(|m| m.agents.get(&a.id).is_some_and(|r| r.alerted))).map(|a| a.name.as_str()).collect();
     if !off.is_empty() {
@@ -173,9 +155,6 @@ mod tests {
         }
         let got = collect(&st).await;
         let ids: Vec<&str> = got.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids[0], "patrol");
         assert!(ids.contains(&"notify") && ids.contains(&"ddns:d"), "{ids:?}");
-        st.config.write().await.monitor_interval_min = 10;
-        assert!(collect(&st).await.iter().all(|t| t.id != "patrol"));
     }
 }
