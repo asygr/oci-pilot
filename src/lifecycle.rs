@@ -287,6 +287,8 @@ pub mod futures_boxed {
 }
 
 /// Wait until the machine runs, the panel can log in and the agent (when wanted) reports.
+const REFUSED: &str = "Oracle 拒绝了这个账号的密钥，任务停止。请先确认账号没有被停用";
+
 /// `launched_key_only`: unless a login is bound, only the key it was created with can work.
 async fn settle(ctx: &TaskCtx, st: &AppState, c: &OciClient, acc: &AccountConfig, p: &Onboard, launched_key_only: bool) -> Result<Value> {
     let iid = p.instance_id.as_str();
@@ -295,8 +297,13 @@ async fn settle(ctx: &TaskCtx, st: &AppState, c: &OciClient, acc: &AccountConfig
     let mut running_since: Option<Instant> = None;
     let inst = loop {
         ensure!(begin.elapsed() < Duration::from_secs(1200), "20 分钟了机器还没有启动完成，请到实例页查看状态");
+        ensure!(!patrol::given_up(&acc.id), REFUSED);
         let c = fresh(c).await;
-        if let Ok(l) = compute::list_instances_enriched(&c).await {
+        // One small request until it runs; the full look (addresses) only then.
+        let state = blockstore::get_instance(&c, iid).await.ok().and_then(|v| v["lifecycleState"].as_str().map(String::from)).unwrap_or_default();
+        if matches!(state.as_str(), "RUNNING" | "TERMINATING")
+            && let Ok(l) = compute::list_instances_enriched(&c).await
+        {
             match l.into_iter().find(|i| i.id == iid) {
                 Some(i) if i.lifecycle_state == "RUNNING" => {
                     let since = *running_since.get_or_insert_with(Instant::now);
@@ -308,7 +315,7 @@ async fn settle(ctx: &TaskCtx, st: &AppState, c: &OciClient, acc: &AccountConfig
                 _ => {}
             }
         }
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_secs(15)).await;
     };
     patrol::observe(&acc.id, std::slice::from_ref(&inst), false);
     let mut m = Machine::of(&acc.id, &inst);
@@ -563,6 +570,8 @@ async fn replace_with_image(ctx: &TaskCtx, c: &OciClient, p: &Reimage) -> Result
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
         let c = fresh(c).await;
+        ensure!(!patrol::given_up(&c.account.id), REFUSED);
+        ensure!(begin.elapsed() < Duration::from_secs(3600), "等了 1 小时还读不到机器状态，请到 Oracle 控制台查看");
         let Ok(inst) = blockstore::get_instance(&c, iid).await else { continue };
         let st = state(&inst);
         let now = attached_volume(&c, iid, &ad).await;

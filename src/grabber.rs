@@ -1134,7 +1134,7 @@ impl GrabberManager {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
             let elapsed = started.elapsed().as_secs();
             let Ok(now) = get_instance(client, inst_id).await else {
-                if elapsed > 900 {
+                if elapsed > 900 || crate::patrol::given_up(&client.account.id) {
                     return Err("15 分钟内无法确认结果".into());
                 }
                 continue;

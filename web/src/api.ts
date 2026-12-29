@@ -607,7 +607,7 @@ let lastWrite = 0
  */
 export function freshly<T>(fn: () => T): T {
   const before = fresh
-  fresh = Date.now() - lastWrite > 5000
+  fresh = Date.now() - lastWrite > 2500
   try {
     return fn()
   } finally {
@@ -644,7 +644,7 @@ export async function req<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (method !== 'GET' && !path.startsWith('/auth/')) {
     // A write changed something: client list caches are stale.
-    lastWrite = Date.now()
+    if (path.startsWith('/accounts/')) lastWrite = Date.now()
     window.dispatchEvent(new Event('oci-data-changed'))
   }
   return data as T
