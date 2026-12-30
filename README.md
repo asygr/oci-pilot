@@ -4,6 +4,8 @@
 
 基于 **Rust（Axum + Tokio + Reqwest + 纯 Rust RSA-SHA256 签名）** 与 **React 19（Vite + TypeScript + Tailwind CSS）** 构建。单二进制后端，内置分层 TTL 磁盘缓存与加密存储，零 Python / OCI-CLI / Redis 外部依赖。
 
+[![Telegram 交流群](https://img.shields.io/badge/Telegram-交流群-26A5E4?logo=telegram&logoColor=white)](https://t.me/+6OfNXhLtEpAyZmU1)
+
 ![OCI Pilot 概览](docs/screenshots/01-overview.png)
 
 ---
@@ -294,5 +296,5 @@ MIT
 
 ---
 
-社区交流：[LINUX DO](https://linux.do/)
+社区交流：[Telegram 交流群](https://t.me/+6OfNXhLtEpAyZmU1) · [LINUX DO](https://linux.do/)
 
