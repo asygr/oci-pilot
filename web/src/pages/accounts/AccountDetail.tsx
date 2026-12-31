@@ -26,6 +26,7 @@ export function AccountDetail({ accountId }: { accountId: string }) {
   const [editing, setEditing] = useState(false)
   const rekey = useRoute().query.get('edit') === 'key'
   const [remove, setRemove] = useState(false)
+  const [openPorts, setOpenPorts] = useState(false)
   const [delKey, setDelKey] = useState<ApiKeyInfo | null>(null)
   const [probing, setProbing] = useState(false)
 
@@ -160,11 +161,7 @@ export function AccountDetail({ accountId }: { accountId: string }) {
               {
                 label: '放通全部端口',
                 icon: Shield,
-                onSelect: () =>
-                  api
-                    .fleetBatchOpenPorts([accountId])
-                    .then((r) => toast(r.results[0]?.ok ? '已放通全部安全列表' : r.results[0]?.error || '放通失败', { isErr: !r.results[0]?.ok }))
-                    .catch((e) => toast(errMsg(e), { isErr: true })),
+                onSelect: () => setOpenPorts(true),
               },
               {
                 label: '查看引导卷',
@@ -469,6 +466,26 @@ export function AccountDetail({ accountId }: { accountId: string }) {
       <ExitDialog account={exit ? acc : null} onClose={() => setExit(false)} />
       <EditAccountDrawer account={editing || rekey ? acc : null} rekey={rekey} onClose={() => (setEditing(false), rekey && setQuery({ edit: null }))} />
       <CreateGrabDrawer open={grab} initialIds={[accountId]} onClose={() => setGrab(false)} onCreated={() => navigate('/compute/grabber')} />
+      <ConfirmDialog
+        open={openPorts}
+        tone="danger"
+        title="放通全部端口"
+        description={acc.tenancy_name || acc.name}
+        confirmLabel="放通全部"
+        onClose={() => setOpenPorts(false)}
+        onConfirm={async () => {
+          try {
+            const r = await api.fleetBatchOpenPorts([accountId])
+            toast(r.results[0]?.ok ? '已放通全部安全列表' : r.results[0]?.error || '放通失败', { isErr: !r.results[0]?.ok })
+          } catch (e) {
+            toast(errMsg(e), { isErr: true })
+          } finally {
+            setOpenPorts(false)
+          }
+        }}
+      >
+        <p className="text-ink-2">将对该账号主区域所有安全列表添加 IPv4 全端口放通规则（保留原有 IPv6 与自定义规则）。</p>
+      </ConfirmDialog>
       <ConfirmDialog
         open={remove}
         tone="danger"

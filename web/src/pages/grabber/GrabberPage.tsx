@@ -58,21 +58,22 @@ export function GrabberPage({ route }: { route: Route }) {
   useInterval(() => reload(true), 4000)
   const jobs = useMemo(() => data ?? [], [data])
 
+  const scopedJobs = useMemo(() => jobs.filter((j) => app.scopedIds.includes(j.account_id)), [jobs, app.scopedIds])
+
   const counts = useMemo(() => {
-    const c: Record<string, number> = { ALL: jobs.length, RUNNING: 0, QUEUED: 0, SUCCEEDED: 0, FAILED: 0, STOPPED: 0 }
-    for (const j of jobs) c[j.status] = (c[j.status] ?? 0) + 1
+    const c: Record<string, number> = { ALL: scopedJobs.length, RUNNING: 0, QUEUED: 0, SUCCEEDED: 0, FAILED: 0, STOPPED: 0 }
+    for (const j of scopedJobs) c[j.status] = (c[j.status] ?? 0) + 1
     return c
-  }, [jobs])
+  }, [scopedJobs])
 
   const filtered = useMemo(() => {
     const term = q.trim().toLowerCase()
-    return jobs.filter((j) => {
+    return scopedJobs.filter((j) => {
       if (filter !== 'ALL' && j.status !== filter) return false
-      if (!app.scopedIds.includes(j.account_id)) return false
       if (!term) return true
       return `${j.display_name} ${j.account_name} ${j.region} ${j.shape} ${j.public_ip ?? ''}`.toLowerCase().includes(term)
     })
-  }, [jobs, filter, q, app.scopedIds])
+  }, [scopedJobs, filter, q])
 
   const run = async (fn: () => Promise<unknown>, ok: string) => {
     try {
@@ -112,10 +113,10 @@ export function GrabberPage({ route }: { route: Route }) {
     { label: '查看日志', icon: FileText, onSelect: () => setLogJobId(j.id) },
     ...(j.public_ip ? [{ label: '复制 IP', icon: Copy, onSelect: () => copyText(j.public_ip!).then(() => toast('已复制 IP')) }] : []),
     'sep',
-    j.status === 'RUNNING'
+    j.status === 'RUNNING' || j.status === 'QUEUED'
       ? { label: '停止任务', icon: Square, onSelect: () => stop([j]) }
       : { label: '重新开始', icon: RotateCcw, disabled: j.status === 'SUCCEEDED', onSelect: () => restart(j) },
-    { label: '删除记录', icon: Trash2, danger: true, disabled: j.status === 'RUNNING', onSelect: () => setConfirmDelete([j]) },
+    { label: '删除记录', icon: Trash2, danger: true, disabled: j.status === 'RUNNING' || j.status === 'QUEUED', onSelect: () => setConfirmDelete([j]) },
   ]
 
   const columns: Column<GrabJobView>[] = [
@@ -268,7 +269,7 @@ export function GrabberPage({ route }: { route: Route }) {
         footer={
           logJob && (
             <>
-              {logJob.status === 'RUNNING' ? (
+              {logJob.status === 'RUNNING' || logJob.status === 'QUEUED' ? (
                 <button className="btn" onClick={() => stop([logJob])}>
                   <Square /> 停止任务
                 </button>

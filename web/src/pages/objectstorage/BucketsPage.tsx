@@ -23,15 +23,16 @@ export function BucketsPage({ route }: { route: Route }) {
   const q = route.query.get('q') ?? ''
   const [accFilter, setAccFilter] = useState('ALL')
   const ids = app.scopedIds
+  const effectiveAcc = accFilter !== 'ALL' && ids.includes(accFilter) ? accFilter : 'ALL'
   const { rows: rawRows, errors, loading, progress, reload } = useFanout('buckets', ids, (id) => api2.listBuckets(id))
   const rows = useMemo(
     () =>
       rawRows.filter(
         (r) =>
-          (accFilter === 'ALL' || r.account_id === accFilter) &&
+          (effectiveAcc === 'ALL' || r.account_id === effectiveAcc) &&
           (!q || `${r.name} ${app.accountName(r.account_id)}`.toLowerCase().includes(q.toLowerCase())),
       ),
-    [rawRows, accFilter, q, app],
+    [rawRows, effectiveAcc, q, app],
   )
   const [create, setCreate] = useState(false)
   const [del, setDel] = useState<Row | null>(null)

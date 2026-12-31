@@ -28,10 +28,10 @@ CURRENT="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 newest="$(printf '%s\n%s\n' "$CURRENT" "$VERSION" | sort -V | tail -1)"
 [ "$VERSION" != "$CURRENT" ] && [ "$newest" = "$VERSION" ] || die "新版本 $VERSION 必须大于当前的 $CURRENT"
 
-say "检查：测试、clippy、前端类型与 lint"
+say "检查：测试、clippy、前端类型、lint 与构建"
 cargo test --release -q >/dev/null
 cargo clippy --release -q -- -D warnings
-(cd web && npx tsc --noEmit -p . && npx eslint . >/dev/null)
+(cd web && npx tsc --noEmit -p . && npx eslint . >/dev/null && npm run build >/dev/null)
 
 say "版本号 $CURRENT → $VERSION"
 sed -i "0,/^version = \"$CURRENT\"/s//version = \"$VERSION\"/" Cargo.toml

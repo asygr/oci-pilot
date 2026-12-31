@@ -298,13 +298,25 @@ export function InstancesPage({ route }: { route: Route }) {
                         <Cpu /> 安装 Agent（{toInstall.length}）
                       </button>
                     )}
-                    <button className="btn btn-sm" onClick={() => actions.power(selectedRows.filter((i) => i.lifecycle_state === 'STOPPED'), 'START')}>
+                    <button
+                      className="btn btn-sm"
+                      disabled={!selectedRows.some((i) => i.lifecycle_state === 'STOPPED')}
+                      onClick={() => actions.power(selectedRows.filter((i) => i.lifecycle_state === 'STOPPED'), 'START')}
+                    >
                       <Play /> 启动
                     </button>
-                    <button className="btn btn-sm" onClick={() => actions.askPower(selectedRows.filter((i) => i.lifecycle_state === 'RUNNING'), 'SOFTSTOP')}>
+                    <button
+                      className="btn btn-sm"
+                      disabled={!selectedRows.some((i) => i.lifecycle_state === 'RUNNING')}
+                      onClick={() => actions.askPower(selectedRows.filter((i) => i.lifecycle_state === 'RUNNING'), 'SOFTSTOP')}
+                    >
                       <Square /> 停止
                     </button>
-                    <button className="btn btn-sm" onClick={() => actions.askPower(selectedRows.filter((i) => i.lifecycle_state === 'RUNNING'), 'SOFTRESET')}>
+                    <button
+                      className="btn btn-sm"
+                      disabled={!selectedRows.some((i) => i.lifecycle_state === 'RUNNING')}
+                      onClick={() => actions.askPower(selectedRows.filter((i) => i.lifecycle_state === 'RUNNING'), 'SOFTRESET')}
+                    >
                       <Power /> 重启
                     </button>
                     <button className="btn btn-sm" onClick={exportSsh}>

@@ -15,9 +15,16 @@ function parse(): Route {
   const p = qi >= 0 ? raw.slice(0, qi) : raw
   const q = qi >= 0 ? raw.slice(qi + 1) : ''
   const path = (p.startsWith('/') ? p : `/${p}`).replace(/\/+$/, '') || '/'
+  const safeDecode = (s: string) => {
+    try {
+      return decodeURIComponent(s)
+    } catch {
+      return s
+    }
+  }
   return {
     path,
-    segments: path.split('/').filter(Boolean).map(decodeURIComponent),
+    segments: path.split('/').filter(Boolean).map(safeDecode),
     query: new URLSearchParams(q),
   }
 }

@@ -228,7 +228,7 @@ export function IpHuntPage({ route }: { route: Route }) {
         }
       />
       {error && <ErrorBanner error={error} onRetry={() => reload()} />}
-      {!loading && rows.length === 0 ? (
+      {!loading && (data?.length ?? 0) === 0 ? (
         <EmptyState
           icon={ListChecks}
           title="还没有后台任务"

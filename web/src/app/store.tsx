@@ -4,6 +4,7 @@ import { errMsg, usePersistent } from '../lib/hooks'
 import { useToast } from '../ui/toast'
 
 export type Theme = 'light' | 'dark'
+export type ThemePref = Theme | 'system'
 
 interface AppState {
   accounts: AccountSummary[]
@@ -33,7 +34,8 @@ interface AppState {
   setInstanceCache: (list: FleetInstance[]) => void
 
   theme: Theme
-  setTheme: (t: Theme) => void
+  themePref: ThemePref
+  setTheme: (t: ThemePref) => void
 }
 
 const Ctx = createContext<AppState | null>(null)
@@ -68,22 +70,51 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [fleetAt, setFleetAt] = useState<number | null>(null)
   const [instanceCache, setInstanceCache] = useState<FleetInstance[]>([])
   const fleetReq = useRef<Promise<void> | null>(null)
+  const fleetReqSilent = useRef(true)
 
+  const readThemePref = (): ThemePref => {
+    try {
+      const saved = localStorage.getItem('oci-pilot-theme')
+      if (saved === 'light' || saved === 'dark') return saved
+    } catch {
+      /* ignore */
+    }
+    return 'system'
+  }
+  const [themePref, setThemePref] = useState<ThemePref>(readThemePref)
   const [theme, setThemeRaw] = useState<Theme>(() => (document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'))
 
-  const setTheme = useCallback((t: Theme) => {
+  const applyTheme = useCallback((resolved: Theme) => {
     const root = document.documentElement
     root.classList.add('theme-anim')
-    root.dataset.theme = t
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t === 'dark' ? '#15181e' : '#ffffff')
-    try {
-      localStorage.setItem('oci-pilot-theme', t)
-    } catch {
-    /* storage unavailable (e.g. private mode): ignore */
-  }
+    root.dataset.theme = resolved
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', resolved === 'dark' ? '#15181e' : '#ffffff')
     window.setTimeout(() => root.classList.remove('theme-anim'), 260)
-    setThemeRaw(t)
+    setThemeRaw(resolved)
   }, [])
+
+  const setTheme = useCallback(
+    (pref: ThemePref) => {
+      try {
+        if (pref === 'system') localStorage.removeItem('oci-pilot-theme')
+        else localStorage.setItem('oci-pilot-theme', pref)
+      } catch {
+        /* storage unavailable (e.g. private mode): ignore */
+      }
+      setThemePref(pref)
+      const resolved: Theme = pref === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : pref
+      applyTheme(resolved)
+    },
+    [applyTheme],
+  )
+
+  useEffect(() => {
+    if (themePref !== 'system') return
+    const mq = matchMedia('(prefers-color-scheme: dark)')
+    const onChange = () => applyTheme(mq.matches ? 'dark' : 'light')
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [themePref, applyTheme])
 
   const reloadAccounts = useCallback(async () => {
     try {
@@ -115,8 +146,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const reloadFleet = useCallback(
     async (silent = false) => {
       // silent = what the panel keeps will do; otherwise the user asked for new figures.
-      // Share one in-flight request between callers (dashboard + sidebar + accounts page).
-      if (fleetReq.current) return fleetReq.current
+      // Share one in-flight request between callers, unless a manual refresh supersedes a silent load.
+      if (fleetReq.current && (silent || !fleetReqSilent.current)) return fleetReq.current
+      fleetReqSilent.current = silent
       const run = (async () => {
         setFleetLoading(true)
         try {
@@ -186,28 +218,53 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (accountsLoaded && scope !== 'ALL' && scopedIds.length === 0) setScopeRaw('ALL')
   }, [accountsLoaded, scope, scopedIds.length, setScopeRaw])
 
-  const value: AppState = {
-    accounts,
-    accountsLoaded,
-    reloadAccounts,
-    accountName,
-    scope,
-    setScope: setScopeRaw,
-    scopedIds,
-    groups,
-    edition,
-    setEdition,
-    health,
-    mergeHealth,
-    fleet,
-    fleetLoading,
-    fleetAt,
-    reloadFleet,
-    instanceCache,
-    setInstanceCache,
-    theme,
-    setTheme,
-  }
+  const value: AppState = useMemo(
+    () => ({
+      accounts,
+      accountsLoaded,
+      reloadAccounts,
+      accountName,
+      scope,
+      setScope: setScopeRaw,
+      scopedIds,
+      groups,
+      edition,
+      setEdition,
+      health,
+      mergeHealth,
+      fleet,
+      fleetLoading,
+      fleetAt,
+      reloadFleet,
+      instanceCache,
+      setInstanceCache,
+      theme,
+      themePref,
+      setTheme,
+    }),
+    [
+      accounts,
+      accountsLoaded,
+      reloadAccounts,
+      accountName,
+      scope,
+      setScopeRaw,
+      scopedIds,
+      groups,
+      edition,
+      setEdition,
+      health,
+      mergeHealth,
+      fleet,
+      fleetLoading,
+      fleetAt,
+      reloadFleet,
+      instanceCache,
+      theme,
+      themePref,
+      setTheme,
+    ],
+  )
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
 }

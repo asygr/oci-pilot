@@ -273,7 +273,10 @@ function ScopePicker() {
       </button>
 
       {open && (
-        <div className="anim-pop absolute right-0 z-50 mt-1.5 w-[320px] overflow-hidden rounded-[12px] border border-line bg-raised" style={{ boxShadow: 'var(--shadow-pop)' }}>
+        <div
+          className="anim-pop fixed inset-x-3 top-14 z-50 overflow-hidden rounded-[12px] border border-line bg-raised sm:absolute sm:inset-x-auto sm:top-auto sm:right-0 sm:mt-1.5 sm:w-[320px]"
+          style={{ boxShadow: 'var(--shadow-pop)' }}
+        >
           <div className="border-b border-line p-2">
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-ink-3" />

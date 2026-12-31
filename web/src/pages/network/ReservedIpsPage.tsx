@@ -29,17 +29,18 @@ export function ReservedIpsPage({ route }: { route: Route }) {
   const [busy, setBusy] = useState(false)
 
   const ids = app.scopedIds
+  const effectiveAcc = accFilter !== 'ALL' && ids.includes(accFilter) ? accFilter : 'ALL'
   const { rows, errors, loading, progress, reload } = useFanout('public-ips', ids, (id) => api.listPublicIps(id))
 
   const filtered = useMemo(() => {
     const term = q.trim().toLowerCase()
     return rows.filter((r) => {
-      if (accFilter !== 'ALL' && r.account_id !== accFilter) return false
+      if (effectiveAcc !== 'ALL' && r.account_id !== effectiveAcc) return false
       if (status.length && !status.includes(r.assigned_instance_id ? 'bound' : 'free')) return false
       if (regions.length && !regions.includes(r.region)) return false
       return !term || `${r.ip_address} ${r.display_name} ${r.assigned_instance_name ?? ''} ${app.accountName(r.account_id)}`.toLowerCase().includes(term)
     })
-  }, [rows, q, accFilter, status, regions, app])
+  }, [rows, q, effectiveAcc, status, regions, app])
 
   const run = async (fn: () => Promise<unknown>, ok: string) => {
     setBusy(true)

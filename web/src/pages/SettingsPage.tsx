@@ -85,7 +85,9 @@ export function NotificationsPage() {
     setBusy(true)
     try {
       const c = await api.updateNotify(cfg)
-      setSaved({ ...EMPTY, ...c })
+      const full = { ...EMPTY, ...c }
+      setCfg(full)
+      setSaved(full)
       toast('通知设置已保存')
     } catch (e) {
       toast(errMsg(e), { isErr: true })
@@ -97,7 +99,11 @@ export function NotificationsPage() {
   const test = async () => {
     setTesting(true)
     try {
-      if (dirty) setSaved({ ...EMPTY, ...(await api.updateNotify(cfg)) })
+      if (dirty) {
+        const full = { ...EMPTY, ...(await api.updateNotify(cfg)) }
+        setCfg(full)
+        setSaved(full)
+      }
       const r = await api.testNotify()
       setResults(r.results)
     } catch (e) {
@@ -271,7 +277,7 @@ export function SystemPage() {
                   <input type="password" className="input" value={pw2} onChange={(e) => setPw2(e.target.value)} autoComplete="new-password" />
                 </Field>
               </div>
-              {pw && pw.length < 8 && <p className="mt-2 text-[12px] text-bad">至少 8 位</p>}
+              {pw && pw.trim().length < 8 && <p className="mt-2 text-[12px] text-bad">至少 8 位（不含首尾空格）</p>}
               {pw && pw2 && pw !== pw2 && <p className="mt-2 text-[12px] text-bad">两次输入的密码不一致</p>}
               <div className="mt-3 flex justify-end gap-2">
                 <button className="btn btn-primary" onClick={() => save({ panel_password: pw.trim() }, hasPw ? '密码已更新' : '密码已设置')} disabled={busy || pw.trim().length < 8 || pw !== pw2}>
@@ -321,12 +327,12 @@ export function SystemPage() {
                 ['system', '跟随系统', Monitor],
               ] as const
             ).map(([id, label, Icon]) => {
-              const on = id === app.theme
+              const on = id === app.themePref
               return (
                 <button
                   key={id}
                   type="button"
-                  onClick={() => app.setTheme(id === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : id)}
+                  onClick={() => app.setTheme(id)}
                   className={`flex flex-col items-center gap-1.5 rounded-lg border px-3 py-3 text-[12px] font-medium transition-colors ${
                     on ? 'border-accent bg-accent-soft text-accent' : 'border-line hover:border-line-strong'
                   }`}

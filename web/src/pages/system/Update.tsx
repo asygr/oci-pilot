@@ -39,7 +39,13 @@ export function useUpdateInfo() {
 /** Thin bar above every page while a newer release exists (dismissible per version). */
 export function UpdateBanner() {
   const { info } = useUpdateInfo()
-  const [dismissed, setDismissed] = useState(() => localStorage.getItem(DISMISS_KEY) ?? '')
+  const [dismissed, setDismissed] = useState(() => {
+    try {
+      return localStorage.getItem(DISMISS_KEY) ?? ''
+    } catch {
+      return ''
+    }
+  })
   if (!info?.update_available || !info.latest || dismissed === info.latest.version) return null
   const v = info.latest.version
   return (
@@ -57,7 +63,11 @@ export function UpdateBanner() {
         aria-label="这个版本不再提示"
         title="这个版本不再提示"
         onClick={() => {
-          localStorage.setItem(DISMISS_KEY, v)
+          try {
+            localStorage.setItem(DISMISS_KEY, v)
+          } catch {
+            /* storage unavailable */
+          }
           setDismissed(v)
         }}
       >
@@ -72,7 +82,9 @@ export function SidebarVersion({ collapsed, onNavigate }: { collapsed: boolean; 
   const { info } = useUpdateInfo()
   if (!info) return null
   const up = info.update_available && info.latest
-  const title = up ? `当前 v${info.current}，新版本 v${info.latest!.version} 可升级` : `OCI Pilot v${info.current}${info.build !== 'dev' ? ` (${info.build.slice(0, 7)})` : ''}`
+  const title = up
+    ? `当前 v${info.current}，新版本 v${info.latest!.version} 可升级`
+    : `OCI Pilot v${info.current}${info.build && info.build !== 'dev' ? ` (${info.build.slice(0, 7)})` : ''}`
   return (
     <a
       href={href('/settings/system')}
@@ -173,22 +185,27 @@ export function UpdateSection() {
   // While an upgrade runs the container restarts: poll until the helper reports a new result.
   useEffect(() => {
     if (phase.kind !== 'waiting') return
+    let cancelled = false
     const tick = async () => {
       try {
         const r = await api.getUpdate()
+        if (cancelled) return
         setInfo(r)
         const h = r.helper
         if (h && h.last_run !== phase.prevRun && FINAL.includes(h.last_result)) {
           setPhase({ kind: 'done', result: h.last_result, message: h.message })
           if (h.last_result === 'upgraded') {
             toast(h.message)
-            window.setTimeout(() => window.location.reload(), 2500)
+            window.setTimeout(() => {
+              if (!cancelled) window.location.reload()
+            }, 2500)
           }
           return
         }
       } catch {
         // panel restarting — keep waiting
       }
+      if (cancelled) return
       if (Date.now() - phase.since > 8 * 60 * 1000) {
         setPhase({
           kind: 'done',
@@ -203,7 +220,10 @@ export function UpdateSection() {
       timer.current = window.setTimeout(tick, 3000)
     }
     timer.current = window.setTimeout(tick, 3000)
-    return () => window.clearTimeout(timer.current)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer.current)
+    }
   }, [phase, setInfo, toast, info?.helper?.kind])
 
   const check = async () => {

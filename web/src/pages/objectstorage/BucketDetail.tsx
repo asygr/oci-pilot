@@ -261,7 +261,7 @@ function Files({ accountId, region, bucket, isPublic }: { accountId: string; reg
                         <button
                           className="btn btn-sm btn-ghost"
                           title="复制公开链接"
-                          onClick={() => copyText(d.public_base_url + encodeURIComponent(o.name)).then(() => toast('已复制公开链接'))}
+                          onClick={() => copyText(d.public_base_url + o.name.split('/').map(encodeURIComponent).join('/')).then(() => toast('已复制公开链接'))}
                         >
                           <Copy />
                         </button>

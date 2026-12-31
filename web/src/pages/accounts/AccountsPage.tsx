@@ -81,7 +81,11 @@ export function AccountsPage({ route }: { route: Route }) {
         if (!ok) return false
       }
       if (regions.length && !regions.includes(a.region)) return false
-      if (types.length && !types.includes(a.account_type ?? 'UNKNOWN')) return false
+      if (types.length) {
+        const t = a.account_type ?? 'UNKNOWN'
+        const ok = types.some((x) => x === t || (x === 'PAYG' && t === 'PAID'))
+        if (!ok) return false
+      }
       if (groups.length && !groups.includes((a.group || '').trim() || '__NONE__')) return false
       if (quota.includes('arm') && !((armFree(audit) ?? 0) >= 1)) return false
       if (quota.includes('storage') && !nearFull(audit)) return false

@@ -36,15 +36,16 @@ export function BlockVolumesPage({ route }: { route: Route }) {
   const [busy, setBusy] = useState(false)
 
   const ids = app.scopedIds
+  const effectiveAcc = accFilter !== 'ALL' && ids.includes(accFilter) ? accFilter : 'ALL'
   const { rows, errors, loading, progress, reload } = useFanout('block-volumes', ids, (id) => api2.listBlockVolumes(id))
   const filtered = useMemo(() => {
     const t = q.trim().toLowerCase()
     return rows.filter((r) => {
-      if (accFilter !== 'ALL' && r.account_id !== accFilter) return false
+      if (effectiveAcc !== 'ALL' && r.account_id !== effectiveAcc) return false
       if (att.length && !att.includes(r.attachment_id ? 'on' : 'off')) return false
       return !t || `${r.display_name} ${r.attached_instance_name ?? ''} ${app.accountName(r.account_id)} ${r.region}`.toLowerCase().includes(t)
     })
-  }, [rows, q, att, accFilter, app])
+  }, [rows, q, att, effectiveAcc, app])
 
   const run = async (fn: () => Promise<unknown>, ok: string) => {
     setBusy(true)

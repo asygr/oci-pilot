@@ -21,9 +21,10 @@ export function TrafficPage() {
     () => (fe.data ?? []).filter((a) => app.scopedIds.includes(a.account_id)),
     [fe.data, app.scopedIds],
   )
+  const effectiveAcc = accFilter !== 'ALL' && scopedRows.some((a) => a.account_id === accFilter) ? accFilter : 'ALL'
   const rows = useMemo(
-    () => (accFilter === 'ALL' ? scopedRows : scopedRows.filter((a) => a.account_id === accFilter)),
-    [scopedRows, accFilter],
+    () => (effectiveAcc === 'ALL' ? scopedRows : scopedRows.filter((a) => a.account_id === effectiveAcc)),
+    [scopedRows, effectiveAcc],
   )
   const total = rows.reduce((s, a) => s + a.total_bytes, 0)
   const monthStart = rows.flatMap((a) => a.regions)[0]?.month_start
@@ -37,7 +38,7 @@ export function TrafficPage() {
         actions={
           <>
             {scopedRows.length > 1 && (
-              <Select className="select input-sm w-auto" value={accFilter} onChange={(e) => setAccFilter(e.target.value)} aria-label="按账号筛选">
+              <Select className="select input-sm w-auto" value={effectiveAcc} onChange={(e) => setAccFilter(e.target.value)} aria-label="按账号筛选">
                 <option value="ALL">全部账号 ({scopedRows.length})</option>
                 {scopedRows.map((a) => (
                   <option key={a.account_id} value={a.account_id}>

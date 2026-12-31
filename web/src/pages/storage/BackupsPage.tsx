@@ -37,10 +37,11 @@ export function BackupsPage({ route }: { route: Route }) {
   const [use, setUse] = useState<DiskSource | null>(null)
   const [busy, setBusy] = useState(false)
 
+  const effectiveAcc = accFilter !== 'ALL' && ids.includes(accFilter) ? accFilter : 'ALL'
   const rows = b.rows
   const filtered = rows.filter(
     (r) =>
-      (accFilter === 'ALL' || r.account_id === accFilter) &&
+      (effectiveAcc === 'ALL' || r.account_id === effectiveAcc) &&
       (!q || `${r.display_name} ${app.accountName(r.account_id)}`.toLowerCase().includes(q.toLowerCase())),
   )
   const perAccount = useMemo(() => {

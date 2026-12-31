@@ -49,14 +49,14 @@ export function BillingPage() {
   const rows = useMemo(() => {
     return scoped
       .filter((u) => {
-        if (typeFilter === 'ALERT') return (!u.error && u.total_cost > 0) || u.risks.length > 0
+        if (typeFilter === 'ALERT') return isCharged(u) || u.risks.length > 0
         if (typeFilter === 'TRIAL') return u.account_type === 'TRIAL'
         if (typeFilter === 'PAYG') return u.account_type === 'PAYG' || u.account_type === 'PAID'
         if (typeFilter === 'FREE') return u.account_type === 'FREE'
         return true
       })
       .sort((a, b) => {
-        const score = (x: typeof a) => (x.total_cost > 0 ? 3 : x.risks.length > 0 ? 2 : x.error ? 1 : 0)
+        const score = (x: typeof a) => (isCharged(x) ? 3 : x.risks.length > 0 ? 2 : x.error ? 1 : 0)
         return score(b) - score(a) || b.total_cost - a.total_cost
       })
   }, [scoped, typeFilter])
@@ -66,7 +66,7 @@ export function BillingPage() {
   const sums = byCurrency(charged)
   const billedCount = charged.length
   const credit = okRows.filter(isCredit)
-  const riskOnlyCount = scoped.filter((u) => u.total_cost === 0 && u.risks.length > 0).length
+  const riskOnlyCount = scoped.filter((u) => !isCharged(u) && u.risks.length > 0).length
   const month = scoped[0]?.month || new Date().toISOString().slice(0, 7)
 
   const trialAccounts = useMemo(

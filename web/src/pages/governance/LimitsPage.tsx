@@ -48,7 +48,7 @@ export function LimitsPage({ route }: { route: Route }) {
     [isAll],
   )
 
-  const rowKey = (r: LimitRow) => `${r.service}/${r.name}/${r.availability_domain ?? ''}`
+  const rowKey = (r: LimitRow) => `${accountId}/${region}/${r.service}/${r.name}/${r.availability_domain ?? ''}`
   const loadUsage = async (r: LimitRow) => {
     const k = rowKey(r)
     setUsage((u) => ({ ...u, [k]: 'loading' }))

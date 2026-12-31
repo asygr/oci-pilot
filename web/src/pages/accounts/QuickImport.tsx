@@ -121,9 +121,9 @@ export function QuickImport({ onImported }: { onImported: (a: AccountSummary) =>
     if (linkRef.current && session) linkRef.current.setAttribute('href', bookmarkletHref(origin, session.token))
   }, [session, origin, method])
 
-  const done = status?.status === 'done'
+  const settled = status?.status === 'done' || status?.status === 'failed' || status?.status === 'expired'
   useEffect(() => {
-    if (!session || done) return
+    if (!session || settled) return
     let stop = false
     const poll = async () => {
       try {
@@ -144,7 +144,18 @@ export function QuickImport({ onImported }: { onImported: (a: AccountSummary) =>
       stop = true
       clearInterval(t)
     }
-  }, [session, done, onImported, toast])
+  }, [session, settled, onImported, toast])
+
+  // Cancel any still-pending quick-import session when the user closes this view.
+  const latestRef = useRef<{ token?: string; settled: boolean }>({ settled: false })
+  latestRef.current = { token: session?.token, settled }
+  useEffect(() => {
+    return () => {
+      if (latestRef.current.token && !latestRef.current.settled) {
+        api.quickImportCancel(latestRef.current.token).catch(() => {})
+      }
+    }
+  }, [])
 
   const st = status?.status
   const left = status?.expires_in ?? 1800

@@ -28,16 +28,17 @@ export function SecurityListsPage({ route }: { route: Route }) {
   const [busy, setBusy] = useState(false)
 
   const ids = app.scopedIds
+  const activeAccs = useMemo(() => accs.filter((id) => ids.includes(id)), [accs, ids])
   const { rows, errors, loading, progress, reload } = useFanout('security-lists', ids, (id) => api.listSecurityLists(id))
 
   const filtered = useMemo(() => {
     const term = q.trim().toLowerCase()
     return rows.filter((r) => {
-      if (accs.length && !accs.includes(r.account_id)) return false
+      if (activeAccs.length && !activeAccs.includes(r.account_id)) return false
       if (regions.length && !regions.includes(r.region)) return false
       return !term || `${r.display_name} ${app.accountName(r.account_id)} ${r.vcn_id}`.toLowerCase().includes(term)
     })
-  }, [rows, q, accs, regions, app])
+  }, [rows, q, activeAccs, regions, app])
 
   const isOpenAll = (r: Row) => r.ingress_rules.some((x) => x.source === '0.0.0.0/0' && String(x.protocol) === 'all')
 
@@ -127,16 +128,16 @@ export function SecurityListsPage({ route }: { route: Route }) {
       ) : (
         <div className="flex flex-col gap-4 lg:flex-row">
           <FilterPanel
-            active={accs.length + regions.length > 0}
+            active={activeAccs.length + regions.length > 0}
             onReset={() => {
               setAccs([])
               setRegions([])
             }}
           >
-            {app.scope === 'ALL' && (
+            {ids.length > 1 && (
               <FilterGroup
                 title="账号"
-                value={accs}
+                value={activeAccs}
                 onChange={setAccs}
                 options={Array.from(new Set(rows.map((r) => r.account_id))).map((id) => ({ id, label: app.accountName(id), count: rows.filter((r) => r.account_id === id).length }))}
               />

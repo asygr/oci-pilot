@@ -70,17 +70,22 @@ export function useInstanceActions(onChanged: (silent?: boolean) => void) {
     mark(inst.id, true)
     try {
       await fn()
+      return true
     } catch (e) {
       toast(`${inst.display_name}：${errMsg(e)}`, { isErr: true })
+      return false
     } finally {
       mark(inst.id, false)
     }
   }
 
   const power = (list: FleetInstance[], action: string) => {
+    if (list.length === 0) return
     const label = POWER_LABEL[action] ?? action
-    Promise.all(list.map((inst) => guard(inst, () => api.instanceAction(inst.account_id, inst.id, action, inst.region).then(() => undefined)))).then(() => {
-      toast(list.length === 1 ? `已向「${list[0].display_name}」发送${label}指令` : `已向 ${list.length} 台实例发送${label}指令`)
+    Promise.all(list.map((inst) => guard(inst, () => api.instanceAction(inst.account_id, inst.id, action, inst.region).then(() => undefined)))).then((ok) => {
+      const done = ok.filter(Boolean).length
+      if (done === 0) return
+      toast(list.length === 1 ? `已向「${list[0].display_name}」发送${label}指令` : `已向 ${done} 台实例发送${label}指令`)
       window.setTimeout(() => onChanged(true), 1500)
     })
   }

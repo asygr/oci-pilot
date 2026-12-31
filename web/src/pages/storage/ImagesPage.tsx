@@ -19,15 +19,16 @@ export function ImagesPage({ route }: { route: Route }) {
   const q = route.query.get('q') ?? ''
   const [accFilter, setAccFilter] = useState('ALL')
   const ids = app.scopedIds
+  const effectiveAcc = accFilter !== 'ALL' && ids.includes(accFilter) ? accFilter : 'ALL'
   const { rows: rawRows, errors, loading, progress, reload } = useFanout('images', ids, (id) => api2.listImages(id))
   const rows = useMemo(
     () =>
       rawRows.filter(
         (r) =>
-          (accFilter === 'ALL' || r.account_id === accFilter) &&
+          (effectiveAcc === 'ALL' || r.account_id === effectiveAcc) &&
           (!q || `${r.display_name} ${r.operating_system} ${app.accountName(r.account_id)}`.toLowerCase().includes(q.toLowerCase())),
       ),
-    [rawRows, accFilter, q, app],
+    [rawRows, effectiveAcc, q, app],
   )
   const [ren, setRen] = useState<Row | null>(null)
   const [name, setName] = useState('')
