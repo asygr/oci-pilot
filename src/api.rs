@@ -51,7 +51,17 @@ macro_rules! ensure {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("{:#}", self.0) }))).into_response()
+        let msg = format!("{:#}", self.0);
+        // Preserve upstream transient status codes so cache_middleware never caches 429 / 5xx
+        // errors for 10 minutes under HTTP 400.
+        let status = if msg.contains("HTTP 429") || msg.contains("TooManyRequests") || msg.contains("限流冷却中") {
+            StatusCode::TOO_MANY_REQUESTS
+        } else if msg.contains("HTTP 502") || msg.contains("HTTP 503") || msg.contains("HTTP 504") {
+            StatusCode::BAD_GATEWAY
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        (status, Json(json!({ "error": msg }))).into_response()
     }
 }
 

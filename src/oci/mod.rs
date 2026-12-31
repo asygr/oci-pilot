@@ -259,7 +259,10 @@ impl OciClient {
         body: Option<&Value>,
     ) -> Result<OciResponse> {
         let retries = if method == Method::GET { 3 } else { 0 };
-        let max_wait = std::time::Duration::from_secs(if method == Method::GET { 15 } else { 30 });
+        // Wait out normal cooldowns (up to 20s on reads, 60s on writes so multi-step ops like
+        // IP swaps and disk-swap rollbacks don't abort mid-way); only short-circuit when Oracle
+        // explicitly demands a much longer Retry-After.
+        let max_wait = std::time::Duration::from_secs(if method == Method::GET { 20 } else { 60 });
         let mut attempt = 0;
         let synthetic_429 = |wait: std::time::Duration| -> OciResponse {
             let secs = wait.as_secs().max(1);
@@ -297,7 +300,10 @@ impl OciClient {
                 break self.request_once(method.clone(), host, path_and_query, body).await?;
             };
             if resp.status == 429 {
-                let cool = resp.retry_after.unwrap_or(if method == Method::GET { 10 } else { 45 });
+                // Without an explicit Retry-After, keep the shared cooldown at 10s so interactive
+                // multi-step ops (swap/change-ip/rollback) wait it out cleanly; grabber keeps its
+                // own 120s+ exponential backoff on top.
+                let cool = resp.retry_after.unwrap_or(10);
                 note_cooldown(&self.account.id, cool);
                 // If Oracle asked us to cool down longer than this request's wait budget,
                 // return 429 immediately instead of hammering again before cooldown expires.

@@ -256,6 +256,7 @@ impl TaskManager {
                 Err(e) => {
                     me.update(&id2, |t| {
                         t.status = "FAILED".into();
+                        t.finished_at = Some(Utc::now().to_rfc3339());
                         t.last_error = Some(format!("{:#}", e));
                     })
                     .await;

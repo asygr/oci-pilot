@@ -517,6 +517,7 @@ impl GrabberManager {
             let Some(acc) = accounts.iter().find(|a| a.id == req.account_id).cloned() else {
                 if let Some(j) = self.jobs.write().await.get_mut(&id) {
                     j.view.status = "FAILED".into();
+                    j.view.finished_at = Some(Utc::now().to_rfc3339());
                     j.push_log("账号已删除，无法续抢".into());
                 }
                 continue;

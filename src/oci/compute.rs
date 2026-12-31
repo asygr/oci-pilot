@@ -66,7 +66,18 @@ pub async fn list_instances_enriched(client: &OciClient) -> Result<Vec<InstanceI
         let c = client.clone();
         let h = host.clone();
         set.spawn(async move {
-            let vnic = c.get(&h, &format!("/20160918/vnics/{}", vid)).await.ok()?;
+            let vnic = match c.get(&h, &format!("/20160918/vnics/{}", vid)).await {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("{:#}", e);
+                    // Ignore 404 for a VNIC detached mid-list, but surface rate-limit / upstream
+                    // errors so we never cache an IP-less instance list as HTTP 200.
+                    if msg.contains("HTTP 404") || msg.contains("NotAuthorizedOrNotFound") {
+                        return Ok(None);
+                    }
+                    return Err(e);
+                }
+            };
             let pub_ip = vnic.get("publicIp").and_then(Value::as_str).map(String::from);
             let priv_ip = vnic.get("privateIp").and_then(Value::as_str).map(String::from);
             let ipv6 = vnic
@@ -75,12 +86,16 @@ pub async fn list_instances_enriched(client: &OciClient) -> Result<Vec<InstanceI
                 .and_then(|arr| arr.first())
                 .and_then(Value::as_str)
                 .map(String::from);
-            Some((vid, pub_ip, priv_ip, ipv6))
+            Ok(Some((vid, pub_ip, priv_ip, ipv6)))
         });
     }
     while let Some(res) = set.join_next().await {
-        if let Ok(Some((vid, pub_ip, priv_ip, ipv6))) = res {
-            vnic_map.insert(vid, (pub_ip, priv_ip, ipv6));
+        match res {
+            Ok(Ok(Some((vid, pub_ip, priv_ip, ipv6)))) => {
+                vnic_map.insert(vid, (pub_ip, priv_ip, ipv6));
+            }
+            Ok(Err(e)) => return Err(e),
+            _ => {}
         }
     }
 

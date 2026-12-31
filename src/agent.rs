@@ -398,7 +398,9 @@ fn shutdown_tx() -> &'static tokio::sync::watch::Sender<bool> {
 
 /// Wake all in-flight 25s agent long-polls immediately so graceful shutdown finishes within Docker's stop window.
 pub fn begin_shutdown() {
-    let _ = shutdown_tx().send(true);
+    // send_replace updates the stored value even when zero receivers are currently subscribed,
+    // so a poll arriving during the initial flush immediately observes true instead of hanging 25s.
+    shutdown_tx().send_replace(true);
 }
 
 async fn agent_poll(State(state): State<AppState>, headers: HeaderMap) -> Response {
