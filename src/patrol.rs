@@ -72,10 +72,7 @@ pub fn update<R>(f: impl FnOnce(&mut Memory) -> R) -> R {
     if !g.1.as_os_str().is_empty()
         && let Ok(j) = serde_json::to_string(&g.0)
     {
-        let tmp = g.1.with_extension("json.tmp");
-        if std::fs::write(&tmp, j).is_ok() {
-            let _ = std::fs::rename(&tmp, &g.1);
-        }
+        let _ = crate::crypto::write_secret_file(&g.1, &j);
     }
     r
 }

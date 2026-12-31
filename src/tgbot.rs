@@ -22,6 +22,19 @@ struct Bot {
 
 const HELP: &str = "OCI Pilot 机器人\n\n/list 实例列表（点按钮操作）\n/status 账号健康\n/todo 需要处理的事\n/jobs 抢机任务\n/tasks 后台任务\n/traffic 本月出站流量\n/help 帮助";
 
+fn clip_tg(text: &str) -> String {
+    match text.char_indices().nth(3950) {
+        Some((at, _)) => format!("{}…\n（内容过长已截断）", &text[..at]),
+        None => text.to_string(),
+    }
+}
+
+/// Stable 8-char identifier for an instance OCID so callback buttons never target a different
+/// machine if the list changes or the panel restarts.
+fn inst_tag(inst_id: &str) -> String {
+    crate::crypto::sha256_hex(inst_id)[..8].to_string()
+}
+
 impl Bot {
     async fn call(&self, method: &str, body: Value) -> Result<Value> {
         let v: Value = self
@@ -29,14 +42,16 @@ impl Bot {
             .post(format!("https://api.telegram.org/bot{}/{}", self.token, method))
             .json(&body)
             .send()
-            .await?
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?
             .json()
-            .await?;
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
         Ok(v)
     }
 
     async fn send(&self, text: &str, kb: Option<Value>) {
-        let mut b = json!({ "chat_id": self.chat, "text": text, "disable_web_page_preview": true });
+        let mut b = json!({ "chat_id": self.chat, "text": clip_tg(text), "disable_web_page_preview": true });
         if let Some(k) = kb {
             b["reply_markup"] = json!({ "inline_keyboard": k });
         }
@@ -44,7 +59,7 @@ impl Bot {
     }
 
     async fn edit(&self, msg_id: i64, text: &str, kb: Option<Value>) {
-        let mut b = json!({ "chat_id": self.chat, "message_id": msg_id, "text": text, "disable_web_page_preview": true });
+        let mut b = json!({ "chat_id": self.chat, "message_id": msg_id, "text": clip_tg(text), "disable_web_page_preview": true });
         if let Some(k) = kb {
             b["reply_markup"] = json!({ "inline_keyboard": k });
         }
@@ -79,10 +94,10 @@ fn card(i: usize, it: &Item) -> String {
 
 const TG_PAGE_SIZE: usize = 10;
 
-fn card_kb(i: usize, page: usize) -> Value {
+fn card_kb(tag: &str, page: usize) -> Value {
     json!([
-        [{ "text": "▶ 开机", "callback_data": format!("a:{}:START", i) }, { "text": "⏹ 关机", "callback_data": format!("c:{}:SOFTSTOP", i) }, { "text": "🔄 重启", "callback_data": format!("c:{}:SOFTRESET", i) }],
-        [{ "text": "🌐 换 IP", "callback_data": format!("c:{}:CHANGEIP", i) }, { "text": "↻ 刷新", "callback_data": format!("i:{}", i) }, { "text": "« 列表", "callback_data": format!("list:{}", page) }]
+        [{ "text": "▶ 开机", "callback_data": format!("a:{}:START", tag) }, { "text": "⏹ 关机", "callback_data": format!("c:{}:SOFTSTOP", tag) }, { "text": "🔄 重启", "callback_data": format!("c:{}:SOFTRESET", tag) }],
+        [{ "text": "🌐 换 IP", "callback_data": format!("c:{}:CHANGEIP", tag) }, { "text": "↻ 刷新", "callback_data": format!("i:{}", tag) }, { "text": "« 列表", "callback_data": format!("list:{}", page) }]
     ])
 }
 
@@ -142,7 +157,7 @@ fn render_list_page(cache: &[Item], page: usize, failed: usize) -> (String, Valu
             it.inst.display_name,
             it.inst.public_ip.as_deref().unwrap_or("无 IP")
         ));
-        row.push(json!({ "text": format!("{}", i), "callback_data": format!("i:{}", i) }));
+        row.push(json!({ "text": format!("{}", i), "callback_data": format!("i:{}", inst_tag(&it.inst.id)) }));
         if row.len() == 5 {
             kb.push(Value::Array(std::mem::take(&mut row)));
         }
@@ -281,23 +296,25 @@ async fn handle_callback(bot: &mut Bot, st: &AppState, data: &str, msg_id: i64) 
         return;
     }
     let parts: Vec<&str> = data.split(':').collect();
-    let idx: usize = parts.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+    let tag = parts.get(1).copied().unwrap_or("");
     if bot.cache.is_empty() {
         let (items, _) = load_items(st).await;
         bot.cache = items;
     }
-    let Some(it) = idx.checked_sub(1).and_then(|i| bot.cache.get(i)).cloned() else {
-        bot.edit(msg_id, "列表已过期，请重新 /list", None).await;
+    let Some(pos) = bot.cache.iter().position(|it| inst_tag(&it.inst.id) == tag) else {
+        bot.edit(msg_id, "该实例已变更或列表已过期，请重新 /list", None).await;
         return;
     };
-    let back_page = idx.saturating_sub(1) / TG_PAGE_SIZE;
+    let idx = pos + 1;
+    let it = bot.cache[pos].clone();
+    let back_page = pos / TG_PAGE_SIZE;
     match parts[0] {
         "i" => {
             // refresh this instance
             let fresh = crate::api::instances_for(&it.acc, &Some(it.inst.region.clone())).await.ok().and_then(|l| l.into_iter().find(|x| x.id == it.inst.id));
             let it = Item { inst: fresh.unwrap_or(it.inst), acc: it.acc };
-            bot.cache[idx - 1] = it.clone();
-            bot.edit(msg_id, &card(idx, &it), Some(card_kb(idx, back_page))).await;
+            bot.cache[pos] = it.clone();
+            bot.edit(msg_id, &card(idx, &it), Some(card_kb(tag, back_page))).await;
         }
         "c" => {
             let action = parts.get(2).copied().unwrap_or("");
@@ -307,14 +324,14 @@ async fn handle_callback(bot: &mut Bot, st: &AppState, data: &str, msg_id: i64) 
                 "CHANGEIP" => "更换公网 IP",
                 _ => action,
             };
-            let kb = json!([[{ "text": format!("确认{}", label), "callback_data": format!("a:{}:{}", idx, action) }, { "text": "取消", "callback_data": format!("i:{}", idx) }]]);
+            let kb = json!([[{ "text": format!("确认{}", label), "callback_data": format!("a:{}:{}", tag, action) }, { "text": "取消", "callback_data": format!("i:{}", tag) }]]);
             bot.edit(msg_id, &format!("{}\n\n⚠️ 确认对 {} 执行「{}」？", card(idx, &it), it.inst.display_name, label), Some(kb)).await;
         }
         "a" => {
             let action = parts.get(2).copied().unwrap_or("");
             bot.edit(msg_id, &format!("{}\n\n⏳ 执行中…", card(idx, &it)), None).await;
             let r = do_action(st, &it, action).await;
-            bot.edit(msg_id, &format!("{}\n\n{}", card(idx, &it), r), Some(card_kb(idx, back_page))).await;
+            bot.edit(msg_id, &format!("{}\n\n{}", card(idx, &it), r), Some(card_kb(tag, back_page))).await;
         }
         _ => {}
     }
@@ -404,10 +421,10 @@ pub fn spawn(st: AppState) {
                         handle_text(b, &st, t).await;
                     }
                 } else if let Some(cq) = u.get("callback_query") {
-                    let _ = b.call("answerCallbackQuery", json!({ "callback_query_id": cq["id"] })).await;
                     if cq["message"]["chat"]["id"].to_string().trim_matches('"') != b.chat {
                         continue;
                     }
+                    let _ = b.call("answerCallbackQuery", json!({ "callback_query_id": cq["id"] })).await;
                     let mid = cq["message"]["message_id"].as_i64().unwrap_or(0);
                     if let Some(d) = cq["data"].as_str() {
                         handle_callback(b, &st, d, mid).await;

@@ -91,7 +91,10 @@ where
     let acc = find_account(state, id).await?;
     let base = OciClient::new(acc.clone())?;
     let regions = match region.as_deref().filter(|r| !r.is_empty() && *r != "all") {
-        Some(r) => vec![r.to_string()],
+        Some(r) => {
+            anyhow::ensure!(crate::oci::valid_region(&r.trim().to_ascii_lowercase()), "区域名称无效: {}", r);
+            vec![r.trim().to_ascii_lowercase()]
+        }
         None => acc.regions(),
     };
     let mut set = JoinSet::new();

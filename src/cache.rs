@@ -7,7 +7,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -116,10 +116,12 @@ impl ApiCache {
             let mut map = self.entries.write().await;
             map.insert(key, CacheEntry { body, stored_at: now_sec(), status });
             if map.len() > MAX_ENTRIES {
-                let mut ages: Vec<u64> = map.values().map(|e| e.stored_at).collect();
-                ages.sort_unstable();
-                let keep_from = ages[MAX_ENTRIES / 5];
-                map.retain(|_, e| e.stored_at >= keep_from);
+                let drop_n = (map.len() - MAX_ENTRIES) + (MAX_ENTRIES / 5);
+                let mut order: Vec<(u64, String)> = map.iter().map(|(k, e)| (e.stored_at, k.clone())).collect();
+                order.sort_unstable();
+                for (_, k) in order.into_iter().take(drop_n) {
+                    map.remove(&k);
+                }
             }
         }
         self.schedule_flush();
@@ -199,14 +201,9 @@ impl ApiCache {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
             };
-            if let Some(parent) = Path::new(&this.path).parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
             if let Ok(json) = serde_json::to_string(&snapshot) {
-                let tmp = this.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, json).is_ok() {
-                    let _ = std::fs::rename(&tmp, &this.path);
-                }
+                let path = this.path.clone();
+                let _ = tokio::task::spawn_blocking(move || crate::crypto::write_secret_file(&path, &json)).await;
             }
         });
     }

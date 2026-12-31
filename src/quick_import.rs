@@ -70,10 +70,13 @@ pub fn public_routes() -> Router<AppState> {
 }
 
 fn valid_origin(o: &str) -> bool {
-    (o.starts_with("https://") || o.starts_with("http://"))
+    let Some(rest) = o.strip_prefix("https://").or_else(|| o.strip_prefix("http://")) else {
+        return false;
+    };
+    !rest.is_empty()
         && o.len() < 200
+        && !rest.contains('/')
         && o.chars().all(|c| c.is_ascii_alphanumeric() || ".:/-[]_".contains(c))
-        && !o["https://".len().min(o.len())..].contains('/')
 }
 
 fn valid_token(t: &str) -> bool {
@@ -360,6 +363,9 @@ mod tests {
         assert!(valid_origin("http://127.0.0.1:8088"));
         assert!(!valid_origin("https://x.com/path"));
         assert!(!valid_origin("https://x.com';rm -rf /;'"));
+        assert!(!valid_origin("http:///evil"));
+        assert!(!valid_origin("http://"));
+        assert!(!valid_origin("https://"));
         assert!(!valid_origin("javascript:alert(1)"));
     }
 }

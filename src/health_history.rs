@@ -1,7 +1,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -97,14 +97,8 @@ impl HealthHistoryStore {
     }
 
     fn save_snapshot(&self, snapshot: &HashMap<String, AccountHealthHistory>) {
-        if let Some(parent) = Path::new(&self.path).parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(snapshot) {
-            let tmp = self.path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.path);
-            }
+            let _ = crate::crypto::write_secret_file(&self.path, &json);
         }
     }
 }

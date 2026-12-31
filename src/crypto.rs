@@ -47,14 +47,30 @@ pub fn write_secret_file(path: &Path, content: &str) -> Result<()> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p)?;
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, content)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{}.tmp.{}", stem, uuid::Uuid::new_v4().simple()));
+    let write_res = (|| -> Result<()> {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -227,6 +243,7 @@ pub fn backup_seal(password: &str, plain_json: &str) -> Result<BackupEnvelope> {
 
 pub fn backup_open(password: &str, env: &BackupEnvelope) -> Result<String> {
     anyhow::ensure!(env.format == "oci-pilot-backup", "不是 OCI Pilot 备份文件");
+    anyhow::ensure!((10_000..=1_000_000).contains(&env.iterations), "备份文件密钥派生参数异常");
     let key = pbkdf2_key(password, &B64.decode(&env.salt)?, env.iterations);
     let plain = aes_decrypt(&key, &B64.decode(&env.data)?).map_err(|_| anyhow!("备份密码错误或文件已损坏"))?;
     Ok(String::from_utf8(plain)?)
@@ -248,6 +265,9 @@ fn totp_at(secret: &[u8], counter: u64) -> u32 {
 }
 
 pub fn totp_verify(secret_b32: &str, code: &str) -> bool {
+    if secret_b32.trim().is_empty() {
+        return false;
+    }
     let code = code.trim().replace(' ', "");
     let Ok(want) = code.parse::<u32>() else { return false };
     let Ok(secret) = data_encoding::BASE32_NOPAD.decode(secret_b32.trim().to_uppercase().as_bytes()) else {

@@ -223,10 +223,10 @@ pub(crate) async fn get_client(state: &AppState, account_id: &str) -> anyhow::Re
 /// Client for a specific region (`None`/empty = the account's configured region).
 pub(crate) async fn client_in(state: &AppState, account_id: &str, region: &Option<String>) -> anyhow::Result<OciClient> {
     let c = get_client(state, account_id).await?;
-    Ok(match region.as_deref().filter(|r| !r.is_empty() && *r != "all") {
-        Some(r) => c.with_region(r),
-        None => c,
-    })
+    match region.as_deref().filter(|r| !r.is_empty() && *r != "all") {
+        Some(r) => c.try_with_region(r),
+        None => Ok(c),
+    }
 }
 
 pub(crate) async fn save(state: &AppState, cfg: &AppConfig) -> anyhow::Result<()> {
@@ -1332,14 +1332,14 @@ async fn delete_task(State(state): State<AppState>, Path(task_id): Path<String>)
 // ============================================================
 
 async fn get_notify(State(state): State<AppState>) -> ApiResult<NotifyConfig> {
-    Ok(Json(state.config.read().await.notify.clone()))
+    Ok(Json(state.config.read().await.notify.redacted()))
 }
 
 async fn update_notify(State(state): State<AppState>, Json(req): Json<NotifyConfig>) -> ApiResult<NotifyConfig> {
     let mut cfg = state.config.write().await;
-    cfg.notify = req.clone();
+    cfg.notify = cfg.notify.merge_redacted(req);
     save(&state, &cfg).await?;
-    Ok(Json(req))
+    Ok(Json(cfg.notify.redacted()))
 }
 
 async fn test_notify(State(state): State<AppState>) -> ApiResult<Value> {
@@ -2146,7 +2146,7 @@ fn no_auth_optout() -> bool {
     std::env::var("OCI_PILOT_NO_AUTH").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
 }
 
-async fn needs_setup(state: &AppState) -> bool {
+pub(crate) async fn needs_setup(state: &AppState) -> bool {
     !no_auth_optout() && !auth_enabled(state).await
 }
 
@@ -2214,9 +2214,11 @@ fn too_many(secs: u64) -> Response {
 
 /// Count a failed attempt; tell the user how many are left and alert when the IP gets locked.
 async fn login_failed(ip: &str, msg: &str, need_totp: bool) -> Response {
+    // Record the failure before sleeping so concurrent bursts cannot race past MAX_FAILS.
+    let res = crate::auth_guard::fail(ip);
     // A small fixed delay makes scripted guessing slower without hurting a human.
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-    match crate::auth_guard::fail(ip) {
+    match res {
         Some(left) if left <= 2 => (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": format!("{}，再错 {} 次将锁定 {} 分钟", msg, left, crate::auth_guard::lock_minutes()), "need_totp": need_totp })),
@@ -2311,12 +2313,14 @@ async fn auth_setup(State(state): State<AppState>, ConnectInfo(peer): ConnectInf
     if !cfg.panel_password.is_empty() {
         return (StatusCode::CONFLICT, Json(json!({ "error": "面板已经设置过密码，请直接登录" }))).into_response();
     }
-    cfg.panel_password = crypto::hash_password(&pw);
-    cfg.security.tokens.retain(|t| t.kind != "session");
-    let raw = new_session(&mut cfg);
-    if let Err(e) = save(&state, &cfg).await {
+    let mut next_cfg = cfg.clone();
+    next_cfg.panel_password = crypto::hash_password(&pw);
+    next_cfg.security.tokens.retain(|t| t.kind != "session");
+    let raw = new_session(&mut next_cfg);
+    if let Err(e) = save(&state, &next_cfg).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("保存失败：{:#}", e) }))).into_response();
     }
+    *cfg = next_cfg;
     tracing::info!("面板密码已在首次设置页设置（来自 {}）", ip);
     (StatusCode::OK, Json(json!({ "ok": true, "token": raw }))).into_response()
 }

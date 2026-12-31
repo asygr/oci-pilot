@@ -76,7 +76,7 @@ async fn post_json(client: &reqwest::Client, name: &str, url: &str, body: Value)
                 format!("{}: HTTP {} {}", name, st, t.chars().take(160).collect::<String>())
             }
         }
-        Err(e) => format!("{}: 请求失败 {}", name, e),
+        Err(e) => format!("{}: 请求失败 {}", name, e.without_url()),
     }
 }
 

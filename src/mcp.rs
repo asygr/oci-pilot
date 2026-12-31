@@ -901,6 +901,9 @@ pub fn public_routes() -> Router<AppState> {
 }
 
 async fn who(st: &AppState, h: &HeaderMap) -> Option<AiToken> {
+    if crate::api::needs_setup(st).await {
+        return None;
+    }
     let raw = h.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")?.trim();
     let hash = crypto::sha256_hex(raw);
     let mut cfg = st.config.write().await;
@@ -1182,12 +1185,19 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let st = crate::api::tests::test_state(&dir);
         let mk = |id: &str, can_act, free_exec| AiToken { id: id.into(), name: id.into(), hash: crypto::sha256_hex(id), can_act, free_exec, created_at: now(), last_used_at: None };
-        st.config.write().await.security.ai_tokens = vec![mk("look", false, false), mk("act", true, false), mk("exec", true, true)];
+        {
+            let mut cfg = st.config.write().await;
+            cfg.security.ai_tokens = vec![mk("look", false, false), mk("act", true, false), mk("exec", true, true)];
+        }
         let seen = std::sync::Arc::new(Mutex::new(vec![]));
         init(fake(seen.clone()));
         let writes = || seen.lock().unwrap().clone();
         let app = public_routes().merge(admin_routes()).with_state(st.clone());
         let press = |p: String| { let app = app.clone(); async move { app.oneshot(Request::builder().method("POST").uri(p).body(Body::empty()).unwrap()).await.unwrap().status() } };
+
+        // While the panel awaits first-run/reset password setup, AI tokens are suspended too.
+        assert_eq!(rpc(&app, "act", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await.0, StatusCode::UNAUTHORIZED);
+        st.config.write().await.panel_password = "configured".into();
 
         // protocol
         assert_eq!(rpc(&app, "nobody", json!({})).await.0, StatusCode::UNAUTHORIZED);

@@ -35,6 +35,23 @@ pub fn urlencode(s: &str) -> String {
         .collect()
 }
 
+pub fn valid_region(r: &str) -> bool {
+    let b = r.as_bytes();
+    !b.is_empty()
+        && b.len() <= 40
+        && b[0].is_ascii_lowercase()
+        && b[b.len() - 1].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+fn valid_oci_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 128
+        && host.ends_with(".oraclecloud.com")
+        && host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && !host.contains("..")
+}
+
 /// "Uocm:EU-FRANKFURT-1-AD-2" -> "AD-2"
 pub fn short_ad(ad: &str) -> String {
     ad.rsplit('-').next().map(|n| format!("AD-{}", n)).unwrap_or_else(|| ad.to_string())
@@ -108,6 +125,8 @@ pub struct OciResponse {
 
 impl OciClient {
     pub fn new(account: AccountConfig) -> Result<Self> {
+        let region = account.region.trim().to_ascii_lowercase();
+        anyhow::ensure!(valid_region(&region), "区域名称无效: {}", account.region);
         let pem = account.private_key_pem.trim();
         let private_key = RsaPrivateKey::from_pkcs8_pem(pem)
             .or_else(|_| RsaPrivateKey::from_pkcs1_pem(pem))
@@ -117,7 +136,7 @@ impl OciClient {
         let limiter = limiter_for(&account.id);
 
         Ok(Self {
-            region: account.region.clone(),
+            region,
             account,
             http,
             private_key,
@@ -128,10 +147,20 @@ impl OciClient {
     /// Same credentials, different region.
     pub fn with_region(&self, region: &str) -> Self {
         let mut c = self.clone();
-        if !region.trim().is_empty() {
-            c.region = region.trim().to_string();
+        let r = region.trim().to_ascii_lowercase();
+        if valid_region(&r) {
+            c.region = r;
         }
         c
+    }
+
+    /// Same credentials, different region, returning an error if the region name is malformed.
+    pub fn try_with_region(&self, region: &str) -> Result<Self> {
+        let r = region.trim().to_ascii_lowercase();
+        anyhow::ensure!(valid_region(&r), "区域名称无效: {}", region);
+        let mut c = self.clone();
+        c.region = r;
+        Ok(c)
     }
 
     pub fn iaas_host(&self) -> String {
@@ -209,6 +238,11 @@ impl OciClient {
         path_and_query: &str,
         body: Option<&Value>,
     ) -> Result<OciResponse> {
+        anyhow::ensure!(valid_oci_host(host), "拒绝向非 OCI 主机发请求: {}", host);
+        anyhow::ensure!(
+            path_and_query.starts_with('/') && !path_and_query.starts_with("//") && !path_and_query.contains(['\r', '\n', '#']),
+            "OCI 请求路径无效"
+        );
         let date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
         let method_lower = method.as_str().to_ascii_lowercase();
         let request_target = format!("{} {}", method_lower, path_and_query);
@@ -374,5 +408,26 @@ impl OciClient {
             bail!("OCI DELETE {} failed (HTTP {}): {}", path, resp.status, resp.body);
         }
         Ok(resp.body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn region_and_host_validation() {
+        assert!(valid_region("eu-frankfurt-1"));
+        assert!(valid_region("ap-osaka-1"));
+        assert!(!valid_region(""));
+        assert!(!valid_region("x@evil.com/hook#"));
+        assert!(!valid_region("eu-frankfurt-1.evil.com"));
+        assert!(!valid_region("../etc"));
+
+        assert!(valid_oci_host("iaas.eu-frankfurt-1.oraclecloud.com"));
+        assert!(valid_oci_host("limits.ap-tokyo-1.oci.oraclecloud.com"));
+        assert!(!valid_oci_host("iaas.x@evil.com/hook#.oraclecloud.com"));
+        assert!(!valid_oci_host("evil.com"));
+        assert!(!valid_oci_host("iaas..oraclecloud.com"));
     }
 }

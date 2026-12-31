@@ -176,11 +176,18 @@ pub async fn change_public_ip(client: &OciClient, instance_id: &str) -> Result<C
         .await?;
 
     if existing.ok {
+        let lifetime = existing.body.get("lifetime").and_then(Value::as_str).unwrap_or("");
         old_ip = existing
             .body
             .get("ipAddress")
             .and_then(Value::as_str)
             .map(String::from);
+        if lifetime.eq_ignore_ascii_case("RESERVED") {
+            bail!(
+                "当前绑定的是保留公网 IP（{}），不能直接释放。请先在「网络 → 保留 IP」解绑后再更换临时 IP",
+                old_ip.as_deref().unwrap_or("未知")
+            );
+        }
         if let Some(pub_id) = existing.body.get("id").and_then(Value::as_str) {
             client
                 .delete(&host, &format!("/20160918/publicIps/{}", pub_id))
@@ -443,30 +450,54 @@ pub async fn enable_ipv6_for_instance(client: &OciClient, instance_id: &str) -> 
     }))
 }
 
-/// One-click open all ingress and egress traffic (0.0.0.0/0, protocol = all) on a Security List.
+/// One-click open all IPv4 ingress and egress traffic (0.0.0.0/0, protocol = all) on a Security List,
+/// preserving existing IPv6 and custom rules instead of wiping them.
 pub async fn open_all_ports(client: &OciClient, security_list_id: &str) -> Result<Value> {
-    let body = json!({
-        "ingressSecurityRules": [
-            {
-                "protocol": "all",
-                "source": "0.0.0.0/0",
-                "sourceType": "CIDR_BLOCK",
-                "isStateless": false,
-                "description": "Allow all ingress (OCI Pilot)"
-            }
-        ],
-        "egressSecurityRules": [
-            {
-                "protocol": "all",
-                "destination": "0.0.0.0/0",
-                "destinationType": "CIDR_BLOCK",
-                "isStateless": false,
-                "description": "Allow all egress (OCI Pilot)"
-            }
-        ]
-    });
+    let host = client.iaas_host();
     let path = format!("/20160918/securityLists/{}", security_list_id);
-    client.put(&client.iaas_host(), &path, &body).await
+    let current = client.get(&host, &path).await?;
+    let mut ingress = current
+        .get("ingressSecurityRules")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut egress = current
+        .get("egressSecurityRules")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let has_all_in = ingress.iter().any(|r| {
+        r.get("protocol").and_then(Value::as_str) == Some("all")
+            && r.get("source").and_then(Value::as_str) == Some("0.0.0.0/0")
+    });
+    if !has_all_in {
+        ingress.push(json!({
+            "protocol": "all",
+            "source": "0.0.0.0/0",
+            "sourceType": "CIDR_BLOCK",
+            "isStateless": false,
+            "description": "Allow all ingress (OCI Pilot)"
+        }));
+    }
+    let has_all_out = egress.iter().any(|r| {
+        r.get("protocol").and_then(Value::as_str) == Some("all")
+            && r.get("destination").and_then(Value::as_str) == Some("0.0.0.0/0")
+    });
+    if !has_all_out {
+        egress.push(json!({
+            "protocol": "all",
+            "destination": "0.0.0.0/0",
+            "destinationType": "CIDR_BLOCK",
+            "isStateless": false,
+            "description": "Allow all egress (OCI Pilot)"
+        }));
+    }
+    let body = json!({
+        "ingressSecurityRules": ingress,
+        "egressSecurityRules": egress
+    });
+    client.put(&host, &path, &body).await
 }
 
 /// Append a single custom TCP/UDP ingress rule to a Security List.

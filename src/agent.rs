@@ -195,6 +195,24 @@ impl AgentHub {
     }
 
     async fn dispatch(&self, agent_id: &str, task: AgentTask, timeout: Duration) -> Result<AgentTaskResult> {
+        struct PendingGuard<'a> {
+            pending: &'a Mutex<HashMap<String, (String, oneshot::Sender<AgentTaskResult>)>>,
+            req_id: Option<String>,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.req_id.take() {
+                    if let Ok(mut map) = self.pending.try_lock() {
+                        map.remove(&id);
+                    } else {
+                        let id2 = id.clone();
+                        tokio::spawn(async move {
+                            hub().pending.lock().await.remove(&id2);
+                        });
+                    }
+                }
+            }
+        }
         let req_id = task.req_id().to_string();
         let tx = {
             let map = self.live.read().await;
@@ -206,17 +224,17 @@ impl AgentHub {
         };
         let (res_tx, res_rx) = oneshot::channel();
         self.pending.lock().await.insert(req_id.clone(), (agent_id.to_string(), res_tx));
+        let mut guard = PendingGuard { pending: &self.pending, req_id: Some(req_id.clone()) };
         if tx.send(task).await.is_err() {
-            self.pending.lock().await.remove(&req_id);
             return Err(anyhow!("发送任务到 Agent 失败"));
         }
         match tokio::time::timeout(timeout, res_rx).await {
-            Ok(Ok(res)) => Ok(res),
-            Ok(Err(_)) => Err(anyhow!("Agent 连接中断")),
-            Err(_) => {
-                self.pending.lock().await.remove(&req_id);
-                Err(anyhow!("Agent 执行超时"))
+            Ok(Ok(res)) => {
+                guard.req_id = None;
+                Ok(res)
             }
+            Ok(Err(_)) => Err(anyhow!("Agent 连接中断")),
+            Err(_) => Err(anyhow!("Agent 执行超时")),
         }
     }
 
@@ -336,19 +354,36 @@ async fn authenticate_agent(state: &AppState, headers: &HeaderMap) -> Option<Age
 async fn agent_heartbeat(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(metrics): Json<AgentMetrics>,
+    Json(mut metrics): Json<AgentMetrics>,
 ) -> Response {
     let Some(node) = authenticate_agent(&state, &headers).await else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid agent token" }))).into_response();
     };
-    crate::agent_history::record(&node.id, &metrics);
-    if let Some(iid) = metrics.instance_id.as_ref().filter(|i| node.instance_id.as_ref() != Some(i)) {
-        let mut cfg = state.config.write().await;
-        if let Some(n) = cfg.agents.iter_mut().find(|n| n.id == node.id) {
-            n.instance_id = Some(iid.clone());
+    // Prevent a compromised agent from claiming another node's or another account's instance_id.
+    if let Some(iid) = metrics.instance_id.clone() {
+        let valid_ocid = iid.starts_with("ocid1.instance.")
+            && iid.len() <= 160
+            && iid.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        let owner_conflict = crate::patrol::machine(&iid)
+            .is_some_and(|m| node.account_id.as_deref().is_some_and(|acc| m.account_id != acc));
+        let already_bound = node.instance_id.as_deref().is_some_and(|cur| cur != iid);
+        if !valid_ocid || owner_conflict || already_bound {
+            metrics.instance_id = node.instance_id.clone();
+        } else if node.instance_id.is_none() {
+            let mut cfg = state.config.write().await;
+            let claimed_by_other = cfg
+                .agents
+                .iter()
+                .any(|n| n.id != node.id && n.instance_id.as_deref() == Some(iid.as_str()));
+            if claimed_by_other {
+                metrics.instance_id = None;
+            } else if let Some(n) = cfg.agents.iter_mut().find(|n| n.id == node.id) {
+                n.instance_id = Some(iid);
+                let _ = save(&state, &cfg).await;
+            }
         }
-        let _ = save(&state, &cfg).await;
     }
+    crate::agent_history::record(&node.id, &metrics);
     hub().upsert_heartbeat(&node.id, node.account_id, metrics).await;
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
@@ -531,18 +566,35 @@ echo "agent installed"
     )
 }
 
+/// Check that a panel URL is syntactically safe for shell/systemd interpolation.
+fn safe_panel_url(raw: &str) -> Result<String> {
+    let s = raw.trim().trim_end_matches('/');
+    anyhow::ensure!(!s.is_empty(), "缺少面板地址");
+    anyhow::ensure!(s.len() <= 200, "面板地址过长");
+    let rest = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .ok_or_else(|| anyhow!("面板地址要以 http:// 或 https:// 开头"))?;
+    anyhow::ensure!(!rest.is_empty(), "面板地址缺少主机名");
+    anyhow::ensure!(
+        rest.bytes().all(|b| b.is_ascii_alphanumeric() || b".:-/_[]".contains(&b)) && !rest.starts_with('/'),
+        "面板地址包含非法字符"
+    );
+    Ok(s.to_string())
+}
+
 /// The panel URL an agent should call home to; refuses addresses a remote machine cannot reach.
 pub fn public_server_url(raw: Option<&str>) -> Result<String> {
-    let s = raw.map(|s| s.trim().trim_end_matches('/')).filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("缺少面板地址"))?;
-    anyhow::ensure!(s.starts_with("http://") || s.starts_with("https://"), "面板地址要以 http:// 或 https:// 开头");
+    let s = safe_panel_url(raw.unwrap_or(""))?;
     let host = s.split("://").nth(1).unwrap_or("").split(['/', ':']).next().unwrap_or("");
-    let private = host == "localhost"
+    let private = host.is_empty()
+        || host == "localhost"
         || host.starts_with("127.")
         || host.starts_with("10.")
         || host.starts_with("192.168.")
         || (host.starts_with("172.") && host.split('.').nth(1).and_then(|x| x.parse::<u8>().ok()).is_some_and(|x| (16..=31).contains(&x)));
     anyhow::ensure!(!private, "当前用内网地址（{}）打开面板，服务器连不回来；请用公网地址打开面板后再操作", s);
-    Ok(s.to_string())
+    Ok(s)
 }
 
 /// Reuse the node that last reported from `ip` (so a reinstalled machine keeps its entry),
@@ -706,12 +758,11 @@ async fn create_agent(State(state): State<AppState>, Json(req): Json<CreateAgent
         }
     };
     let token = node.token.clone();
-    let srv = req
-        .server_url
-        .as_deref()
-        .map(|s| s.trim().trim_end_matches('/'))
-        .filter(|s| !s.is_empty())
-        .unwrap_or("https://YOUR_PANEL_URL");
+    let srv_owned = match req.server_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => safe_panel_url(raw)?,
+        None => "https://YOUR_PANEL_URL".to_string(),
+    };
+    let srv = srv_owned.as_str();
     let no_exec = if req.allow_exec { "" } else { " --no-exec" };
     let run_cmd = format!("oci-pilot agent --server '{}' --token '{}'{}", srv, token, no_exec);
     let install_cmd = format!("bash <<'OCIPILOT'\n{}OCIPILOT", install_script(srv, &token, req.allow_exec));
@@ -881,6 +932,22 @@ pub async fn run_agent(server: String, token: String, no_exec: bool) -> Result<(
     }
 }
 
+/// Only allow the agent proxy to forward HTTPS calls to official Oracle Cloud API endpoints.
+fn allowed_proxy_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return false;
+    }
+    authority.ends_with(".oraclecloud.com")
+        && authority.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && !authority.contains("..")
+}
+
+const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 async fn execute_task(http: &reqwest::Client, task: AgentTask, no_exec: bool) -> (String, AgentTaskResult) {
     match task {
         AgentTask::Exec { req_id, .. } if no_exec => (
@@ -900,6 +967,17 @@ async fn execute_task(http: &reqwest::Client, task: AgentTask, no_exec: bool) ->
             headers,
             body,
         } => {
+            if !allowed_proxy_url(&url) {
+                return (
+                    req_id,
+                    AgentTaskResult::HttpProxy {
+                        status: 0,
+                        body: String::new(),
+                        next_page: None,
+                        error: Some("拒绝代理非 Oracle Cloud HTTPS 地址".into()),
+                    },
+                );
+            }
             let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
             let mut rb = http.request(m, &url);
             for (k, v) in headers {
@@ -911,15 +989,36 @@ async fn execute_task(http: &reqwest::Client, task: AgentTask, no_exec: bool) ->
                 rb = rb.body(b);
             }
             let res = match rb.send().await {
-                Ok(r) => {
+                Ok(mut r) => {
                     let status = r.status().as_u16();
                     let next_page = r.headers().get("opc-next-page").and_then(|v| v.to_str().ok()).map(String::from);
-                    let text = r.text().await.unwrap_or_default();
-                    AgentTaskResult::HttpProxy {
-                        status,
-                        body: text,
-                        next_page,
-                        error: None,
+                    let mut buf = Vec::new();
+                    let mut too_big = false;
+                    let mut read_err = None;
+                    while let Some(chunk) = match r.chunk().await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            read_err = Some(e.to_string());
+                            None
+                        }
+                    } {
+                        if buf.len().saturating_add(chunk.len()) > MAX_PROXY_BODY_BYTES {
+                            too_big = true;
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    if let Some(e) = read_err {
+                        AgentTaskResult::HttpProxy { status: 0, body: String::new(), next_page: None, error: Some(e) }
+                    } else if too_big {
+                        AgentTaskResult::HttpProxy { status: 0, body: String::new(), next_page: None, error: Some("代理响应体超过 32 MB 限制".into()) }
+                    } else {
+                        AgentTaskResult::HttpProxy {
+                            status,
+                            body: String::from_utf8_lossy(&buf).into_owned(),
+                            next_page,
+                            error: None,
+                        }
                     }
                 }
                 Err(e) => AgentTaskResult::HttpProxy {
@@ -937,28 +1036,43 @@ async fn execute_task(http: &reqwest::Client, task: AgentTask, no_exec: bool) ->
             timeout_sec,
         } => {
             let start = Instant::now();
-            let fut = tokio::process::Command::new("sh").arg("-c").arg(&command).output();
-            let res = match tokio::time::timeout(Duration::from_secs(timeout_sec), fut).await {
-                Ok(Ok(out)) => AgentTaskResult::Exec {
-                    exit_code: out.status.code().unwrap_or(-1),
-                    stdout: String::from_utf8_lossy(&out.stdout).chars().take(16000).collect(),
-                    stderr: String::from_utf8_lossy(&out.stderr).chars().take(8000).collect(),
-                    duration_ms: start.elapsed().as_millis() as u64,
-                    error: None,
-                },
-                Ok(Err(e)) => AgentTaskResult::Exec {
+            let child = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(&command)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn();
+            let res = match child {
+                Err(e) => AgentTaskResult::Exec {
                     exit_code: -1,
                     stdout: String::new(),
                     stderr: String::new(),
                     duration_ms: start.elapsed().as_millis() as u64,
                     error: Some(e.to_string()),
                 },
-                Err(_) => AgentTaskResult::Exec {
-                    exit_code: -1,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    duration_ms: start.elapsed().as_millis() as u64,
-                    error: Some(format!("命令执行超时（>{}s）", timeout_sec)),
+                Ok(child) => match tokio::time::timeout(Duration::from_secs(timeout_sec), child.wait_with_output()).await {
+                    Ok(Ok(out)) => AgentTaskResult::Exec {
+                        exit_code: out.status.code().unwrap_or(-1),
+                        stdout: String::from_utf8_lossy(&out.stdout).chars().take(16000).collect(),
+                        stderr: String::from_utf8_lossy(&out.stderr).chars().take(8000).collect(),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        error: None,
+                    },
+                    Ok(Err(e)) => AgentTaskResult::Exec {
+                        exit_code: -1,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        error: Some(e.to_string()),
+                    },
+                    Err(_) => AgentTaskResult::Exec {
+                        exit_code: -1,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        error: Some(format!("命令执行超时（>{}s）", timeout_sec)),
+                    },
                 },
             };
             (req_id, res)

@@ -30,16 +30,26 @@ struct Entry {
 
 static ATTEMPTS: LazyLock<Mutex<HashMap<String, Entry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Max tracked IPs in memory to prevent unbounded HashMap growth under spoofed floods.
+const MAX_TRACKED_IPS: usize = 4096;
+
 /// The caller's IP. Forwarding headers are trusted only when the TCP peer is local
 /// (cloudflared, Caddy, Nginx on the same host); a direct client cannot spoof them.
+/// Prefer the rightmost X-Forwarded-For entry (appended by the local proxy) or X-Real-IP
+/// over CF-Connecting-IP (which Nginx/Caddy pass through unchanged unless stripped), and
+/// parse strictly as an IpAddr so arbitrary header text can never enter logs or lock maps.
 pub fn client_ip(peer: SocketAddr, headers: &HeaderMap) -> String {
     if peer.ip().is_loopback() {
+        let parse_ip = |s: &str| s.trim().parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string());
         let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty());
-        if let Some(ip) = h("cf-connecting-ip").or_else(|| h("x-real-ip")) {
-            return ip.to_string();
+        if let Some(ip) = h("x-real-ip").and_then(parse_ip) {
+            return ip;
         }
-        if let Some(first) = h("x-forwarded-for").and_then(|v| v.split(',').next()).map(str::trim).filter(|s| !s.is_empty()) {
-            return first.to_string();
+        if let Some(last) = h("x-forwarded-for").and_then(|v| v.rsplit(',').find_map(parse_ip)) {
+            return last;
+        }
+        if let Some(ip) = h("cf-connecting-ip").and_then(parse_ip) {
+            return ip;
         }
     }
     peer.ip().to_string()
@@ -47,7 +57,7 @@ pub fn client_ip(peer: SocketAddr, headers: &HeaderMap) -> String {
 
 /// `Err(seconds)` while the IP is locked out.
 pub fn check(ip: &str) -> Result<(), u64> {
-    let mut map = ATTEMPTS.lock().unwrap();
+    let mut map = ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     map.retain(|_, e| e.locked_until.map(|t| t > now).unwrap_or(false) || now.duration_since(e.first) < WINDOW);
     match map.get(ip).and_then(|e| e.locked_until) {
@@ -58,8 +68,16 @@ pub fn check(ip: &str) -> Result<(), u64> {
 
 /// Record a failure. Returns `Some(remaining_attempts)` or `None` when this failure locked the IP.
 pub fn fail(ip: &str) -> Option<u32> {
-    let mut map = ATTEMPTS.lock().unwrap();
+    let mut map = ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
+    if map.len() >= MAX_TRACKED_IPS && !map.contains_key(ip) {
+        map.retain(|_, e| e.locked_until.map(|t| t > now).unwrap_or(false) || now.duration_since(e.first) < WINDOW);
+        if map.len() >= MAX_TRACKED_IPS
+            && let Some(oldest) = map.iter().min_by_key(|(_, e)| e.first).map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
     let e = map.entry(ip.to_string()).or_insert(Entry { fails: 0, first: now, locked_until: None });
     if now.duration_since(e.first) >= WINDOW {
         *e = Entry { fails: 0, first: now, locked_until: None };
@@ -74,7 +92,7 @@ pub fn fail(ip: &str) -> Option<u32> {
 }
 
 pub fn success(ip: &str) {
-    ATTEMPTS.lock().unwrap().remove(ip);
+    ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner()).remove(ip);
 }
 
 pub fn lock_minutes() -> u64 {

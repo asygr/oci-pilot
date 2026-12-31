@@ -68,12 +68,17 @@ done <<LIST
 $(lsblk -nrpo NAME,FSTYPE "/dev/$D")
 LIST
 [ -n "$R" ] || { echo "在磁盘上没找到 Linux 系统分区"; exit 1; }
+R_REAL=$(cd -P "$R" && pwd) || exit 1
 n=0
 while IFS=: read -r u _ uid gid _ home shell; do
   [ "$uid" = 0 ] || { [ "$uid" -ge 1000 ] && [ "$uid" -lt 60000 ]; } || continue
   case "$shell" in */nologin|*/false|'') continue ;; esac
+  case "$home" in /*) ;; *) continue ;; esac
+  case "$home" in *'/..'*|*'../'*) continue ;; esac
   h="$R$home"; s="$h/.ssh"; f="$s/authorized_keys"
   [ "$home" != / ] && [ -d "$h" ] || continue
+  H_REAL=$(cd -P "$h" 2>/dev/null && pwd) || continue
+  case "$H_REAL" in "$R_REAL"/*) ;; *) continue ;; esac
   if [ -L "$h" ] || [ -L "$s" ] || [ -L "$f" ]; then continue; fi
   if [ ! -d "$s" ]; then mkdir "$s" && chown "$uid:$gid" "$s" && chmod 700 "$s" || continue; fi
   if [ ! -e "$f" ]; then
@@ -91,7 +96,8 @@ sync
 umount "$M" || { echo "卸载磁盘失败"; exit 1; }
 echo OCIPILOT_KEY_WRITTEN
 "#;
-    format!("BEFORE='{}'\nKEY='{}'\n{}", before, public_key.trim(), BODY)
+    let safe_key = public_key.trim().replace(['\r', '\n'], "").replace('\'', "'\\''");
+    format!("BEFORE='{}'\nKEY='{}'\n{}", before, safe_key, BODY)
 }
 
 /// Disk names from LIST_DISKS, padded with spaces.

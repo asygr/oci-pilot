@@ -93,14 +93,8 @@ fn push_log(v: &mut TaskView, msg: impl Into<String>) {
 impl TaskManager {
     async fn persist(&self) {
         let list: Vec<TaskView> = self.tasks.read().await.values().map(|e| e.view.clone()).collect();
-        if let Some(p) = self.path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
         if let Ok(j) = serde_json::to_string_pretty(&list) {
-            let tmp = self.path.with_extension("json.tmp");
-            if fs::write(&tmp, j).is_ok() {
-                let _ = fs::rename(&tmp, &self.path);
-            }
+            let _ = crate::crypto::write_secret_file(&self.path, &j);
         }
     }
 

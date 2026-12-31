@@ -194,6 +194,44 @@ pub fn redact_proxy(p: &str) -> String {
     p.to_string()
 }
 
+pub const SECRET_MASK: &str = "••••••••";
+
+impl NotifyConfig {
+    pub fn redacted(&self) -> Self {
+        let mask = |s: &str| if s.trim().is_empty() { String::new() } else { SECRET_MASK.to_string() };
+        Self {
+            telegram_bot_token: mask(&self.telegram_bot_token),
+            webhook_url: mask(&self.webhook_url),
+            bark_url: mask(&self.bark_url),
+            serverchan_key: mask(&self.serverchan_key),
+            pushplus_token: mask(&self.pushplus_token),
+            dingtalk_webhook: mask(&self.dingtalk_webhook),
+            feishu_webhook: mask(&self.feishu_webhook),
+            wecom_webhook: mask(&self.wecom_webhook),
+            smtp_password: mask(&self.smtp_password),
+            ..self.clone()
+        }
+    }
+
+    pub fn merge_redacted(&self, mut next: Self) -> Self {
+        let keep = |incoming: &mut String, cur: &str| {
+            if incoming.trim() == SECRET_MASK {
+                *incoming = cur.to_string();
+            }
+        };
+        keep(&mut next.telegram_bot_token, &self.telegram_bot_token);
+        keep(&mut next.webhook_url, &self.webhook_url);
+        keep(&mut next.bark_url, &self.bark_url);
+        keep(&mut next.serverchan_key, &self.serverchan_key);
+        keep(&mut next.pushplus_token, &self.pushplus_token);
+        keep(&mut next.dingtalk_webhook, &self.dingtalk_webhook);
+        keep(&mut next.feishu_webhook, &self.feishu_webhook);
+        keep(&mut next.wecom_webhook, &self.wecom_webhook);
+        keep(&mut next.smtp_password, &self.smtp_password);
+        next
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NotifyConfig {
     #[serde(default)]
@@ -575,6 +613,14 @@ pub fn load_config(path: &Path) -> Result<AppConfig> {
     }
     cfg.security.totp_secret = crate::crypto::open(&cfg.security.totp_secret)?;
     cfg.notify.smtp_password = crate::crypto::open(&cfg.notify.smtp_password)?;
+    cfg.notify.telegram_bot_token = crate::crypto::open(&cfg.notify.telegram_bot_token)?;
+    cfg.notify.webhook_url = crate::crypto::open(&cfg.notify.webhook_url)?;
+    cfg.notify.bark_url = crate::crypto::open(&cfg.notify.bark_url)?;
+    cfg.notify.serverchan_key = crate::crypto::open(&cfg.notify.serverchan_key)?;
+    cfg.notify.pushplus_token = crate::crypto::open(&cfg.notify.pushplus_token)?;
+    cfg.notify.dingtalk_webhook = crate::crypto::open(&cfg.notify.dingtalk_webhook)?;
+    cfg.notify.feishu_webhook = crate::crypto::open(&cfg.notify.feishu_webhook)?;
+    cfg.notify.wecom_webhook = crate::crypto::open(&cfg.notify.wecom_webhook)?;
     for p in &mut cfg.automation.dns_providers {
         p.secret = crate::crypto::open(&p.secret)?;
     }
@@ -620,6 +666,14 @@ pub fn sealed_json(cfg: &AppConfig) -> Result<String> {
     }
     out.security.totp_secret = crate::crypto::seal(&out.security.totp_secret)?;
     out.notify.smtp_password = crate::crypto::seal(&out.notify.smtp_password)?;
+    out.notify.telegram_bot_token = crate::crypto::seal(&out.notify.telegram_bot_token)?;
+    out.notify.webhook_url = crate::crypto::seal(&out.notify.webhook_url)?;
+    out.notify.bark_url = crate::crypto::seal(&out.notify.bark_url)?;
+    out.notify.serverchan_key = crate::crypto::seal(&out.notify.serverchan_key)?;
+    out.notify.pushplus_token = crate::crypto::seal(&out.notify.pushplus_token)?;
+    out.notify.dingtalk_webhook = crate::crypto::seal(&out.notify.dingtalk_webhook)?;
+    out.notify.feishu_webhook = crate::crypto::seal(&out.notify.feishu_webhook)?;
+    out.notify.wecom_webhook = crate::crypto::seal(&out.notify.wecom_webhook)?;
     for p in &mut out.automation.dns_providers {
         p.secret = crate::crypto::seal(&p.secret)?;
     }
@@ -633,19 +687,8 @@ pub fn sealed_json(cfg: &AppConfig) -> Result<String> {
 }
 
 pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let json = sealed_json(cfg)?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::crypto::write_secret_file(path, &json)
 }
 
 /// Parse a standard OCI INI config snippet (`[DEFAULT]\nuser=...\nfingerprint=...`)

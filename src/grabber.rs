@@ -225,6 +225,12 @@ impl Default for GrabberManager {
         if let Ok(raw) = fs::read_to_string(&store_path)
             && let Ok(saved) = serde_json::from_str::<Vec<GrabJobView>>(&raw) {
                 for mut v in saved {
+                    if let Some(req) = v.request.as_mut()
+                        && let Some(ag) = req.agent.as_mut()
+                        && let Ok(plain) = crate::crypto::open(&ag.token)
+                    {
+                        ag.token = plain;
+                    }
                     if v.status == "RUNNING" && v.request.is_none() {
                         v.status = "STOPPED".to_string();
                         v.next_retry_at = None;
@@ -393,16 +399,24 @@ impl GrabberManager {
     async fn persist(&self) {
         let views: Vec<GrabJobView> = {
             let g = self.jobs.read().await;
-            g.values().map(|s| s.view.clone()).collect()
+            g.values()
+                .map(|s| {
+                    let mut v = s.view.clone();
+                    if let Some(req) = v.request.as_mut() {
+                        if !matches!(v.status.as_str(), "RUNNING" | "QUEUED") {
+                            req.agent = None;
+                        } else if let Some(ag) = req.agent.as_mut()
+                            && let Ok(sealed) = crate::crypto::seal(&ag.token)
+                        {
+                            ag.token = sealed;
+                        }
+                    }
+                    v
+                })
+                .collect()
         };
-        if let Some(parent) = self.store_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(&views) {
-            let tmp = self.store_path.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.store_path);
-            }
+            let _ = crate::crypto::write_secret_file(&self.store_path, &json);
         }
     }
 
@@ -600,7 +614,11 @@ impl GrabberManager {
                 }
             }
         });
-        if let Some(j) = self.jobs.write().await.get_mut(&id) {
+        if let Some(j) = self.jobs.write().await.get_mut(&id)
+            && j.view.status == expect
+            && j.handle.is_none()
+            && !handle.is_finished()
+        {
             j.handle = Some(handle);
         }
     }
@@ -930,6 +948,9 @@ impl GrabberManager {
         loop {
             for (spec, image_id) in &p.specs {
                 for ad in &p.ads {
+                    if !self.jobs.read().await.get(id).is_some_and(|j| j.view.status == "RUNNING") {
+                        return None;
+                    }
                     *attempt += 1;
                     let mut payload = json!({
                         "availabilityDomain": ad,
@@ -1022,11 +1043,18 @@ impl GrabberManager {
         let path = format!("/20160918/instances/{}", inst_id);
         let base = client;
         loop {
+            if !self.jobs.read().await.get(id).is_some_and(|j| j.view.status == "RUNNING") {
+                return None;
+            }
             let client = &crate::lifecycle::fresh(base).await;
             let inst = match get_instance(client, inst_id).await {
                 Ok(i) => i,
                 Err(e) if ["HTTP 401", "HTTP 403"].iter().any(|c| format!("{:#}", e).contains(c)) => {
                     self.fail(id, "Oracle 拒绝了这个账号的密钥，任务停止".to_string()).await;
+                    return None;
+                }
+                Err(e) if format!("{:#}", e).contains("HTTP 404") => {
+                    self.fail(id, "实例不存在或已被删除，升配任务停止".to_string()).await;
                     return None;
                 }
                 Err(e) => {
@@ -1196,17 +1224,34 @@ impl GrabberManager {
         self.persist().await;
         let mut post_notes = Vec::new();
         if req.post_open_ports {
-            let line = match network::list_security_lists(client).await {
-                Ok(lists) => {
-                    let mut opened = 0usize;
-                    for sl in lists {
-                        if network::open_all_ports(client, &sl.id).await.is_ok() {
-                            opened += 1;
-                        }
-                    }
-                    format!("🛡️ 已自动放通 {} 个安全列表全端口", opened)
+            let subnet_sl_ids: Vec<String> = async {
+                let mut sid = req.subnet_id.clone().filter(|s| !s.trim().is_empty());
+                if sid.is_none()
+                    && let Ok(vnics) = crate::oci::vnic::list_vnics(client, inst_id).await
+                {
+                    sid = vnics.into_iter().find_map(|v| (!v.subnet_id.is_empty()).then_some(v.subnet_id));
                 }
-                Err(e) => format!("⚠️ 自动放通安全组失败: {:#}", e),
+                if let Some(sid) = sid
+                    && let Ok(subs) = network::list_subnets(client).await
+                    && let Some(sub) = subs.into_iter().find(|s| s.id == sid)
+                    && !sub.security_list_ids.is_empty()
+                {
+                    return Ok::<Vec<String>, anyhow::Error>(sub.security_list_ids);
+                }
+                Ok(network::list_security_lists(client).await?.into_iter().map(|s| s.id).collect())
+            }
+            .await
+            .unwrap_or_default();
+            let line = if subnet_sl_ids.is_empty() {
+                "⚠️ 未找到实例关联的安全列表，跳过自动放通".to_string()
+            } else {
+                let mut opened = 0usize;
+                for sl_id in subnet_sl_ids {
+                    if network::open_all_ports(client, &sl_id).await.is_ok() {
+                        opened += 1;
+                    }
+                }
+                format!("🛡️ 已自动放通实例所在子网的 {} 个安全列表全端口", opened)
             };
             post_notes.push(line.clone());
             self.log(id, line).await;

@@ -61,6 +61,7 @@ pub async fn ssh_run(ssh: &Ssh, script: &str, timeout: Duration) -> Result<Outpu
             .args(["-p", &ssh.port.to_string()])
             .args(["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "BatchMode=yes"])
             .args(["-o", "ConnectTimeout=12", "-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR", "-o", "IdentitiesOnly=yes"])
+            .arg("--")
             .arg(format!("{}@{}", user, ssh.host))
             .arg(remote)
             .stdin(Stdio::piped())
@@ -70,7 +71,12 @@ pub async fn ssh_run(ssh: &Ssh, script: &str, timeout: Duration) -> Result<Outpu
             .spawn()
             .context("启动 ssh 失败")?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(script.as_bytes()).await?;
+            // Ignore BrokenPipe so an early auth failure (exit 255) still falls through to the next user.
+            if let Err(e) = stdin.write_all(script.as_bytes()).await
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(e.into());
+            }
         }
         let out = tokio::time::timeout(timeout, child.wait_with_output())
             .await
@@ -123,8 +129,9 @@ impl Via {
 pub async fn run_via(via: &Via, script: &str, timeout: Duration) -> Result<Output> {
     match via {
         Via::Agent(agent) => {
-            // The agent runs `sh -c`; hand the script to bash as a quoted heredoc.
-            let cmd = format!("bash <<'OCIPILOT_SCRIPT'\n{}\nOCIPILOT_SCRIPT", script);
+            // The agent runs `sh -c`; hand the script to bash with a random heredoc delimiter.
+            let mark = format!("OCIPILOT_SCRIPT_{}", uuid::Uuid::new_v4().simple());
+            let cmd = format!("bash <<'{mark}'\n{script}\n{mark}");
             let (code, out, err) = crate::agent::hub().exec(agent, &cmd, timeout.as_secs()).await?;
             Ok(Output { user: "root".into(), code, text: format!("{}{}", out, err) })
         }
