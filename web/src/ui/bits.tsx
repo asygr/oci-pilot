@@ -364,10 +364,12 @@ export function ErrorsBanner({
   errors,
   label,
   onRetry,
+  onRetryAccount,
 }: {
   errors: { label?: string; account_id?: string; region?: string; error: string }[]
   label?: (accountId: string) => string
   onRetry?: () => void
+  onRetryAccount?: (accountId: string) => void
 }) {
   const [open, setOpen] = useState(false)
   if (!errors.length) return null
@@ -375,7 +377,8 @@ export function ErrorsBanner({
     const e = errors[0]
     const who = e.label ?? (e.account_id && label ? label(e.account_id) : e.account_id ?? '')
     const prefix = [who, e.region].filter(Boolean).join(' · ')
-    return <ErrorBanner error={prefix ? `${prefix}: ${e.error}` : e.error} onRetry={onRetry} />
+    const retry = e.account_id && onRetryAccount ? () => onRetryAccount(e.account_id!) : onRetry
+    return <ErrorBanner error={prefix ? `${prefix}: ${e.error}` : e.error} onRetry={retry} />
   }
   return (
     <div className="mb-4 rounded-lg border border-bad/30 bg-bad-soft px-4 py-2.5 text-[13px] text-bad">
@@ -386,19 +389,26 @@ export function ErrorsBanner({
         </button>
         {onRetry && (
           <button type="button" className="btn btn-sm" onClick={onRetry}>
-            重试
+            全部重试
           </button>
         )}
       </div>
       {open && (
-        <ul className="mt-2.5 max-h-52 space-y-1 overflow-y-auto border-t border-bad/20 pt-2 text-[12px]">
+        <ul className="mt-2.5 max-h-52 space-y-1.5 overflow-y-auto border-t border-bad/20 pt-2 text-[12px]">
           {errors.map((e, i) => {
             const who = e.label ?? (e.account_id && label ? label(e.account_id) : e.account_id ?? '')
             const prefix = [who, e.region].filter(Boolean).join(' · ')
             return (
-              <li key={i} className="break-words">
-                {prefix && <strong className="mr-1.5">{prefix}:</strong>}
-                <span className="opacity-90">{e.error}</span>
+              <li key={i} className="flex items-start justify-between gap-2 break-words">
+                <span className="min-w-0 flex-1">
+                  {prefix && <strong className="mr-1.5">{prefix}:</strong>}
+                  <span className="opacity-90">{e.error}</span>
+                </span>
+                {e.account_id && onRetryAccount && (
+                  <button type="button" className="btn btn-sm flex-none" onClick={() => onRetryAccount(e.account_id!)}>
+                    重试
+                  </button>
+                )}
               </li>
             )
           })}

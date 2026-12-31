@@ -69,8 +69,18 @@ export function useInterval(fn: () => void, ms: number | null) {
   saved.current = fn
   useEffect(() => {
     if (ms === null) return
-    const id = window.setInterval(() => saved.current(), ms)
-    return () => window.clearInterval(id)
+    const tick = () => {
+      if (!document.hidden) saved.current()
+    }
+    const id = window.setInterval(tick, ms)
+    const onVisible = () => {
+      if (!document.hidden) saved.current()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      window.clearInterval(id)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   }, [ms])
 }
 
@@ -96,12 +106,28 @@ export function clearFanoutCache(prefix?: string) {
   }
 }
 
+function sleepAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      window.clearTimeout(timer)
+      resolve()
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 /** Run fn for every account with limited concurrency, collecting rows and per-account errors. */
 export async function fanout<T>(
   accountIds: string[],
   fn: (accountId: string) => Promise<T[]>,
   limit = 3,
   onProgress?: (state: { rows: (T & { account_id: string })[]; errors: FanoutError[]; done: number; total: number }) => void,
+  signal?: AbortSignal,
 ): Promise<FanoutResult<T>> {
   const rows: (T & { account_id: string })[] = []
   const errors: FanoutError[] = []
@@ -109,19 +135,24 @@ export async function fanout<T>(
   let done = 0
   const total = accountIds.length
   const worker = async () => {
-    while (next < accountIds.length) {
+    while (next < accountIds.length && !signal?.aborted) {
       const i = next++
       const id = accountIds[i]
       // Spread account requests out so many tenancies don't hit the cloud API in the same instant.
-      if (i > 0) await new Promise((r) => setTimeout(r, 150 + Math.random() * 300))
+      if (i > 0) await sleepAbort(150 + Math.random() * 300, signal)
+      if (signal?.aborted) break
       try {
         const list = await fn(id)
+        if (signal?.aborted) break
         for (const r of list) rows.push({ ...r, account_id: id })
       } catch (e) {
+        if (signal?.aborted) break
         errors.push({ account_id: id, error: errMsg(e) })
       } finally {
-        done++
-        onProgress?.({ rows: rows.slice(), errors: errors.slice(), done, total })
+        if (!signal?.aborted) {
+          done++
+          onProgress?.({ rows: rows.slice(), errors: errors.slice(), done, total })
+        }
       }
     }
   }
@@ -134,6 +165,7 @@ export async function fanout<T>(
  * - Renders rows as each account finishes instead of waiting for the slowest account.
  * - Rows seen before are shown at once; beyond `ttlMs` they are read again from the panel (not Oracle).
  * - reload() asks Oracle; reload(true) only reads again what the panel keeps.
+ * - Cancels remaining queued accounts on unmount or scope change.
  */
 export function useFanout<T>(
   cachePrefix: string,
@@ -153,9 +185,15 @@ export function useFanout<T>(
   const [loading, setLoading] = useState(!fresh && accountIds.length > 0)
   const [progress, setProgress] = useState({ done: fresh ? accountIds.length : 0, total: accountIds.length })
   const seq = useRef(0)
+  const ctrlRef = useRef<AbortController | null>(null)
+  const fnRef = useRef(fn)
+  fnRef.current = fn
 
   const run = useCallback(
     async (force = false, fresh = false) => {
+      ctrlRef.current?.abort()
+      const ctrl = new AbortController()
+      ctrlRef.current = ctrl
       const id = ++seq.current
       if (accountIds.length === 0) {
         setRows([])
@@ -179,13 +217,19 @@ export function useFanout<T>(
         setRows([])
         setErrors([])
       }
-      const res = await fanout(accountIds, fresh ? (a) => freshly(() => fn(a)) : fn, 6, (p) => {
-        if (id !== seq.current) return
-        setRows(p.rows)
-        setErrors(p.errors)
-        setProgress({ done: p.done, total: p.total })
-      })
-      if (id === seq.current) {
+      const res = await fanout(
+        accountIds,
+        fresh ? (a) => freshly(() => fnRef.current(a)) : (a) => fnRef.current(a),
+        3,
+        (p) => {
+          if (id !== seq.current || ctrl.signal.aborted) return
+          setRows(p.rows)
+          setErrors(p.errors)
+          setProgress({ done: p.done, total: p.total })
+        },
+        ctrl.signal,
+      )
+      if (id === seq.current && !ctrl.signal.aborted) {
         fanoutCache.set(key, { at: Date.now(), oldest: currentOldest() ?? Date.now(), rows: res.rows, errors: res.errors })
         setRows(res.rows)
         setErrors(res.errors)
@@ -199,13 +243,51 @@ export function useFanout<T>(
 
   useEffect(() => {
     run(false)
+    return () => {
+      ctrlRef.current?.abort()
+    }
   }, [run])
 
   const reload = useCallback(
     (silent?: boolean) => run(true, silent !== true),
     [run],
   )
-  return { data: { rows, errors }, rows, errors, loading, progress, reload }
+
+  /** Retry only one failed account without re-querying healthy ones. */
+  const retryAccount = useCallback(
+    async (accountId: string) => {
+      const id = seq.current
+      try {
+        const list = await freshly(() => fnRef.current(accountId))
+        if (id !== seq.current) return
+        const nextRows = list.map((r) => ({ ...r, account_id: accountId }))
+        setRows((prev) => {
+          const merged = [...prev.filter((r) => r.account_id !== accountId), ...nextRows]
+          const existing = fanoutCache.get(key)
+          if (existing) existing.rows = merged
+          return merged
+        })
+        setErrors((prev) => {
+          const next = prev.filter((e) => e.account_id !== accountId)
+          const existing = fanoutCache.get(key)
+          if (existing) existing.errors = next
+          return next
+        })
+      } catch (e) {
+        if (id !== seq.current) return
+        const msg = errMsg(e)
+        setErrors((prev) => {
+          const next = [...prev.filter((x) => x.account_id !== accountId), { account_id: accountId, error: msg }]
+          const existing = fanoutCache.get(key)
+          if (existing) existing.errors = next
+          return next
+        })
+      }
+    },
+    [key],
+  )
+
+  return { data: { rows, errors }, rows, errors, loading, progress, reload, retryAccount }
 }
 
 export function copyText(text: string) {

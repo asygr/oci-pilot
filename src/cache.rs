@@ -37,6 +37,17 @@ pub fn invalidate(account_id: &str) {
     }
 }
 
+/// Share an already-fetched Oracle response with another page's cache entry so opening that page
+/// does not issue duplicate Oracle calls.
+pub fn warm_part<T: Serialize>(key: String, v: &T) {
+    if let Some(c) = GLOBAL.get()
+        && let Ok(body) = serde_json::to_string(v)
+    {
+        let c = c.clone();
+        tokio::spawn(async move { c.put(key, 200, body).await });
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CacheEntry {
     body: String,
@@ -53,6 +64,9 @@ fn ok_status() -> u16 {
 impl CacheEntry {
     fn usable(&self, key: &str, now: u64) -> bool {
         let age = now.saturating_sub(self.stored_at);
+        if self.status == 429 || self.status >= 500 {
+            return age < 60; // transient failures expire quickly so retries heal
+        }
         if self.status != 200 {
             return age < 600; // forms have no refresh button: a failure must not stick to them
         }
@@ -134,8 +148,31 @@ impl ApiCache {
     }
 
     pub async fn put_part<T: Serialize>(&self, key: String, v: &T) {
+        self.put_part_status(key, v, 200).await;
+    }
+
+    /// Store a composite cache part with an explicit status (e.g. 503 for transient errors so they
+    /// expire after 60s instead of sticking permanently as HTTP 200).
+    pub async fn put_part_status<T: Serialize>(&self, key: String, v: &T, status: u16) {
         if let Ok(body) = serde_json::to_string(v) {
-            self.put(key, 200, body).await;
+            self.put(key, status, body).await;
+        }
+    }
+
+    /// Immediately flush pending cache entries to disk (used on graceful shutdown).
+    pub async fn flush_now(&self) {
+        self.dirty.store(false, Ordering::SeqCst);
+        let now = now_sec();
+        let snapshot: HashMap<String, CacheEntry> = {
+            let map = self.entries.read().await;
+            map.iter()
+                .filter(|(k, e)| e.usable(k, now))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        if let Ok(json) = serde_json::to_string(&snapshot) {
+            let path = self.path.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::crypto::write_secret_file(&path, &json)).await;
         }
     }
 
@@ -223,12 +260,10 @@ fn is_billing(path: &str) -> bool {
     matches!(tail(path), Some("usage" | "egress" | "audit-events"))
 }
 
-/// Is this answer Oracle's (and worth keeping)? The parts of /fleet/overview and /fleet/instances
-/// are kept per account by their handlers.
+/// Is this answer Oracle's (and worth keeping)? The parts of /fleet/overview, /fleet/instances,
+/// /fleet/usage and /fleet/egress are kept per account by their handlers so one account changing
+/// or failing never forces all other accounts to re-query Oracle.
 fn from_oracle(path: &str) -> bool {
-    if matches!(path, "/fleet/usage" | "/fleet/egress") {
-        return true;
-    }
     let Some(t) = tail(path) else { return false };
     let first = t.split('/').next().unwrap_or(t);
     match first {
@@ -358,7 +393,10 @@ pub async fn cache_middleware(State(state): State<AppState>, req: Request, next:
         }
     };
 
-    if bytes.len() <= MAX_CACHE_BODY_BYTES
+    // Do not cache transient rate-limit (429) or server/gateway (5xx) responses.
+    let cacheable_status = status.is_success() || (status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS);
+    if cacheable_status
+        && bytes.len() <= MAX_CACHE_BODY_BYTES
         && let Ok(text) = std::str::from_utf8(&bytes)
     {
         state.cache.put(key, status.as_u16(), text.to_string()).await;
@@ -421,25 +459,25 @@ mod tests {
         assert_eq!(ask(&app, "GET", "/accounts/a/instances?refresh=1").await.1, "2");
         assert_eq!(ask(&app, "GET", "/accounts/a/instances").await.1, "2", "the refreshed answer is the kept one");
 
-        for p in ["/accounts/b/instances", "/accounts/a/images", "/accounts/a/usage", "/fleet/usage"] {
+        for p in ["/accounts/b/instances", "/accounts/a/images", "/accounts/a/usage"] {
             ask(&app, "GET", p).await;
         }
-        assert_eq!(calls(), 6);
+        assert_eq!(calls(), 5);
         ask(&app, "POST", "/accounts/a/instances/i/action").await;
-        for p in ["/accounts/b/instances", "/accounts/a/images", "/accounts/a/usage", "/fleet/usage"] {
+        for p in ["/accounts/b/instances", "/accounts/a/images", "/accounts/a/usage"] {
             ask(&app, "GET", p).await;
         }
-        assert_eq!(calls(), 6, "a change in one account leaves the rest alone");
+        assert_eq!(calls(), 5, "a change in one account leaves the rest alone");
         ask(&app, "GET", "/accounts/a/instances").await;
-        assert_eq!(calls(), 7, "but its own machines are read again");
+        assert_eq!(calls(), 6, "but its own machines are read again");
         ask(&app, "PATCH", "/accounts/a").await;
         ask(&app, "GET", "/accounts/a/images").await;
-        assert_eq!(calls(), 8);
+        assert_eq!(calls(), 7);
 
         // the panel's own data is never kept
         ask(&app, "GET", "/tasks").await;
         ask(&app, "GET", "/tasks").await;
-        assert_eq!(calls(), 10);
+        assert_eq!(calls(), 9);
 
         // failures are kept too, as failures
         assert_eq!(ask(&app, "GET", "/accounts/a/subnets").await.0, 400);
@@ -470,10 +508,10 @@ mod tests {
 
     #[test]
     fn what_is_kept() {
-        for p in ["/accounts/a/instances/i/metrics", "/accounts/a/limits/usage", "/accounts/a/buckets/b/objects", "/fleet/egress"] {
+        for p in ["/accounts/a/instances/i/metrics", "/accounts/a/limits/usage", "/accounts/a/buckets/b/objects"] {
             assert!(from_oracle(p), "{p}");
         }
-        for p in ["/accounts", "/accounts/a/health", "/accounts/a/health-history", "/accounts/a/instances/i/login", "/accounts/a/buckets/b/download", "/accounts/quick-import/t", "/fleet/overview", "/todo"] {
+        for p in ["/accounts", "/accounts/a/health", "/accounts/a/health-history", "/accounts/a/instances/i/login", "/accounts/a/buckets/b/download", "/accounts/quick-import/t", "/fleet/overview", "/fleet/usage", "/fleet/egress", "/todo"] {
             assert!(!from_oracle(p), "{p}");
         }
     }

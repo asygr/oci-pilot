@@ -72,12 +72,16 @@ impl Default for TaskManager {
     fn default() -> Self {
         let path = crate::crypto::data_dir().join("tasks.json");
         let mut map = HashMap::new();
-        if let Ok(raw) = fs::read_to_string(&path)
-            && let Ok(list) = serde_json::from_str::<Vec<TaskView>>(&raw) {
-                for v in list {
-                    map.insert(v.id.clone(), Entry { view: v, handle: None });
+        if let Ok(raw) = fs::read_to_string(&path) {
+            match serde_json::from_str::<Vec<TaskView>>(&raw) {
+                Ok(list) => {
+                    for v in list {
+                        map.insert(v.id.clone(), Entry { view: v, handle: None });
+                    }
                 }
+                Err(_) => crate::backup::preserve_corrupt(&path),
             }
+        }
         Self { tasks: Arc::new(RwLock::new(map)), path }
     }
 }
@@ -92,7 +96,23 @@ fn push_log(v: &mut TaskView, msg: impl Into<String>) {
 
 impl TaskManager {
     async fn persist(&self) {
-        let list: Vec<TaskView> = self.tasks.read().await.values().map(|e| e.view.clone()).collect();
+        const MAX_FINISHED_TASKS: usize = 200;
+        let list: Vec<TaskView> = {
+            let mut g = self.tasks.write().await;
+            let snap: Vec<TaskView> = g.values().map(|e| e.view.clone()).collect();
+            let mut finished: Vec<(String, String)> = snap
+                .iter()
+                .filter(|v| v.status != "RUNNING" && !left_open(&snap, v))
+                .map(|v| (v.id.clone(), v.started_at.clone()))
+                .collect();
+            if finished.len() > MAX_FINISHED_TASKS {
+                finished.sort_by(|a, b| b.1.cmp(&a.1));
+                for (id, _) in finished.into_iter().skip(MAX_FINISHED_TASKS) {
+                    g.remove(&id);
+                }
+            }
+            g.values().map(|e| e.view.clone()).collect()
+        };
         if let Ok(j) = serde_json::to_string_pretty(&list) {
             let _ = crate::crypto::write_secret_file(&self.path, &j);
         }

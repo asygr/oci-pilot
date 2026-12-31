@@ -37,7 +37,7 @@ export function InstancesPage({ route }: { route: Route }) {
   }, [wanted])
   const [selected, setSelected] = useState<string[]>([])
 
-  const { rows, errors, loading, progress, reload } = useFanout<FleetInstance>(
+  const { rows, errors, loading, progress, reload, retryAccount } = useFanout<FleetInstance>(
     'instances',
     scopedIds,
     async (id) => {
@@ -226,7 +226,7 @@ export function InstancesPage({ route }: { route: Route }) {
       />
 
       <LoadProgress done={progress.done} total={progress.total} loading={loading} />
-      <ErrorsBanner errors={errors} label={accountName} onRetry={() => reload()} />
+      <ErrorsBanner errors={errors} label={accountName} onRetry={() => reload()} onRetryAccount={retryAccount} />
 
       {!loading && rows.length === 0 && errors.length === 0 ? (
         <EmptyState

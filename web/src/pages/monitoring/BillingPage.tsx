@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { AlertTriangle, CheckCircle2, CreditCard, RefreshCw, Wallet } from 'lucide-react'
-import { api } from '../../api'
+import { api, freshly } from '../../api'
 import { useApp } from '../../app/store'
 import { useAsync } from '../../lib/hooks'
 import { byCurrency, isCharged, isCredit, moneyText } from '../../lib/money'
@@ -24,6 +24,17 @@ export function BillingPage() {
   const app = useApp()
   const fu = useAsync(() => api.fleetUsage(), [])
   const [typeFilter, setTypeFilter] = useState<'ALL' | 'ALERT' | 'TRIAL' | 'PAYG' | 'FREE'>('ALL')
+  const [retryingId, setRetryingId] = useState<string | null>(null)
+
+  const retryOne = async (accountId: string) => {
+    setRetryingId(accountId)
+    try {
+      const res = await freshly(() => api.fleetUsage(accountId))
+      fu.setData(res)
+    } finally {
+      setRetryingId((cur) => (cur === accountId ? null : cur))
+    }
+  }
 
   useEffect(() => {
     if (!app.fleet && !app.fleetLoading && app.accounts.length) app.reloadFleet(true)
@@ -208,8 +219,16 @@ export function BillingPage() {
                       <td className="text-[12px] text-ink-2">
                         <div className="flex flex-wrap gap-1.5">
                           {u.error && (
-                            <span className="text-bad" title={u.error}>
-                              {/HTTP 401|NotAuthenticated/.test(u.error) ? '账号认证失败' : /HTTP 404|NotAuthorized|HTTP 403/.test(u.error) ? '没有账单查询权限' : '查询失败'}
+                            <span className="inline-flex items-center gap-1.5 text-bad" title={u.error}>
+                              <span>{/HTTP 401|NotAuthenticated/.test(u.error) ? '账号认证失败' : /HTTP 404|NotAuthorized|HTTP 403/.test(u.error) ? '没有账单查询权限' : '查询失败'}</span>
+                              <button
+                                type="button"
+                                className="link text-[12px]"
+                                disabled={retryingId === u.account_id}
+                                onClick={() => retryOne(u.account_id)}
+                              >
+                                {retryingId === u.account_id ? '重试中…' : '重试'}
+                              </button>
                             </span>
                           )}
                           {u.items.map((it) => (

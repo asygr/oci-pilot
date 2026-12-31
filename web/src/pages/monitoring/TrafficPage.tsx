@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import { Gauge, RefreshCw, Wallet } from 'lucide-react'
+import { freshly } from '../../api'
 import { api2 } from '../../api2'
 import { useApp } from '../../app/store'
 import { useAsync } from '../../lib/hooks'
@@ -16,6 +17,17 @@ export function TrafficPage() {
   const app = useApp()
   const fe = useAsync(() => api2.fleetEgress(), [])
   const [accFilter, setAccFilter] = useState('ALL')
+  const [retryingId, setRetryingId] = useState<string | null>(null)
+
+  const retryOne = async (accountId: string) => {
+    setRetryingId(accountId)
+    try {
+      const res = await freshly(() => api2.fleetEgress(accountId))
+      fe.setData(res)
+    } finally {
+      setRetryingId((cur) => (cur === accountId ? null : cur))
+    }
+  }
 
   const scopedRows = useMemo(
     () => (fe.data ?? []).filter((a) => app.scopedIds.includes(a.account_id)),
@@ -61,6 +73,7 @@ export function TrafficPage() {
         errors={rows.filter((a) => a.error).map((a) => ({ account_id: a.account_id, error: a.error! }))}
         label={app.accountName}
         onRetry={() => fe.reload()}
+        onRetryAccount={retryOne}
       />
 
       <div>
@@ -86,7 +99,19 @@ export function TrafficPage() {
                     <tr key={a.account_id} className="bg-surface-2">
                       <td className="font-medium">
                         {a.account_name}
-                        {a.error && <span className="block text-[12px] font-normal text-bad">读取失败</span>}
+                        {a.error && (
+                          <span className="mt-0.5 flex items-center gap-2 text-[12px] font-normal text-bad">
+                            <span>读取失败</span>
+                            <button
+                              type="button"
+                              className="link text-[12px]"
+                              disabled={retryingId === a.account_id}
+                              onClick={() => retryOne(a.account_id)}
+                            >
+                              {retryingId === a.account_id ? '重试中…' : '重试'}
+                            </button>
+                          </span>
+                        )}
                       </td>
                       <td className="text-right font-medium tabular-nums">{fmtTraffic(a.total_bytes)}
                         {a.billed_bytes == null && !a.error && <span className="block text-[11px] font-normal text-ink-3">计费用量读不到，按云监控</span>}

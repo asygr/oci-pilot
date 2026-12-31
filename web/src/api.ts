@@ -711,7 +711,7 @@ export const api = {
   healthHistory: (id: string) => req<AccountHealthHistory>(`/accounts/${id}/health-history`),
   audit: (id: string) => req<FreeTierAudit>(`/accounts/${id}/audit`),
   accountUsage: (id: string) => req<UsageSummary>(`/accounts/${id}/usage`),
-  fleetUsage: () => req<FleetUsageItem[]>('/fleet/usage'),
+  fleetUsage: (accountId?: string) => req<FleetUsageItem[]>(withQ('/fleet/usage', accountId ? `account_id=${enc(accountId)}` : '')),
   cacheStats: () => req<CacheStats>('/cache/stats'),
   cacheClear: () => req<{ ok: boolean }>('/cache/clear', post()),
   // agents
@@ -839,11 +839,11 @@ export const api = {
     req<{ added: number; skipped: number; mode: string }>('/backup/import', post({ password, backup, mode })),
 
   // fleet
-  fleetOverview: () => req<FleetOverviewResp>('/fleet/overview'),
-  fleetInstances: () => req<FleetInstance[]>('/fleet/instances'),
-  fleetInstancesWithErrors: () =>
+  fleetOverview: (accountId?: string) => req<FleetOverviewResp>(withQ('/fleet/overview', accountId ? `account_id=${enc(accountId)}` : '')),
+  fleetInstances: (accountId?: string) => req<FleetInstance[]>(withQ('/fleet/instances', accountId ? `account_id=${enc(accountId)}` : '')),
+  fleetInstancesWithErrors: (accountId?: string) =>
     req<{ items: FleetInstance[]; errors: { account_id: string; account_name: string; region: string; error: string }[] }>(
-      '/fleet/instances?with_errors=true',
+      withQ('/fleet/instances?with_errors=true', accountId ? `account_id=${enc(accountId)}` : ''),
     ),
   batchSetGroup: (account_ids: string[], group: string | null) =>
     req<{ updated: number; group: string | null }>('/accounts/batch-group', {

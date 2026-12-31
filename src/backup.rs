@@ -14,7 +14,33 @@ use serde::Serialize;
 pub const KEEP: usize = 7;
 const EVERY: Duration = Duration::from_secs(24 * 3600);
 /// Files that make up the panel's state. master.key is required to decrypt config.json.
-const FILES: [&str; 4] = ["config.json", "master.key", "jobs.json", "tasks.json"];
+const FILES: [&str; 9] = [
+    "config.json",
+    "master.key",
+    "jobs.json",
+    "tasks.json",
+    "patrol.json",
+    "agent_history.json",
+    "health_history.json",
+    "notices.json",
+    "ai_log.json",
+];
+
+/// Copy a corrupt state file to `<name>.corrupt-<unix_ts>` before falling back to empty,
+/// so a broken JSON file is never silently overwritten on the next save.
+pub fn preserve_corrupt(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    let ts = chrono::Utc::now().timestamp();
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".corrupt-{}", ts));
+    let dst = path.with_file_name(name);
+    if std::fs::copy(path, &dst).is_ok() {
+        private(&dst, 0o600);
+        tracing::warn!("数据文件 {} 损坏，已备份为 {} 后重新初始化", path.display(), dst.display());
+    }
+}
 
 #[derive(Serialize)]
 pub struct BackupInfo {

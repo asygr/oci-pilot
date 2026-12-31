@@ -906,10 +906,12 @@ async fn who(st: &AppState, h: &HeaderMap) -> Option<AiToken> {
     }
     let raw = h.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")?.trim();
     let hash = crypto::sha256_hex(raw);
-    let mut cfg = st.config.write().await;
-    let t = cfg.security.ai_tokens.iter_mut().find(|t| crypto::constant_eq(t.hash.as_bytes(), hash.as_bytes()))?;
-    t.last_used_at = Some(now());
-    Some(t.clone())
+    let tok = {
+        let cfg = st.config.read().await;
+        cfg.security.ai_tokens.iter().find(|t| crypto::constant_eq(t.hash.as_bytes(), hash.as_bytes())).cloned()
+    }?;
+    crate::api::touch_token(&hash);
+    Some(tok)
 }
 
 async fn serve(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {

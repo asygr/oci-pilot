@@ -47,6 +47,43 @@ pub async fn list_instances_enriched(client: &OciClient) -> Result<Vec<InstanceI
 
     let vnic_atts = client.get_all(&host, &format!("/20160918/vnicAttachments?compartmentId={}", comp), 20).await.unwrap_or_default();
 
+    // Fetch all primary VNIC details concurrently (bounded by the per-account Semaphore),
+    // reading publicIp, privateIp AND ipv6Addresses from a single GET /vnics/{vid} call
+    // instead of 2 serial OCI calls per instance.
+    let mut vnic_ids: Vec<String> = Vec::new();
+    for a in &vnic_atts {
+        if a.get("lifecycleState").and_then(Value::as_str) == Some("ATTACHED")
+            && let Some(vid) = a.get("vnicId").and_then(Value::as_str)
+            && !vnic_ids.iter().any(|x| x == vid)
+        {
+            vnic_ids.push(vid.to_string());
+        }
+    }
+    type VnicIps = (Option<String>, Option<String>, Option<String>);
+    let mut vnic_map: std::collections::HashMap<String, VnicIps> = std::collections::HashMap::new();
+    let mut set = tokio::task::JoinSet::new();
+    for vid in vnic_ids {
+        let c = client.clone();
+        let h = host.clone();
+        set.spawn(async move {
+            let vnic = c.get(&h, &format!("/20160918/vnics/{}", vid)).await.ok()?;
+            let pub_ip = vnic.get("publicIp").and_then(Value::as_str).map(String::from);
+            let priv_ip = vnic.get("privateIp").and_then(Value::as_str).map(String::from);
+            let ipv6 = vnic
+                .get("ipv6Addresses")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .map(String::from);
+            Some((vid, pub_ip, priv_ip, ipv6))
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some((vid, pub_ip, priv_ip, ipv6))) = res {
+            vnic_map.insert(vid, (pub_ip, priv_ip, ipv6));
+        }
+    }
+
     let mut out = Vec::new();
     for inst in raw {
         let state = inst
@@ -72,29 +109,10 @@ pub async fn list_instances_enriched(client: &OciClient) -> Result<Vec<InstanceI
             .and_then(|a| a.get("vnicId").and_then(Value::as_str))
             .map(String::from);
 
-        let mut public_ip = None;
-        let mut private_ip = None;
-        let mut ipv6 = None;
-        if let Some(ref vid) = vnic_id {
-            if let Ok(vnic) = client.get(&host, &format!("/20160918/vnics/{}", vid)).await {
-                public_ip = vnic
-                    .get("publicIp")
-                    .and_then(Value::as_str)
-                    .map(String::from);
-                private_ip = vnic
-                    .get("privateIp")
-                    .and_then(Value::as_str)
-                    .map(String::from);
-            }
-            if let Ok(v6s) = client.get(&host, &format!("/20160918/ipv6?vnicId={}", vid)).await {
-                ipv6 = v6s
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.get("ipAddress"))
-                    .and_then(Value::as_str)
-                    .map(String::from);
-            }
-        }
+        let (public_ip, private_ip, ipv6) = vnic_id
+            .as_ref()
+            .and_then(|vid| vnic_map.get(vid).cloned())
+            .unwrap_or((None, None, None));
 
         let ssh_authorized_keys = inst
             .get("metadata")

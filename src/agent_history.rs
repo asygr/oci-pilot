@@ -51,13 +51,17 @@ static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
 fn store() -> &'static Mutex<Store> {
     STORE.get_or_init(|| {
         let path = crate::crypto::data_dir().join("agent_history.json");
-        let agents = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<HashMap<String, VecDeque<Sample>>>(&s).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(id, samples)| (id, Series { samples, last_net: None }))
-            .collect();
+        let parsed: HashMap<String, VecDeque<Sample>> = match std::fs::read_to_string(&path) {
+            Ok(s) => match serde_json::from_str(&s) {
+                Ok(v) => v,
+                Err(_) => {
+                    crate::backup::preserve_corrupt(&path);
+                    HashMap::new()
+                }
+            },
+            Err(_) => HashMap::new(),
+        };
+        let agents = parsed.into_iter().map(|(id, samples)| (id, Series { samples, last_net: None })).collect();
         Mutex::new(Store { agents, path, saved: Instant::now(), dirty: false })
     })
 }
@@ -110,37 +114,66 @@ fn add(series: &mut Series, now: i64, m: &AgentMetrics) {
     }
 }
 
-/// Record a heartbeat; saves to disk at most every 5 minutes.
+/// Record a heartbeat; saves to disk off the async worker thread at most every 5 minutes.
 pub fn record(agent_id: &str, m: &AgentMetrics) {
     let now = chrono::Utc::now().timestamp();
-    let mut st = store().lock().unwrap_or_else(|e| e.into_inner());
-    add(st.agents.entry(agent_id.to_string()).or_default(), now, m);
-    st.dirty = true;
-    if st.saved.elapsed() >= SAVE_EVERY {
-        save_locked(&mut st);
+    let snap = {
+        let mut st = store().lock().unwrap_or_else(|e| e.into_inner());
+        add(st.agents.entry(agent_id.to_string()).or_default(), now, m);
+        st.dirty = true;
+        if st.saved.elapsed() >= SAVE_EVERY { take_snapshot(&mut st) } else { None }
+    };
+    if let Some((path, data)) = snap {
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || write_snapshot(&path, &data));
+        } else {
+            write_snapshot(&path, &data);
+        }
     }
 }
 
-fn save_locked(st: &mut Store) {
+/// Immediately flush dirty history to disk (called on graceful shutdown).
+pub fn flush_now() {
+    let Some(cell) = STORE.get() else { return };
+    let snap = {
+        let mut st = cell.lock().unwrap_or_else(|e| e.into_inner());
+        take_snapshot(&mut st)
+    };
+    if let Some((path, data)) = snap {
+        write_snapshot(&path, &data);
+    }
+}
+
+fn take_snapshot(st: &mut Store) -> Option<(PathBuf, HashMap<String, VecDeque<Sample>>)> {
     if !st.dirty {
-        return;
+        return None;
     }
-    let data: HashMap<&String, &VecDeque<Sample>> = st.agents.iter().map(|(k, v)| (k, &v.samples)).collect();
-    if let Ok(j) = serde_json::to_string(&data) {
-        let tmp = st.path.with_extension("json.tmp");
-        if std::fs::write(&tmp, j).is_ok() {
-            let _ = std::fs::rename(&tmp, &st.path);
-        }
-    }
+    let data = st.agents.iter().map(|(k, v)| (k.clone(), v.samples.clone())).collect();
     st.saved = Instant::now();
     st.dirty = false;
+    Some((st.path.clone(), data))
+}
+
+fn write_snapshot(path: &std::path::Path, data: &HashMap<String, VecDeque<Sample>>) {
+    if let Ok(j) = serde_json::to_string(data) {
+        let _ = crate::crypto::write_secret_file(path, &j);
+    }
 }
 
 pub fn forget(agent_id: &str) {
-    let mut st = store().lock().unwrap_or_else(|e| e.into_inner());
-    st.agents.remove(agent_id);
-    st.dirty = true;
-    save_locked(&mut st);
+    let snap = {
+        let mut st = store().lock().unwrap_or_else(|e| e.into_inner());
+        st.agents.remove(agent_id);
+        st.dirty = true;
+        take_snapshot(&mut st)
+    };
+    if let Some((path, data)) = snap {
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || write_snapshot(&path, &data));
+        } else {
+            write_snapshot(&path, &data);
+        }
+    }
 }
 
 /// Samples newer than `since` (unix seconds), averaged into buckets of `step` seconds.

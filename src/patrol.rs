@@ -52,7 +52,16 @@ static MEM: OnceLock<Mutex<(Memory, PathBuf)>> = OnceLock::new();
 
 pub fn init(data: &Path) {
     let path = data.join("patrol.json");
-    let m = std::fs::read_to_string(&path).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
+    let m = match std::fs::read_to_string(&path) {
+        Ok(r) => match serde_json::from_str(&r) {
+            Ok(v) => v,
+            Err(_) => {
+                crate::backup::preserve_corrupt(&path);
+                Memory::default()
+            }
+        },
+        Err(_) => Memory::default(),
+    };
     let _ = MEM.set(Mutex::new((m, path)));
 }
 
@@ -112,8 +121,14 @@ pub fn given_up(account_id: &str) -> bool {
 /// Oracle just refused the key.
 pub async fn refused(acc: &AccountConfig) {
     // An account that is still being added is reported by the form.
-    let known = crate::notify::config().and_then(|c| c.try_read().ok().map(|c| c.accounts.iter().any(|a| a.id == acc.id && a.fingerprint == acc.fingerprint)));
-    if known != Some(true) || given_up(&acc.id) || !update(|m| m.refused.insert(acc.id.clone())) {
+    let known = match crate::notify::config() {
+        Some(c) => {
+            let cfg = c.read().await;
+            cfg.accounts.iter().any(|a| a.id == acc.id && a.fingerprint == acc.fingerprint)
+        }
+        None => false,
+    };
+    if !known || given_up(&acc.id) || !update(|m| m.refused.insert(acc.id.clone())) {
         return;
     }
     let detail = "Oracle 拒绝了这个账号的密钥（HTTP 401）。先登录 Oracle 控制台：能登录就是密钥失效，在「编辑」里换一把即可；登录不了，多半是账号被停用了。面板不会再自动访问它。";
@@ -138,10 +153,12 @@ pub fn spawn(state: AppState) {
             tokio::time::sleep(Duration::from_secs(60)).await;
             ticks += 1;
             crate::api::apply_pending_reset(&state).await;
-            // Persist token last-used stamps every 10 minutes.
-            if ticks.is_multiple_of(10) {
-                let cfg = state.config.read().await;
-                let _ = crate::api::save(&state, &cfg).await;
+            // Persist token last-used stamps every 10 minutes (only if touched).
+            if ticks.is_multiple_of(10) && crate::api::has_token_touches() {
+                let mut cfg = state.config.write().await;
+                if crate::api::flush_token_touches(&mut cfg) {
+                    let _ = crate::api::save(&state, &cfg).await;
+                }
             }
             // Agents need a moment to call back after a panel restart.
             if ticks > 2 {

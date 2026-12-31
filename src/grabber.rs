@@ -222,24 +222,28 @@ impl Default for GrabberManager {
     fn default() -> Self {
         let store_path = crate::crypto::data_dir().join("jobs.json");
         let mut map = HashMap::new();
-        if let Ok(raw) = fs::read_to_string(&store_path)
-            && let Ok(saved) = serde_json::from_str::<Vec<GrabJobView>>(&raw) {
-                for mut v in saved {
-                    if let Some(req) = v.request.as_mut()
-                        && let Some(ag) = req.agent.as_mut()
-                        && let Ok(plain) = crate::crypto::open(&ag.token)
-                    {
-                        ag.token = plain;
+        if let Ok(raw) = fs::read_to_string(&store_path) {
+            match serde_json::from_str::<Vec<GrabJobView>>(&raw) {
+                Ok(saved) => {
+                    for mut v in saved {
+                        if let Some(req) = v.request.as_mut()
+                            && let Some(ag) = req.agent.as_mut()
+                            && let Ok(plain) = crate::crypto::open(&ag.token)
+                        {
+                            ag.token = plain;
+                        }
+                        if v.status == "RUNNING" && v.request.is_none() {
+                            v.status = "STOPPED".to_string();
+                            v.next_retry_at = None;
+                            v.logs.push("[恢复] 旧版本任务缺少参数，无法自动续抢，请重新创建".to_string());
+                        }
+                        let logs = VecDeque::from(v.logs.clone());
+                        map.insert(v.id.clone(), GrabJobState { view: v, logs, handle: None });
                     }
-                    if v.status == "RUNNING" && v.request.is_none() {
-                        v.status = "STOPPED".to_string();
-                        v.next_retry_at = None;
-                        v.logs.push("[恢复] 旧版本任务缺少参数，无法自动续抢，请重新创建".to_string());
-                    }
-                    let logs = VecDeque::from(v.logs.clone());
-                    map.insert(v.id.clone(), GrabJobState { view: v, logs, handle: None });
                 }
+                Err(_) => crate::backup::preserve_corrupt(&store_path),
             }
+        }
         Self { jobs: Arc::new(RwLock::new(map)), store_path }
     }
 }
@@ -397,8 +401,20 @@ fn is_capacity_error(status: u16, msg: &str) -> bool {
 
 impl GrabberManager {
     async fn persist(&self) {
+        const MAX_FINISHED_JOBS: usize = 200;
         let views: Vec<GrabJobView> = {
-            let g = self.jobs.read().await;
+            let mut g = self.jobs.write().await;
+            let mut finished: Vec<(String, String)> = g
+                .values()
+                .filter(|s| !matches!(s.view.status.as_str(), "RUNNING" | "QUEUED") && !(s.view.status == "SUCCEEDED" && s.view.finishing))
+                .map(|s| (s.view.id.clone(), s.view.started_at.clone()))
+                .collect();
+            if finished.len() > MAX_FINISHED_JOBS {
+                finished.sort_by(|a, b| b.1.cmp(&a.1));
+                for (id, _) in finished.into_iter().skip(MAX_FINISHED_JOBS) {
+                    g.remove(&id);
+                }
+            }
             g.values()
                 .map(|s| {
                     let mut v = s.view.clone();
@@ -834,15 +850,30 @@ impl GrabberManager {
 
     /// Record a failed attempt and return how long to wait before the next one.
     #[allow(clippy::too_many_arguments)]
-    async fn note_retry(&self, id: &str, attempt: u64, tag: &str, status: u16, msg: &str, base_wait: u64, jitter: u64, backoff_level: &mut u32) -> u64 {
+    async fn note_retry(
+        &self,
+        id: &str,
+        attempt: u64,
+        tag: &str,
+        status: u16,
+        retry_after: Option<u64>,
+        msg: &str,
+        base_wait: u64,
+        jitter: u64,
+        backoff_level: &mut u32,
+    ) -> u64 {
+        // Always include at least a small random jitter when interval is short to avoid robotic
+        // fixed-cadence request patterns that trigger OCI anti-bot detection.
+        let eff_jitter = if base_wait < 60 { jitter.max(5) } else { jitter };
         let wait = if status == 429 {
             *backoff_level = (*backoff_level + 1).min(4);
-            60 * (1u64 << *backoff_level) // 120,240,480,960
+            let exp = 60 * (1u64 << *backoff_level); // 120, 240, 480, 960
+            exp.max(retry_after.unwrap_or(0))
         } else {
             *backoff_level = 0;
             base_wait
         };
-        let wait = wait + rand::rng().random_range(0..=jitter);
+        let wait = wait + rand::rng().random_range(0..=eff_jitter);
         self.with_job(id, |j| {
             j.view.attempts = attempt;
             if status == 429 {
@@ -945,8 +976,10 @@ impl GrabberManager {
         if let Some(data) = crate::lifecycle::user_data(req.cloud_init_script.as_deref(), req.agent.as_ref()) {
             metadata.insert("user_data".to_string(), json!(B64.encode(data.as_bytes())));
         }
+        let mut active_specs = p.specs.clone();
         loop {
-            for (spec, image_id) in &p.specs {
+            let mut drop_spec: Option<usize> = None;
+            for (si, (spec, image_id)) in active_specs.iter().enumerate() {
                 for ad in &p.ads {
                     if !self.jobs.read().await.get(id).is_some_and(|j| j.view.status == "RUNNING") {
                         return None;
@@ -958,7 +991,7 @@ impl GrabberManager {
                         "displayName": req.display_name,
                         "shape": spec.shape,
                         "createVnicDetails": { "subnetId": p.subnet_id, "assignPublicIp": req.assign_public_ip.unwrap_or(true) },
-                        "sourceDetails": { "sourceType": "image", "imageId": image_id, "bootVolumeSizeInGBs": req.boot_volume_gb },
+                        "sourceDetails": { "sourceType": "image", "imageId": image_id, "bootVolumeSizeInGBs": req.boot_volume_gb.max(47) },
                         "metadata": metadata
                     });
                     if let Some(v) = req.boot_volume_vpus_per_gb {
@@ -1001,23 +1034,40 @@ impl GrabberManager {
                         Ok(resp) => {
                             let msg = resp.body.get("message").and_then(|v| v.as_str()).unwrap_or("Unknown error").to_string();
                             let status = resp.status;
-                            // LimitExceeded on one spec is not fatal while smaller fallbacks remain.
+                            // LimitExceeded on one spec: drop this spec instead of hammering a permanently
+                            // over-quota spec every round while smaller fallbacks remain.
                             let is_limit = msg.contains("LimitExceeded") || msg.to_ascii_lowercase().contains("limit");
-                            let fatal = matches!(status, 400 | 401 | 403 | 404) && !is_capacity_error(status, &msg) && !(is_limit && p.specs.len() > 1);
-                            let wait = self.note_retry(id, *attempt, &tag, status, &msg, interval_sec, req.jitter_sec, &mut backoff_level).await;
+                            let has_fallback = active_specs.len() > 1;
+                            let fatal = matches!(status, 400 | 401 | 403 | 404) && !is_capacity_error(status, &msg) && !(is_limit && has_fallback);
+                            let wait = self.note_retry(id, *attempt, &tag, status, resp.retry_after, &msg, interval_sec, req.jitter_sec, &mut backoff_level).await;
                             if fatal {
                                 self.fail(id, "遇到不可重试的错误，任务停止".to_string()).await;
                                 return None;
                             }
+                            if is_limit && has_fallback {
+                                self.log(id, format!("⏭️ 规格 {} 超出账号额度，自动跳过并继续尝试降级规格", tag)).await;
+                                drop_spec = Some(si);
+                                break;
+                            }
                             wait
                         }
                         Err(err) => {
-                            let wait = interval_sec + rand::rng().random_range(0..=req.jitter_sec);
+                            let wait = interval_sec + rand::rng().random_range(0..=req.jitter_sec.max(5));
                             self.note_net_error(id, *attempt, &tag, &err, wait).await;
                             wait
                         }
                     };
                     tokio::time::sleep(std::time::Duration::from_secs(wait_sec)).await;
+                }
+                if drop_spec.is_some() {
+                    break;
+                }
+            }
+            if let Some(si) = drop_spec {
+                active_specs.remove(si);
+                if active_specs.is_empty() {
+                    self.fail(id, "所有候选规格均超出账号额度，任务停止".to_string()).await;
+                    return None;
                 }
             }
         }
@@ -1131,7 +1181,7 @@ impl GrabberManager {
                     let status = resp.status;
                     // 409 = instance busy (a previous change still applying); capacity = the point of this job.
                     let fatal = matches!(status, 400 | 401 | 403 | 404) && !is_capacity_error(status, &msg);
-                    let wait = self.note_retry(id, *attempt, &tag, status, &msg, interval_sec, req.jitter_sec, &mut backoff_level).await;
+                    let wait = self.note_retry(id, *attempt, &tag, status, resp.retry_after, &msg, interval_sec, req.jitter_sec, &mut backoff_level).await;
                     if fatal {
                         let hint = if msg.to_ascii_lowercase().contains("limit") || msg.to_ascii_lowercase().contains("quota") {
                             "（账号额度不够目标规格，请先在「配额」页确认 A1 上限，或调低目标）"

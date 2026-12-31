@@ -1,16 +1,19 @@
 //! Phase-2 endpoints: block storage, backups, images, monitoring, object storage,
 //! VNIC / secondary IP / IPv6 / NSG, rescue, DDNS, workflows, snapshot policies.
-use crate::api::{ApiError, ApiResult, AppState, RegionQ, client_in, find_account, save};
+use crate::api::{ApiError, ApiResult, AppState, FreshQ, RegionQ, client_in, find_account, save};
 use crate::automation;
 use crate::config::{DdnsRecord, DnsProvider, SnapshotPolicy, Workflow};
 use crate::oci::{OciClient, blockstore, monitoring, objectstore, vnic};
+use crate::patrol;
 use crate::tasks::{RescueParams, TaskView};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::future::Future;
+use std::sync::Arc;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -286,7 +289,7 @@ async fn account_egress(State(st): State<AppState>, Path(id): Path<String>, Quer
     Ok(Json(across(&st, &id, &q.region, |c| async move { monitoring::monthly_egress(&c).await.map(|r| vec![r]) }).await?))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct FleetEgress {
     account_id: String,
     account_name: String,
@@ -298,16 +301,41 @@ struct FleetEgress {
     error: Option<String>,
 }
 
-async fn fleet_egress(State(st): State<AppState>) -> ApiResult<Vec<FleetEgress>> {
+async fn fleet_egress(State(st): State<AppState>, Query(q): Query<FreshQ>) -> Result<Response, ApiError> {
     let accounts = st.config.read().await.accounts.clone();
+    let gate = Arc::new(tokio::sync::Semaphore::new(3));
     let mut set = JoinSet::new();
-    for acc in accounts {
+    for (idx, acc) in accounts.into_iter().enumerate() {
+        let (gate, cache, fresh) = (gate.clone(), st.cache.clone(), q.wants_refresh(&acc.id));
         set.spawn(async move {
+            let key = format!("/accounts/{}/~egress", acc.id);
+            let now = chrono::Utc::now().timestamp().max(0) as u64;
+            if !fresh && let Some((row, at)) = cache.get_part::<FleetEgress>(&key).await {
+                return (row, at);
+            }
+            if !fresh && patrol::given_up(&acc.id) {
+                return (
+                    FleetEgress {
+                        total_bytes: 0.0,
+                        billed_bytes: None,
+                        regions: vec![],
+                        account_id: acc.id.clone(),
+                        account_name: acc.label(),
+                        account_type: acc.effective_account_type(),
+                        error: Some("Oracle 拒绝了这个账号的密钥，面板没有再去访问".into()),
+                    },
+                    now,
+                );
+            }
+            let _permit = gate.acquire_owned().await;
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(rand::random_range(150..600))).await;
+            }
             let (regions, total_bytes, billed_bytes, error) = match OciClient::new(acc.clone()) {
                 Ok(c) => monitoring::account_egress(&c).await,
                 Err(e) => (vec![], 0.0, None, Some(e)),
             };
-            FleetEgress {
+            let row = FleetEgress {
                 total_bytes,
                 billed_bytes,
                 regions,
@@ -315,15 +343,20 @@ async fn fleet_egress(State(st): State<AppState>) -> ApiResult<Vec<FleetEgress>>
                 account_name: acc.label(),
                 account_type: acc.effective_account_type(),
                 error: error.map(|e| format!("{:#}", e)),
-            }
+            };
+            let status = if row.error.is_some() { 503 } else { 200 };
+            cache.put_part_status(key, &row, status).await;
+            (row, chrono::Utc::now().timestamp().max(0) as u64)
         });
     }
     let mut out = Vec::new();
-    while let Some(Ok(x)) = set.join_next().await {
+    let mut oldest = chrono::Utc::now().timestamp().max(0) as u64;
+    while let Some(Ok((x, at))) = set.join_next().await {
+        oldest = oldest.min(at);
         out.push(x);
     }
     out.sort_by(|a, b| b.total_bytes.partial_cmp(&a.total_bytes).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(Json(out))
+    Ok(([(crate::cache::FETCHED_AT, oldest.to_string())], Json(out)).into_response())
 }
 
 // ============================================================ object storage

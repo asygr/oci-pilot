@@ -75,10 +75,46 @@ fn limiter_for(account_id: &str) -> Arc<Semaphore> {
     static MAP: OnceLock<Mutex<HashMap<String, Arc<Semaphore>>>> = OnceLock::new();
     let map = MAP.get_or_init(|| Mutex::new(HashMap::new()));
     map.lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .entry(account_id.to_string())
         .or_insert_with(|| Arc::new(Semaphore::new(PER_ACCOUNT_CONCURRENCY)))
         .clone()
+}
+
+/// Shared per-account 429 cooldown window so all callers (UI, grabber, tasks) back off together
+/// whenever Oracle rate-limits a tenancy instead of piling on and triggering risk controls.
+fn cooldown_map() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    static M: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+fn note_cooldown(account_id: &str, secs: u64) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs.clamp(5, 600));
+    let mut m = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = m.entry(account_id.to_string()).or_insert(until);
+    if until > *entry {
+        *entry = until;
+    }
+}
+
+fn remaining_cooldown(account_id: &str) -> Option<std::time::Duration> {
+    let mut m = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
+    let until = *m.get(account_id)?;
+    let now = std::time::Instant::now();
+    if until > now {
+        Some(until.duration_since(now))
+    } else {
+        m.remove(account_id);
+        None
+    }
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
 }
 
 /// The way an account's latest API request went out.
@@ -98,20 +134,41 @@ fn egress_map() -> &'static Mutex<HashMap<String, Egress>> {
 }
 
 pub fn last_egress(account_id: &str) -> Option<Egress> {
-    egress_map().lock().unwrap().get(account_id).cloned()
+    egress_map().lock().unwrap_or_else(|e| e.into_inner()).get(account_id).cloned()
 }
 
 fn note_egress(account_id: &str, via: &str, note: Option<String>) {
     let e = Egress { via: via.into(), at: chrono::Utc::now().to_rfc3339(), note };
-    egress_map().lock().unwrap().insert(account_id.to_string(), e);
+    egress_map().lock().unwrap_or_else(|e| e.into_inner()).insert(account_id.to_string(), e);
 }
 
 pub fn build_http(proxy: Option<&str>, timeout_secs: u64) -> Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs));
+    let mut b = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .pool_max_idle_per_host(6)
+        .pool_idle_timeout(std::time::Duration::from_secs(90));
     if let Some(p) = proxy.map(str::trim).filter(|p| !p.is_empty()) {
         b = b.proxy(reqwest::Proxy::all(p).with_context(|| format!("代理地址无效: {}", crate::config::redact_proxy(p)))?);
     }
     Ok(b.build()?)
+}
+
+/// Reuse pooled HTTP/TLS clients per (proxy, timeout) so OCI API calls reuse TCP/TLS connections
+/// like official SDKs instead of opening a fresh TLS handshake on every single request.
+fn pooled_http(proxy: Option<&str>, timeout_secs: u64) -> Result<reqwest::Client> {
+    static POOL: OnceLock<Mutex<HashMap<(String, u64), reqwest::Client>>> = OnceLock::new();
+    let key = (proxy.map(str::trim).unwrap_or("").to_string(), timeout_secs);
+    let pool = POOL.get_or_init(Default::default);
+    if let Some(c) = pool.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        return Ok(c);
+    }
+    let built = build_http(proxy, timeout_secs)?;
+    let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() > 64 {
+        g.clear();
+    }
+    g.insert(key, built.clone());
+    Ok(built)
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +178,8 @@ pub struct OciResponse {
     pub body: Value,
     /// `opc-next-page` header, when the list continues.
     pub next_page: Option<String>,
+    /// `retry-after` header (seconds), when Oracle asks us to back off.
+    pub retry_after: Option<u64>,
 }
 
 impl OciClient {
@@ -132,7 +191,7 @@ impl OciClient {
             .or_else(|_| RsaPrivateKey::from_pkcs1_pem(pem))
             .context("Failed to parse RSA private key PEM (expected PKCS#8 or PKCS#1)")?;
 
-        let http = build_http(account.proxy.as_deref(), 30)?;
+        let http = pooled_http(account.proxy.as_deref(), 30)?;
         let limiter = limiter_for(&account.id);
 
         Ok(Self {
@@ -189,8 +248,8 @@ impl OciClient {
         format!("telemetry.{}.oraclecloud.com", self.region)
     }
 
-    /// Signed request with the per-account limiter and bounded retry on 429 for
-    /// idempotent reads (writes are never retried automatically).
+    /// Signed request with the per-account limiter, shared 429 cooldown, and bounded retry on
+    /// 429 / transient 502-504 for idempotent reads (writes are never retried automatically).
     pub async fn request(
         &self,
         method: Method,
@@ -201,15 +260,32 @@ impl OciClient {
         let retries = if method == Method::GET { 3 } else { 0 };
         let mut attempt = 0;
         loop {
+            if let Some(wait) = remaining_cooldown(&self.account.id) {
+                if method == Method::GET {
+                    // Cap wait on interactive reads so UI doesn't hang for minutes; long cooldowns
+                    // still pause background loops and avoid piling onto a throttled tenancy.
+                    tokio::time::sleep(wait.min(std::time::Duration::from_secs(15))).await;
+                } else {
+                    tokio::time::sleep(wait.min(std::time::Duration::from_secs(30))).await;
+                }
+            }
             let resp = {
                 let _permit = self.limiter.acquire().await.expect("semaphore closed");
                 self.request_once(method.clone(), host, path_and_query, body).await?
             };
-            if resp.status == 429 && attempt < retries {
+            if resp.status == 429 {
+                let cool = resp.retry_after.unwrap_or(if method == Method::GET { 10 } else { 45 });
+                note_cooldown(&self.account.id, cool);
+            }
+            if (resp.status == 429 || matches!(resp.status, 502..=504)) && attempt < retries {
                 attempt += 1;
-                let base = 800u64 * (1 << attempt);
-                let jitter: u64 = rand::random::<u64>() % 400;
-                tokio::time::sleep(std::time::Duration::from_millis(base + jitter)).await;
+                let base_ms = if resp.status == 429 {
+                    resp.retry_after.map(|s| s.min(30) * 1000).unwrap_or(1500u64 * (1 << attempt))
+                } else {
+                    800u64 * (1 << attempt)
+                };
+                let jitter: u64 = rand::random::<u64>() % 600;
+                tokio::time::sleep(std::time::Duration::from_millis(base_ms + jitter)).await;
                 continue;
             }
             if resp.status == 401 && resp.body.get("code").and_then(Value::as_str) == Some("NotAuthenticated") {
@@ -314,7 +390,7 @@ impl OciClient {
                         note_egress(&self.account.id, "agent", None);
                         let ok = (200..300).contains(&status);
                         let json = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
-                        return Ok(OciResponse { status, ok, body: json, next_page });
+                        return Ok(OciResponse { status, ok, body: json, next_page, retry_after: None });
                     }
                     // Reads are safe to repeat. A write may already have reached OCI: sending it
                     // again could launch a second instance, so that error goes to the caller.
@@ -327,6 +403,7 @@ impl OciClient {
         let mut req = self
             .http
             .request(method.clone(), &url)
+            .header("accept", "application/json")
             .header("date", &date)
             .header("host", host)
             .header("authorization", auth_header);
@@ -344,8 +421,9 @@ impl OciClient {
         note_egress(&self.account.id, if proxied { "proxy" } else { "direct" }, agent_err);
         let status = resp.status().as_u16();
         let next_page = resp.headers().get("opc-next-page").and_then(|v| v.to_str().ok()).map(String::from);
+        let retry_after = parse_retry_after(resp.headers());
         let ok = resp.status().is_success();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.text().await.with_context(|| format!("OCI 响应读取中断 {}", url))?;
         let json = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
 
         Ok(OciResponse {
@@ -353,6 +431,7 @@ impl OciClient {
             ok,
             body: json,
             next_page,
+            retry_after,
         })
     }
 

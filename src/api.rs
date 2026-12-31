@@ -584,10 +584,15 @@ fn key_error_report(acc: &AccountConfig, e: anyhow::Error) -> identity::HealthRe
 async fn health_all(State(state): State<AppState>) -> ApiResult<Vec<identity::HealthReport>> {
     let accounts = state.config.read().await.accounts.clone();
     let hist = state.health_history.clone();
+    let gate = Arc::new(tokio::sync::Semaphore::new(3));
     let mut set = JoinSet::new();
     for (i, acc) in accounts.into_iter().enumerate() {
-        let hist = hist.clone();
+        let (hist, gate) = (hist.clone(), gate.clone());
         set.spawn(async move {
+            let _permit = gate.acquire_owned().await;
+            if i > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(rand::random_range(150..600))).await;
+            }
             let r = match OciClient::new(acc.clone()) {
                 Ok(c) => identity::health_check(&c).await,
                 Err(e) => key_error_report(&acc, e),
@@ -597,8 +602,10 @@ async fn health_all(State(state): State<AppState>) -> ApiResult<Vec<identity::He
         });
     }
     let mut out = Vec::new();
-    while let Some(Ok(r)) = set.join_next().await {
-        out.push(r);
+    while let Some(res) = set.join_next().await {
+        if let Ok(r) = res {
+            out.push(r);
+        }
     }
     out.sort_by_key(|r| r.0);
     Ok(Json(out.into_iter().map(|r| r.1).collect()))
@@ -626,24 +633,66 @@ async fn account_usage(
     Ok(Json(governance::fetch_monthly_usage(&client).await?))
 }
 
-async fn fleet_usage(State(state): State<AppState>) -> ApiResult<Vec<Value>> {
+async fn fleet_usage(State(state): State<AppState>, Query(q): Query<FreshQ>) -> Result<Response, ApiError> {
     let accounts = state.config.read().await.accounts.clone();
+    let gate = Arc::new(tokio::sync::Semaphore::new(3));
     let mut set = JoinSet::new();
     for (idx, acc) in accounts.into_iter().enumerate() {
+        let (cache, gate) = (state.cache.clone(), gate.clone());
+        let fresh = q.wants_refresh(&acc.id);
         set.spawn(async move {
-            let item = match OciClient::new(acc.clone()) {
+            let key = format!("/accounts/{}/~usage", acc.id);
+            if !fresh && let Some((item, at)) = cache.get_part::<Value>(&key).await {
+                return (idx, at, item);
+            }
+            if !fresh && patrol::given_up(&acc.id) {
+                let item = json!({
+                    "account_id": acc.id,
+                    "account_name": acc.label(),
+                    "account_type": acc.effective_account_type(),
+                    "month": chrono::Utc::now().format("%Y-%m").to_string(),
+                    "total_cost": 0.0,
+                    "currency": "",
+                    "items": [],
+                    "error": "Oracle 拒绝了这个账号的密钥，面板没有再去访问。请先确认账号状态或点击「刷新」重试",
+                });
+                return (idx, now_sec(), item);
+            }
+            let _permit = gate.acquire_owned().await;
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(rand::random_range(150..600))).await;
+            }
+            let (item, ok) = match OciClient::new(acc.clone()) {
                 Ok(c) => match governance::fetch_monthly_usage(&c).await {
-                    Ok(u) => json!({
-                        "account_id": acc.id,
-                        "account_name": acc.label(),
-                        "account_type": acc.effective_account_type(),
-                        "month": u.month,
-                        "total_cost": u.total_cost,
-                        "currency": u.currency,
-                        "items": u.items,
-                        "error": Value::Null,
-                    }),
-                    Err(e) => json!({
+                    Ok(u) => (
+                        json!({
+                            "account_id": acc.id,
+                            "account_name": acc.label(),
+                            "account_type": acc.effective_account_type(),
+                            "month": u.month,
+                            "total_cost": u.total_cost,
+                            "currency": u.currency,
+                            "items": u.items,
+                            "error": Value::Null,
+                        }),
+                        true,
+                    ),
+                    Err(e) => (
+                        json!({
+                            "account_id": acc.id,
+                            "account_name": acc.label(),
+                            "account_type": acc.effective_account_type(),
+                            "month": chrono::Utc::now().format("%Y-%m").to_string(),
+                            "total_cost": 0.0,
+                            "currency": "",
+                            "items": [],
+                            "error": format!("{:#}", e),
+                        }),
+                        false,
+                    ),
+                },
+                Err(e) => (
+                    json!({
                         "account_id": acc.id,
                         "account_name": acc.label(),
                         "account_type": acc.effective_account_type(),
@@ -653,27 +702,23 @@ async fn fleet_usage(State(state): State<AppState>) -> ApiResult<Vec<Value>> {
                         "items": [],
                         "error": format!("{:#}", e),
                     }),
-                },
-                Err(e) => json!({
-                    "account_id": acc.id,
-                    "account_name": acc.label(),
-                    "account_type": acc.effective_account_type(),
-                    "month": chrono::Utc::now().format("%Y-%m").to_string(),
-                    "total_cost": 0.0,
-                    "currency": "",
-                    "items": [],
-                    "error": format!("{:#}", e),
-                }),
+                    false,
+                ),
             };
-            (idx, item)
+            cache.put_part_status(key, &item, if ok { 200 } else { 503 }).await;
+            (idx, now_sec(), item)
         });
     }
     let mut out = Vec::new();
-    while let Some(Ok(r)) = set.join_next().await {
-        out.push(r);
+    while let Some(res) = set.join_next().await {
+        if let Ok(r) = res {
+            out.push(r);
+        }
     }
     out.sort_by_key(|r| r.0);
-    Ok(Json(out.into_iter().map(|r| r.1).collect()))
+    let at = out.iter().map(|r| r.1).min().unwrap_or_else(now_sec);
+    let items: Vec<Value> = out.into_iter().map(|r| r.2).collect();
+    Ok(([(crate::cache::FETCHED_AT, at.to_string())], Json(items)).into_response())
 }
 
 async fn cache_stats(State(state): State<AppState>) -> ApiResult<crate::cache::CacheStats> {
@@ -1675,9 +1720,23 @@ struct FleetOverviewResp {
 type Checked = (identity::HealthReport, Option<identity::FreeTierAudit>);
 
 #[derive(Deserialize)]
-struct FreshQ {
+pub(crate) struct FreshQ {
     /// "1": the user asked for new figures
-    refresh: Option<String>,
+    pub(crate) refresh: Option<String>,
+    /// Optional single account id to refresh (leaving other accounts on cache).
+    pub(crate) account_id: Option<String>,
+}
+
+impl FreshQ {
+    pub(crate) fn wants_refresh(&self, acc_id: &str) -> bool {
+        if self.refresh.is_none() {
+            return false;
+        }
+        match self.account_id.as_deref().filter(|s| !s.is_empty()) {
+            Some(target) => target == acc_id,
+            None => true,
+        }
+    }
 }
 
 async fn fleet_overview(State(state): State<AppState>, Query(q): Query<FreshQ>) -> Result<Response, ApiError> {
@@ -1690,12 +1749,25 @@ async fn fleet_overview(State(state): State<AppState>, Query(q): Query<FreshQ>) 
     // server's IP don't all call the cloud API in the same second.
     let gate = Arc::new(tokio::sync::Semaphore::new(3));
     for (idx, acc) in accounts.into_iter().enumerate() {
-        let (gate, cache, fresh) = (gate.clone(), state.cache.clone(), q.refresh.is_some());
+        let (gate, cache, fresh) = (gate.clone(), state.cache.clone(), q.wants_refresh(&acc.id));
         set.spawn(async move {
             let summary = acc.redacted();
             let key = format!("/accounts/{}/~overview", acc.id);
             if !fresh && let Some(((health, audit), at)) = cache.get_part::<Checked>(&key).await {
                 return (idx, at, FleetAccountItem { account: summary, health, audit });
+            }
+            if !fresh && patrol::given_up(&acc.id) {
+                let health = identity::HealthReport {
+                    account_id: acc.id.clone(),
+                    account_name: acc.label(),
+                    region: acc.region.clone(),
+                    status: "AUTH_FAILED".into(),
+                    http_status: 401,
+                    latency_ms: 0,
+                    availability_domains: vec![],
+                    message: "Oracle 拒绝了这个账号的密钥，面板没有再去访问".into(),
+                };
+                return (idx, now_sec(), FleetAccountItem { account: summary, health, audit: None });
             }
             let _permit = gate.acquire_owned().await;
             if idx > 0 {
@@ -1709,13 +1781,16 @@ async fn fleet_overview(State(state): State<AppState>, Query(q): Query<FreshQ>) 
                 }
                 Err(e) => (key_error_report(&acc, e), None),
             };
-            cache.put_part(key, &(&health, &audit)).await;
+            let transient = health.status == "RATE_LIMITED" || (health.status == "ERROR" && (health.http_status == 0 || health.http_status >= 500));
+            cache.put_part_status(key, &(&health, &audit), if transient { 503 } else { 200 }).await;
             (idx, now_sec(), FleetAccountItem { account: summary, health, audit })
         });
     }
     let mut indexed = Vec::new();
-    while let Some(Ok(item)) = set.join_next().await {
-        indexed.push(item);
+    while let Some(res) = set.join_next().await {
+        if let Ok(item) = res {
+            indexed.push(item);
+        }
     }
     indexed.sort_by_key(|(idx, ..)| *idx);
     let at = indexed.iter().map(|x| x.1).min().unwrap_or_else(now_sec);
@@ -1765,6 +1840,7 @@ struct FleetInstance {
 struct FleetInstancesQ {
     with_errors: Option<bool>,
     refresh: Option<String>,
+    account_id: Option<String>,
 }
 
 fn now_sec() -> u64 {
@@ -1783,6 +1859,18 @@ async fn machines_of(cache: &crate::cache::ApiCache, acc: &AccountConfig, fresh:
         if let Some(((list, errs), at)) = cache.get_part(&partial).await {
             return (list, errs, at);
         }
+        if patrol::given_up(&acc.id) {
+            return (
+                vec![],
+                vec![PartialErr {
+                    account_id: acc.id.clone(),
+                    account_name: acc.label(),
+                    region: acc.region.clone(),
+                    error: "Oracle 拒绝了这个账号的密钥，面板没有再去访问".into(),
+                }],
+                now_sec(),
+            );
+        }
     }
     let (list, errs) = instances_for_report(acc, &None).await;
     patrol::observe(&acc.id, &list, errs.is_empty());
@@ -1791,17 +1879,23 @@ async fn machines_of(cache: &crate::cache::ApiCache, acc: &AccountConfig, fresh:
         cache.put_part(whole, &list).await;
     } else {
         cache.remove(&whole).await;
-        cache.put_part(partial, &(&list, &errs)).await;
+        cache.put_part_status(partial, &(&list, &errs), 503).await;
     }
     (list, errs, now_sec())
 }
 
 async fn fleet_instances(State(state): State<AppState>, Query(q): Query<FleetInstancesQ>) -> Result<Response, ApiError> {
     let accounts = state.config.read().await.accounts.clone();
+    let gate = Arc::new(tokio::sync::Semaphore::new(3));
     let mut set = JoinSet::new();
-    for acc in accounts {
-        let (cache, fresh) = (state.cache.clone(), q.refresh.is_some());
+    for (idx, acc) in accounts.into_iter().enumerate() {
+        let (cache, gate) = (state.cache.clone(), gate.clone());
+        let fresh = q.refresh.is_some() && q.account_id.as_deref().filter(|s| !s.is_empty()).is_none_or(|t| t == acc.id);
         set.spawn(async move {
+            let _permit = gate.acquire_owned().await;
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(rand::random_range(100..400))).await;
+            }
             let (insts, errs, at) = machines_of(&cache, &acc, fresh).await;
             let mapped = insts
                 .into_iter()
@@ -2125,11 +2219,80 @@ pub async fn run_server(host: &str, port: u16) -> anyhow::Result<()> {
     patrol::spawn(state.clone());
     crate::automation::spawn(state.clone());
     crate::tgbot::spawn(state.clone());
-    let app = build_router(state);
+    let app = build_router(state.clone());
     // Listening: a self-upgrade that restarted into this version has succeeded.
     crate::selfupdate::finalize(&data_dir);
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    tracing::info!("收到退出信号，正在刷新缓存与状态到磁盘...");
+    state.cache.flush_now().await;
+    crate::agent_history::flush_now();
+    {
+        let mut cfg = state.config.write().await;
+        if flush_token_touches(&mut cfg) {
+            let _ = save(&state, &cfg).await;
+        }
+    }
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+/// Token `last_used_at` stamps are buffered here instead of acquiring `state.config.write()`
+/// on every authenticated request, then merged into config periodically and on shutdown.
+static TOKEN_TOUCHES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+pub(crate) fn touch_token(hash: &str) {
+    let ts = chrono::Utc::now().to_rfc3339();
+    TOKEN_TOUCHES.lock().unwrap_or_else(|e| e.into_inner()).insert(hash.to_string(), ts);
+}
+
+pub(crate) fn has_token_touches() -> bool {
+    !TOKEN_TOUCHES.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+pub(crate) fn flush_token_touches(cfg: &mut AppConfig) -> bool {
+    let drained: HashMap<String, String> = {
+        let mut g = TOKEN_TOUCHES.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_empty() {
+            return false;
+        }
+        std::mem::take(&mut *g)
+    };
+    let mut changed = false;
+    for t in &mut cfg.security.tokens {
+        if let Some(ts) = drained.get(&t.hash) {
+            t.last_used_at = Some(ts.clone());
+            changed = true;
+        }
+    }
+    for t in &mut cfg.security.ai_tokens {
+        if let Some(ts) = drained.get(&t.hash) {
+            t.last_used_at = Some(ts.clone());
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn env_password() -> Option<String> {
@@ -2178,19 +2341,20 @@ async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next
     }
     if let Some(tok) = bearer(&req) {
         let h = crypto::sha256_hex(&tok);
-        let mut ok = false;
-        {
-            let mut cfg = state.config.write().await;
-            if let Some(i) = cfg.security.tokens.iter().position(|t| crypto::constant_eq(t.hash.as_bytes(), h.as_bytes())) {
-                if crate::auth_guard::is_expired(&cfg.security.tokens[i]) {
-                    cfg.security.tokens.remove(i);
-                } else {
-                    cfg.security.tokens[i].last_used_at = Some(chrono::Utc::now().to_rfc3339());
-                    ok = true;
-                }
+        let (ok, expired) = {
+            let cfg = state.config.read().await;
+            match cfg.security.tokens.iter().find(|t| crypto::constant_eq(t.hash.as_bytes(), h.as_bytes())) {
+                Some(t) if crate::auth_guard::is_expired(t) => (false, true),
+                Some(_) => (true, false),
+                None => (false, false),
             }
+        };
+        if expired {
+            let mut cfg = state.config.write().await;
+            cfg.security.tokens.retain(|t| !crypto::constant_eq(t.hash.as_bytes(), h.as_bytes()));
         }
         if ok {
+            touch_token(&h);
             return next.run(req).await;
         }
     }

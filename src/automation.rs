@@ -389,6 +389,9 @@ pub async fn sync_ddns(st: &AppState, which: Which<'_>) -> anyhow::Result<(usize
         let res: anyhow::Result<(String, Option<String>)> = async {
             let p = providers.iter().find(|p| p.id == r.provider_id).ok_or_else(|| anyhow::anyhow!("DNS 服务商已删除"))?;
             let acc = accounts.iter().find(|a| a.id == r.account_id).ok_or_else(|| anyhow::anyhow!("账号已删除"))?;
+            if !force && patrol::given_up(&acc.id) {
+                return Ok((String::new(), r.last_ip.clone()));
+            }
             let c = OciClient::new(acc.clone())?.with_region(&r.region);
             let (v4, v6) = ddns::instance_ips(&c, &r.instance_id).await?;
             let ip = if r.record_type == "AAAA" { v6 } else { v4 }.ok_or_else(|| anyhow::anyhow!("实例当前没有{}公网地址", if r.record_type == "AAAA" { " IPv6 " } else { " IPv4 " }))?;

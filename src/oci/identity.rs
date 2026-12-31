@@ -269,6 +269,7 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
         }
     }
 
+    let mut all_volumes = volumes.clone();
     let mut away_gb = 0i64;
     let mut away_orphaned = 0usize;
     for c in &elsewhere {
@@ -282,10 +283,14 @@ pub async fn free_tier_audit(client: &OciClient) -> Result<FreeTierAudit> {
             running_instances += usize::from(get("lifecycleState") == "RUNNING");
             paid_shapes.push(format!("{}（在非主区域 {}）", get("displayName"), c.region));
         }
-        let live = vols.iter().filter(|v| v.lifecycle_state != "TERMINATING");
+        let live = vols.iter().filter(|v| v.lifecycle_state != "TERMINATING" && v.lifecycle_state != "TERMINATED");
         away_gb += live.clone().map(|v| v.size_in_gbs).sum::<i64>();
         away_orphaned += live.filter(|v| v.is_orphaned).count();
+        all_volumes.extend(vols);
     }
+    // Share the already-fetched boot volumes with the Boot Volumes page so opening it after
+    // Dashboard returns instantly with zero duplicate Oracle API calls.
+    crate::cache::warm_part(format!("/accounts/{}/boot-volumes", client.account.id), &all_volumes);
 
     let mut boot_gb = 0i64;
     let mut orphaned = away_orphaned;

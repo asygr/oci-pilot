@@ -308,7 +308,7 @@ export const api2 = {
     req<AgentMonitor>(withQ(`/agents/by-ip/${enc(ip || '-')}/metrics`, `range=${range}`, `instance=${enc(iid)}`)),
   enableMonitoring: (id: string, inst: string, region: string) => req(withQ(`/accounts/${id}/instances/${inst}/enable-monitoring`, rq(region)), post()),
   accountEgress: (id: string, region?: string) => req<EgressReport[]>(withQ(`/accounts/${id}/egress`, rq(region))),
-  fleetEgress: () => req<FleetEgress[]>('/fleet/egress'),
+  fleetEgress: (accountId?: string) => req<FleetEgress[]>(withQ('/fleet/egress', accountId ? `account_id=${enc(accountId)}` : '')),
 
 
   // object storage
