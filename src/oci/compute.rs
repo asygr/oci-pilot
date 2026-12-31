@@ -45,7 +45,17 @@ pub async fn list_instances_enriched(client: &OciClient) -> Result<Vec<InstanceI
     let host = client.iaas_host();
     let comp = client.compartment_id();
 
-    let vnic_atts = client.get_all(&host, &format!("/20160918/vnicAttachments?compartmentId={}", comp), 20).await.unwrap_or_default();
+    let vnic_atts = match client.get_all(&host, &format!("/20160918/vnicAttachments?compartmentId={}", comp), 20).await {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("{:#}", e);
+            if msg.contains("HTTP 404") || msg.contains("NotAuthorizedOrNotFound") {
+                Vec::new()
+            } else {
+                return Err(e);
+            }
+        }
+    };
 
     // Fetch all primary VNIC details concurrently (bounded by the per-account Semaphore),
     // reading publicIp, privateIp AND ipv6Addresses from a single GET /vnics/{vid} call

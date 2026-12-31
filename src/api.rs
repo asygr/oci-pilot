@@ -52,11 +52,22 @@ macro_rules! ensure {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let msg = format!("{:#}", self.0);
-        // Preserve upstream transient status codes so cache_middleware never caches 429 / 5xx
-        // errors for 10 minutes under HTTP 400.
+        // Preserve upstream transient status codes so cache_middleware never caches 429 / 5xx /
+        // transient network errors for 10 minutes under HTTP 400.
         let status = if msg.contains("HTTP 429") || msg.contains("TooManyRequests") || msg.contains("限流冷却中") {
             StatusCode::TOO_MANY_REQUESTS
-        } else if msg.contains("HTTP 502") || msg.contains("HTTP 503") || msg.contains("HTTP 504") {
+        } else if msg.contains("HTTP 500")
+            || msg.contains("HTTP 502")
+            || msg.contains("HTTP 503")
+            || msg.contains("HTTP 504")
+            || msg.contains("InternalError")
+            || msg.contains("error sending request")
+            || msg.contains("timed out")
+            || msg.contains("dns error")
+            || msg.contains("connection reset")
+            || msg.contains("网络请求失败")
+            || msg.contains("Agent 代理请求失败")
+        {
             StatusCode::BAD_GATEWAY
         } else {
             StatusCode::BAD_REQUEST
@@ -877,11 +888,19 @@ pub(crate) async fn instances_for(acc: &AccountConfig, region: &Option<String>) 
     Ok(all)
 }
 
-async fn list_instances(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<compute::InstanceInfo>> {
+async fn list_instances(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> Result<Response, ApiError> {
     let acc = find_account(&state, &id).await?;
-    let list = instances_for(&acc, &q.region).await?;
-    patrol::observe(&id, &list, false);
-    Ok(Json(list))
+    let (list, errs) = instances_for_report(&acc, &q.region).await;
+    if list.is_empty() && !errs.is_empty() {
+        return Err(ApiError(anyhow::anyhow!("{}", errs[0].error)));
+    }
+    let all_regions = q.region.as_deref().is_none_or(|r| r.is_empty() || r == "all");
+    patrol::observe(&id, &list, errs.is_empty() && all_regions);
+    if !errs.is_empty() {
+        // Partial multi-region result: show healthy regions immediately, but never cache as complete 200.
+        return Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(list)).into_response());
+    }
+    Ok(Json(list).into_response())
 }
 
 async fn create_instance(
@@ -1234,7 +1253,7 @@ async fn unassign_public_ip(
 // Storage
 // ============================================================
 
-async fn list_boot_volumes(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<storage::RegionalBootVolume>> {
+async fn list_boot_volumes(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> Result<Response, ApiError> {
     let acc = find_account(&state, &id).await?;
     let base = OciClient::new(acc.clone())?;
     let regions = match q.region.as_deref().filter(|r| !r.is_empty() && *r != "all") {
@@ -1250,10 +1269,14 @@ async fn list_boot_volumes(State(state): State<AppState>, Path(id): Path<String>
         }
     }
     if out.is_empty()
-        && let Some(e) = last_err {
-            return Err(e.into());
-        }
-    Ok(Json(out))
+        && let Some(e) = last_err
+    {
+        return Err(e.into());
+    }
+    if last_err.is_some() {
+        return Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(out)).into_response());
+    }
+    Ok(Json(out).into_response())
 }
 
 #[derive(Deserialize)]

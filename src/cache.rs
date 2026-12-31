@@ -404,9 +404,16 @@ pub async fn cache_middleware(State(state): State<AppState>, req: Request, next:
         }
     };
 
-    // Do not cache transient rate-limit (429) or server/gateway (5xx) responses.
+    // Do not cache responses explicitly marked no-store (e.g. partial multi-region results)
+    // or transient rate-limit (429) / server/gateway (5xx) errors.
+    let no_store = parts
+        .headers
+        .get(axum::http::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.contains("no-store"));
     let cacheable_status = status.is_success() || (status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS);
-    if cacheable_status
+    if !no_store
+        && cacheable_status
         && bytes.len() <= MAX_CACHE_BODY_BYTES
         && let Ok(text) = std::str::from_utf8(&bytes)
     {
