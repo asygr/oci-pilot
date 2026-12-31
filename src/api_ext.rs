@@ -85,9 +85,11 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Run `f` for the requested region, or for every subscribed region when none is given.
-async fn across<T, F, Fut>(state: &AppState, id: &str, region: &Option<String>, f: F) -> anyhow::Result<Vec<T>>
+/// Marks partial multi-region results `Cache-Control: no-store` so cache_middleware never
+/// caches an incomplete list as HTTP 200.
+async fn across<T, F, Fut>(state: &AppState, id: &str, region: &Option<String>, f: F) -> Result<Response, ApiError>
 where
-    T: Send + 'static,
+    T: Serialize + Send + 'static,
     F: Fn(OciClient) -> Fut,
     Fut: Future<Output = anyhow::Result<Vec<T>>> + Send + 'static,
 {
@@ -95,7 +97,7 @@ where
     let base = OciClient::new(acc.clone())?;
     let regions = match region.as_deref().filter(|r| !r.is_empty() && *r != "all") {
         Some(r) => {
-            anyhow::ensure!(crate::oci::valid_region(&r.trim().to_ascii_lowercase()), "区域名称无效: {}", r);
+            ensure!(crate::oci::valid_region(&r.trim().to_ascii_lowercase()), "区域名称无效: {}", r);
             vec![r.trim().to_ascii_lowercase()]
         }
         None => acc.regions(),
@@ -105,28 +107,35 @@ where
         set.spawn(f(base.with_region(&r)));
     }
     let (mut all, mut err, mut ok) = (Vec::new(), None, false);
-    while let Some(Ok(res)) = set.join_next().await {
-        match res {
-            Ok(mut v) => {
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(mut v)) => {
                 ok = true;
                 all.append(&mut v);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 err.get_or_insert(e);
+            }
+            Err(e) => {
+                err.get_or_insert_with(|| anyhow::anyhow!("区域查询任务异常: {}", e));
             }
         }
     }
     if !ok
-        && let Some(e) = err {
-            return Err(e);
-        }
-    Ok(all)
+        && let Some(e) = err
+    {
+        return Err(e.into());
+    }
+    if err.is_some() {
+        return Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(all)).into_response());
+    }
+    Ok(Json(all).into_response())
 }
 
 // ============================================================ block storage
 
-async fn list_block_volumes(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<blockstore::BlockVolumeInfo>> {
-    Ok(Json(across(&st, &id, &q.region, |c| async move { blockstore::list_block_volumes(&c).await }).await?))
+async fn list_block_volumes(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> Result<Response, ApiError> {
+    across(&st, &id, &q.region, |c| async move { blockstore::list_block_volumes(&c).await }).await
 }
 
 #[derive(Deserialize)]
@@ -181,8 +190,8 @@ async fn detach_volume(State(st): State<AppState>, Path((id, att)): Path<(String
     Ok(Json(blockstore::detach_volume(&c, &att).await?))
 }
 
-async fn list_backups(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<blockstore::BackupInfo>> {
-    Ok(Json(across(&st, &id, &q.region, |c| async move { blockstore::list_backups(&c).await }).await?))
+async fn list_backups(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> Result<Response, ApiError> {
+    across(&st, &id, &q.region, |c| async move { blockstore::list_backups(&c).await }).await
 }
 
 #[derive(Deserialize)]
@@ -222,8 +231,8 @@ async fn restore_backup(State(st): State<AppState>, Path((id, bid)): Path<(Strin
     Ok(Json(blockstore::restore_backup(&c, &r.kind, &bid, &r.availability_domain, r.display_name.trim()).await?))
 }
 
-async fn list_images(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<blockstore::CustomImageInfo>> {
-    Ok(Json(across(&st, &id, &q.region, |c| async move { blockstore::list_custom_images(&c).await }).await?))
+async fn list_images(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> Result<Response, ApiError> {
+    across(&st, &id, &q.region, |c| async move { blockstore::list_custom_images(&c).await }).await
 }
 
 #[derive(Deserialize)]
@@ -285,8 +294,8 @@ async fn enable_monitoring(State(st): State<AppState>, Path((id, inst)): Path<(S
     Ok(Json(monitoring::enable_monitoring_plugin(&c, &inst).await?))
 }
 
-async fn account_egress(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<monitoring::EgressReport>> {
-    Ok(Json(across(&st, &id, &q.region, |c| async move { monitoring::monthly_egress(&c).await.map(|r| vec![r]) }).await?))
+async fn account_egress(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> Result<Response, ApiError> {
+    across(&st, &id, &q.region, |c| async move { monitoring::monthly_egress(&c).await.map(|r| vec![r]) }).await
 }
 
 #[derive(Serialize, Deserialize)]
@@ -368,8 +377,8 @@ async fn fleet_egress(State(st): State<AppState>, Query(q): Query<FreshQ>) -> Re
 
 // ============================================================ object storage
 
-async fn list_buckets(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<objectstore::BucketInfo>> {
-    Ok(Json(across(&st, &id, &q.region, |c| async move { objectstore::list_buckets(&c).await }).await?))
+async fn list_buckets(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> Result<Response, ApiError> {
+    across(&st, &id, &q.region, |c| async move { objectstore::list_buckets(&c).await }).await
 }
 
 #[derive(Deserialize)]
@@ -639,8 +648,8 @@ async fn list_vcns(State(st): State<AppState>, Path(id): Path<String>, Query(q):
     Ok(Json(vnic::list_vcns(&c).await?))
 }
 
-async fn list_nsgs(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<vnic::NsgInfo>> {
-    Ok(Json(across(&st, &id, &q.region, |c| async move { vnic::list_nsgs(&c).await }).await?))
+async fn list_nsgs(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> Result<Response, ApiError> {
+    across(&st, &id, &q.region, |c| async move { vnic::list_nsgs(&c).await }).await
 }
 
 #[derive(Deserialize)]

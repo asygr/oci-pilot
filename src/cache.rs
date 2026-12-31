@@ -524,6 +524,52 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 1, "the user may insist");
     }
 
+    #[tokio::test]
+    async fn no_store_and_transient_errors_are_not_cached() {
+        let dir = std::env::temp_dir().join(format!("oci-pilot-cache-{}", uuid::Uuid::new_v4()));
+        let st = crate::api::tests::test_state(&dir);
+        let n = Arc::new(AtomicU64::new(0));
+        let n1 = n.clone();
+        let n2 = n.clone();
+        let n3 = n.clone();
+        let app = Router::new()
+            .route(
+                "/accounts/{id}/instances",
+                get(move || {
+                    let n = n1.clone();
+                    async move { ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(n.fetch_add(1, Ordering::SeqCst) + 1)) }
+                }),
+            )
+            .route(
+                "/accounts/{id}/boot-volumes",
+                get(move || {
+                    let n = n2.clone();
+                    async move { (StatusCode::TOO_MANY_REQUESTS, Json(n.fetch_add(1, Ordering::SeqCst) + 1)) }
+                }),
+            )
+            .route(
+                "/accounts/{id}/public-ips",
+                get(move || {
+                    let n = n3.clone();
+                    async move { (StatusCode::BAD_GATEWAY, Json(n.fetch_add(1, Ordering::SeqCst) + 1)) }
+                }),
+            )
+            .layer(middleware::from_fn_with_state(st.clone(), cache_middleware));
+
+        assert_eq!(ask(&app, "GET", "/accounts/a/instances").await.1, "1");
+        assert_eq!(ask(&app, "GET", "/accounts/a/instances").await.1, "2");
+        assert!(st.cache.get("/accounts/a/instances").await.is_none());
+
+        assert_eq!(ask(&app, "GET", "/accounts/a/boot-volumes").await.0, 429);
+        assert_eq!(ask(&app, "GET", "/accounts/a/boot-volumes").await.0, 429);
+        assert!(st.cache.get("/accounts/a/boot-volumes").await.is_none());
+
+        assert_eq!(ask(&app, "GET", "/accounts/a/public-ips").await.0, 502);
+        assert_eq!(ask(&app, "GET", "/accounts/a/public-ips").await.0, 502);
+        assert!(st.cache.get("/accounts/a/public-ips").await.is_none());
+        assert_eq!(n.load(Ordering::SeqCst), 6);
+    }
+
     #[test]
     fn what_is_kept() {
         for p in ["/accounts/a/instances/i/metrics", "/accounts/a/limits/usage", "/accounts/a/buckets/b/objects"] {

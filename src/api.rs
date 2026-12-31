@@ -66,6 +66,7 @@ impl IntoResponse for ApiError {
             || msg.contains("dns error")
             || msg.contains("connection reset")
             || msg.contains("网络请求失败")
+            || msg.contains("OCI 响应读取中断")
             || msg.contains("Agent 代理请求失败")
         {
             StatusCode::BAD_GATEWAY
@@ -1052,7 +1053,7 @@ struct RegionalSecurityList {
     inner: network::SecurityListInfo,
 }
 
-async fn list_security_lists(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<RegionalSecurityList>> {
+async fn list_security_lists(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> Result<Response, ApiError> {
     let acc = find_account(&state, &id).await?;
     let base = OciClient::new(acc.clone())?;
     let regions = match q.region.as_deref().filter(|r| !r.is_empty() && *r != "all") {
@@ -1068,10 +1069,14 @@ async fn list_security_lists(State(state): State<AppState>, Path(id): Path<Strin
         }
     }
     if out.is_empty()
-        && let Some(e) = last_err {
-            return Err(e.into());
-        }
-    Ok(Json(out))
+        && let Some(e) = last_err
+    {
+        return Err(e.into());
+    }
+    if last_err.is_some() {
+        return Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(out)).into_response());
+    }
+    Ok(Json(out).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -1165,7 +1170,7 @@ async fn init_network(State(state): State<AppState>, Path(id): Path<String>, Que
     Ok(Json(network::init_default_network(&client).await?))
 }
 
-async fn list_public_ips(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<publicip::PublicIpInfo>> {
+async fn list_public_ips(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> Result<Response, ApiError> {
     let acc = find_account(&state, &id).await?;
     let base = OciClient::new(acc.clone())?;
     let regions = match q.region.as_deref().filter(|r| !r.is_empty() && *r != "all") {
@@ -1173,12 +1178,22 @@ async fn list_public_ips(State(state): State<AppState>, Path(id): Path<String>, 
         None => acc.regions(),
     };
     let mut out = Vec::new();
+    let mut last_err = None;
     for r in regions {
-        if let Ok(mut l) = publicip::list_reserved(&base.with_region(&r)).await {
-            out.append(&mut l);
+        match publicip::list_reserved(&base.with_region(&r)).await {
+            Ok(mut l) => out.append(&mut l),
+            Err(e) => last_err = Some(e),
         }
     }
-    Ok(Json(out))
+    if out.is_empty()
+        && let Some(e) = last_err
+    {
+        return Err(e.into());
+    }
+    if last_err.is_some() {
+        return Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(out)).into_response());
+    }
+    Ok(Json(out).into_response())
 }
 
 #[derive(Deserialize)]
