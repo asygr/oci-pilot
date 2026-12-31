@@ -188,12 +188,30 @@ export function useFanout<T>(
   const ctrlRef = useRef<AbortController | null>(null)
   const fnRef = useRef(fn)
   fnRef.current = fn
+  // Per-account overrides completed via retryAccount while a full fanout may still be running.
+  const retriedRef = useRef<Map<string, { rows: (T & { account_id: string })[]; error?: string }>>(new Map())
+
+  const applyOverrides = useCallback(
+    (baseRows: (T & { account_id: string })[], baseErrors: FanoutError[]) => {
+      if (retriedRef.current.size === 0) return { rows: baseRows, errors: baseErrors }
+      const ids = retriedRef.current
+      const rows = [...baseRows.filter((r) => !ids.has(r.account_id))]
+      const errors = [...baseErrors.filter((e) => !ids.has(e.account_id))]
+      for (const [accId, ov] of ids) {
+        rows.push(...ov.rows)
+        if (ov.error) errors.push({ account_id: accId, error: ov.error })
+      }
+      return { rows, errors }
+    },
+    [],
+  )
 
   const run = useCallback(
     async (force = false, fresh = false) => {
       ctrlRef.current?.abort()
       const ctrl = new AbortController()
       ctrlRef.current = ctrl
+      retriedRef.current = new Map()
       const id = ++seq.current
       if (accountIds.length === 0) {
         setRows([])
@@ -223,16 +241,18 @@ export function useFanout<T>(
         3,
         (p) => {
           if (id !== seq.current || ctrl.signal.aborted) return
-          setRows(p.rows)
-          setErrors(p.errors)
+          const merged = applyOverrides(p.rows, p.errors)
+          setRows(merged.rows)
+          setErrors(merged.errors)
           setProgress({ done: p.done, total: p.total })
         },
         ctrl.signal,
       )
       if (id === seq.current && !ctrl.signal.aborted) {
-        fanoutCache.set(key, { at: Date.now(), oldest: currentOldest() ?? Date.now(), rows: res.rows, errors: res.errors })
-        setRows(res.rows)
-        setErrors(res.errors)
+        const merged = applyOverrides(res.rows, res.errors)
+        fanoutCache.set(key, { at: Date.now(), oldest: currentOldest() ?? Date.now(), rows: merged.rows, errors: merged.errors })
+        setRows(merged.rows)
+        setErrors(merged.errors)
         setProgress({ done: accountIds.length, total: accountIds.length })
         setLoading(false)
       }
@@ -261,6 +281,7 @@ export function useFanout<T>(
         const list = await freshly(() => fnRef.current(accountId))
         if (id !== seq.current) return
         const nextRows = list.map((r) => ({ ...r, account_id: accountId }))
+        retriedRef.current.set(accountId, { rows: nextRows })
         setRows((prev) => {
           const merged = [...prev.filter((r) => r.account_id !== accountId), ...nextRows]
           const existing = fanoutCache.get(key)
@@ -276,6 +297,7 @@ export function useFanout<T>(
       } catch (e) {
         if (id !== seq.current) return
         const msg = errMsg(e)
+        retriedRef.current.set(accountId, { rows: [], error: msg })
         setErrors((prev) => {
           const next = [...prev.filter((x) => x.account_id !== accountId), { account_id: accountId, error: msg }]
           const existing = fanoutCache.get(key)

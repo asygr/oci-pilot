@@ -129,7 +129,16 @@ fn store() -> std::sync::MutexGuard<'static, Store> {
         .get_or_init(|| {
             let dir = if cfg!(test) { std::env::temp_dir().join(format!("oci-pilot-ai-{}", std::process::id())) } else { crypto::data_dir() };
             let path = dir.join("ai_log.json");
-            let mut items: Vec<Entry> = std::fs::read_to_string(&path).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
+            let mut items: Vec<Entry> = match std::fs::read_to_string(&path) {
+                Ok(r) => match serde_json::from_str(&r) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        crate::backup::preserve_corrupt(&path);
+                        Vec::new()
+                    }
+                },
+                Err(_) => Vec::new(),
+            };
             for e in items.iter_mut().filter(|e| e.status == "running") {
                 e.status = "failed".into();
                 e.error = Some("执行时面板重启了，结果未知，请查看实际状态".into());
@@ -990,7 +999,18 @@ pub fn admin_routes() -> Router<AppState> {
 }
 
 async fn show(State(st): State<AppState>) -> ApiResult<Value> {
-    let tokens: Vec<Value> = st.config.read().await.security.ai_tokens.iter().map(|t| json!({ "id": t.id, "name": t.name, "can_act": t.can_act, "free_exec": t.free_exec, "created_at": t.created_at, "last_used_at": t.last_used_at })).collect();
+    let tokens: Vec<Value> = st
+        .config
+        .read()
+        .await
+        .security
+        .ai_tokens
+        .iter()
+        .map(|t| {
+            let last_used = crate::api::token_last_used(&t.hash, t.last_used_at.as_deref());
+            json!({ "id": t.id, "name": t.name, "can_act": t.can_act, "free_exec": t.free_exec, "created_at": t.created_at, "last_used_at": last_used })
+        })
+        .collect();
     let log: Vec<Value> = read(|v| {
         v.iter()
             .map(|e| {

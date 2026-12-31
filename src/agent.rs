@@ -87,6 +87,8 @@ pub enum AgentTaskResult {
         body: String,
         #[serde(default)]
         next_page: Option<String>,
+        #[serde(default)]
+        retry_after: Option<u64>,
         error: Option<String>,
     },
     Exec {
@@ -266,7 +268,7 @@ impl AgentHub {
         url: &str,
         headers: Vec<(String, String)>,
         body: Option<String>,
-    ) -> Option<Result<(u16, String, Option<String>)>> {
+    ) -> Option<Result<(u16, String, Option<String>, Option<u64>)>> {
         let agent_id = {
             let map = self.live.read().await;
             pick_exit(&map, account_id, chosen).map(|(id, _)| id.clone())
@@ -287,11 +289,11 @@ impl AgentHub {
             self.mark_silent(&agent_id, started).await;
         }
         match res {
-            Ok(AgentTaskResult::HttpProxy { status, body, next_page, error }) => {
+            Ok(AgentTaskResult::HttpProxy { status, body, next_page, retry_after, error }) => {
                 if let Some(err) = error {
                     Some(Err(anyhow!("Agent 代理请求失败: {}", err)))
                 } else {
-                    Some(Ok((status, body, next_page)))
+                    Some(Ok((status, body, next_page, retry_after)))
                 }
             }
             Ok(_) => Some(Err(anyhow!("Agent 返回类型不匹配"))),
@@ -388,20 +390,38 @@ async fn agent_heartbeat(
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
+static SHUTDOWN: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+
+fn shutdown_tx() -> &'static tokio::sync::watch::Sender<bool> {
+    SHUTDOWN.get_or_init(|| tokio::sync::watch::channel(false).0)
+}
+
+/// Wake all in-flight 25s agent long-polls immediately so graceful shutdown finishes within Docker's stop window.
+pub fn begin_shutdown() {
+    let _ = shutdown_tx().send(true);
+}
+
 async fn agent_poll(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(node) = authenticate_agent(&state, &headers).await else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid agent token" }))).into_response();
     };
+    let mut shut = shutdown_tx().subscribe();
+    if *shut.borrow() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     let rx = hub().poll_receiver(&node.id, node.account_id).await;
     let mut guard = rx.lock().await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     loop {
-        match tokio::time::timeout_at(deadline, guard.recv()).await {
-            // A task whose caller already gave up (timed out) must not run late: a queued
-            // `reboot` or proxied LaunchInstance executing minutes afterwards is worse than none.
-            Ok(Some(task)) if !hub().pending.lock().await.contains_key(task.req_id()) => continue,
-            Ok(Some(task)) => return (StatusCode::OK, Json(task)).into_response(),
-            _ => return StatusCode::NO_CONTENT.into_response(),
+        tokio::select! {
+            _ = shut.changed() => return StatusCode::NO_CONTENT.into_response(),
+            res = tokio::time::timeout_at(deadline, guard.recv()) => match res {
+                // A task whose caller already gave up (timed out) must not run late: a queued
+                // `reboot` or proxied LaunchInstance executing minutes afterwards is worse than none.
+                Ok(Some(task)) if !hub().pending.lock().await.contains_key(task.req_id()) => continue,
+                Ok(Some(task)) => return (StatusCode::OK, Json(task)).into_response(),
+                _ => return StatusCode::NO_CONTENT.into_response(),
+            }
         }
     }
 }
@@ -974,6 +994,7 @@ async fn execute_task(http: &reqwest::Client, task: AgentTask, no_exec: bool) ->
                         status: 0,
                         body: String::new(),
                         next_page: None,
+                        retry_after: None,
                         error: Some("拒绝代理非 Oracle Cloud HTTPS 地址".into()),
                     },
                 );
@@ -992,6 +1013,7 @@ async fn execute_task(http: &reqwest::Client, task: AgentTask, no_exec: bool) ->
                 Ok(mut r) => {
                     let status = r.status().as_u16();
                     let next_page = r.headers().get("opc-next-page").and_then(|v| v.to_str().ok()).map(String::from);
+                    let retry_after = crate::oci::parse_retry_after(r.headers());
                     let mut buf = Vec::new();
                     let mut too_big = false;
                     let mut read_err = None;
@@ -1009,14 +1031,15 @@ async fn execute_task(http: &reqwest::Client, task: AgentTask, no_exec: bool) ->
                         buf.extend_from_slice(&chunk);
                     }
                     if let Some(e) = read_err {
-                        AgentTaskResult::HttpProxy { status: 0, body: String::new(), next_page: None, error: Some(e) }
+                        AgentTaskResult::HttpProxy { status: 0, body: String::new(), next_page: None, retry_after: None, error: Some(e) }
                     } else if too_big {
-                        AgentTaskResult::HttpProxy { status: 0, body: String::new(), next_page: None, error: Some("代理响应体超过 32 MB 限制".into()) }
+                        AgentTaskResult::HttpProxy { status: 0, body: String::new(), next_page: None, retry_after: None, error: Some("代理响应体超过 32 MB 限制".into()) }
                     } else {
                         AgentTaskResult::HttpProxy {
                             status,
                             body: String::from_utf8_lossy(&buf).into_owned(),
                             next_page,
+                            retry_after,
                             error: None,
                         }
                     }
@@ -1025,6 +1048,7 @@ async fn execute_task(http: &reqwest::Client, task: AgentTask, no_exec: bool) ->
                     status: 0,
                     body: String::new(),
                     next_page: None,
+                    retry_after: None,
                     error: Some(e.to_string()),
                 },
             };

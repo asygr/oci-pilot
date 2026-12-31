@@ -16,6 +16,13 @@ pub struct BootVolumeInfo {
     pub time_created: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegionalBootVolume {
+    pub region: String,
+    #[serde(flatten)]
+    pub inner: BootVolumeInfo,
+}
+
 pub async fn list_boot_volumes(client: &OciClient) -> Result<Vec<BootVolumeInfo>> {
     let ads = crate::oci::identity::list_availability_domains(client).await?;
     let host = client.iaas_host();
@@ -114,4 +121,30 @@ pub async fn create_boot_volume_backup(
     client
         .post(&client.iaas_host(), "/20160918/bootVolumeBackups", Some(&body))
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regional_boot_volume_flattens_with_region() {
+        let v = RegionalBootVolume {
+            region: "eu-frankfurt-1".into(),
+            inner: BootVolumeInfo {
+                id: "ocid1.bootvolume.oc1..test".into(),
+                display_name: "bv-1".into(),
+                availability_domain: "AD-1".into(),
+                size_in_gbs: 50,
+                vpus_per_gb: 10,
+                lifecycle_state: "AVAILABLE".into(),
+                is_orphaned: false,
+                time_created: "2026-01-01T00:00:00Z".into(),
+            },
+        };
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(j["region"], "eu-frankfurt-1");
+        assert_eq!(j["id"], "ocid1.bootvolume.oc1..test");
+        assert_eq!(j["size_in_gbs"], 50);
+    }
 }

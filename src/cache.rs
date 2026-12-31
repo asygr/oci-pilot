@@ -147,6 +147,17 @@ impl ApiCache {
         Some((serde_json::from_str(&body).ok()?, at))
     }
 
+    /// Return a cached composite part even if its short error TTL has elapsed (used when retrying
+    /// a single account so non-targeted accounts never get re-queried against Oracle).
+    pub async fn get_part_stale<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<(T, u64)> {
+        let (body, at) = {
+            let map = self.entries.read().await;
+            let e = map.get(key)?;
+            (e.body.clone(), e.stored_at)
+        };
+        Some((serde_json::from_str(&body).ok()?, at))
+    }
+
     pub async fn put_part<T: Serialize>(&self, key: String, v: &T) {
         self.put_part_status(key, v, 200).await;
     }
@@ -257,7 +268,7 @@ fn is_catalogue(path: &str) -> bool {
 }
 
 fn is_billing(path: &str) -> bool {
-    matches!(tail(path), Some("usage" | "egress" | "audit-events"))
+    matches!(tail(path), Some("usage" | "egress" | "~usage" | "~egress" | "audit-events"))
 }
 
 /// Is this answer Oracle's (and worth keeping)? The parts of /fleet/overview, /fleet/instances,
@@ -510,6 +521,9 @@ mod tests {
     fn what_is_kept() {
         for p in ["/accounts/a/instances/i/metrics", "/accounts/a/limits/usage", "/accounts/a/buckets/b/objects"] {
             assert!(from_oracle(p), "{p}");
+        }
+        for p in ["/accounts/a/usage", "/accounts/a/egress", "/accounts/a/~usage", "/accounts/a/~egress"] {
+            assert!(is_billing(p), "{p}");
         }
         for p in ["/accounts", "/accounts/a/health", "/accounts/a/health-history", "/accounts/a/instances/i/login", "/accounts/a/buckets/b/download", "/accounts/quick-import/t", "/fleet/overview", "/fleet/usage", "/fleet/egress", "/todo"] {
             assert!(!from_oracle(p), "{p}");

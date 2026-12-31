@@ -164,6 +164,8 @@ pub struct GrabJobView {
     pub attempts: u64,
     pub started_at: String,
     #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
     pub next_retry_at: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
@@ -407,7 +409,7 @@ impl GrabberManager {
             let mut finished: Vec<(String, String)> = g
                 .values()
                 .filter(|s| !matches!(s.view.status.as_str(), "RUNNING" | "QUEUED") && !(s.view.status == "SUCCEEDED" && s.view.finishing))
-                .map(|s| (s.view.id.clone(), s.view.started_at.clone()))
+                .map(|s| (s.view.id.clone(), s.view.finished_at.clone().unwrap_or_else(|| s.view.started_at.clone())))
                 .collect();
             if finished.len() > MAX_FINISHED_JOBS {
                 finished.sort_by(|a, b| b.1.cmp(&a.1));
@@ -480,6 +482,7 @@ impl GrabberManager {
             }
             if job.view.status == "RUNNING" || job.view.status == "QUEUED" {
                 job.view.status = "STOPPED".to_string();
+                job.view.finished_at = Some(Utc::now().to_rfc3339());
                 job.view.next_retry_at = None;
                 job.push_log("任务已手动停止".to_string());
             }
@@ -672,6 +675,7 @@ impl GrabberManager {
                 status: "QUEUED".to_string(),
                 attempts: 0,
                 started_at: Utc::now().to_rfc3339(),
+                finished_at: None,
                 next_retry_at: None,
                 last_error: None,
                 created_instance_id: existing.clone(),
@@ -716,6 +720,7 @@ impl GrabberManager {
             status: "RUNNING".to_string(),
             attempts: 0,
             started_at: Utc::now().to_rfc3339(),
+            finished_at: None,
             next_retry_at: None,
             last_error: None,
             created_instance_id: existing.clone(),
@@ -805,6 +810,7 @@ impl GrabberManager {
                         };
                         me.with_job(&id, |j| {
                             j.view.status = "STOPPED".to_string();
+                            j.view.finished_at = Some(Utc::now().to_rfc3339());
                             j.push_log(format!("{}，排队已取消（可点「重新开始」单独启动）", reason));
                         })
                         .await;
@@ -834,6 +840,7 @@ impl GrabberManager {
         let mut what = None;
         self.with_job(id, |j| {
             j.view.status = "FAILED".to_string();
+            j.view.finished_at = Some(Utc::now().to_rfc3339());
             j.view.next_retry_at = None;
             j.push_log(line.clone());
             what = Some((j.view.display_name.clone(), j.view.account_name.clone(), j.view.region.clone(), j.view.last_error.clone()));
@@ -976,11 +983,16 @@ impl GrabberManager {
         if let Some(data) = crate::lifecycle::user_data(req.cloud_init_script.as_deref(), req.agent.as_ref()) {
             metadata.insert("user_data".to_string(), json!(B64.encode(data.as_bytes())));
         }
-        let mut active_specs = p.specs.clone();
+        // Per-(spec_index, AD) combinations that returned explicit 400 LimitExceeded / QuotaExceeded.
+        // E2.1.Micro quotas are per-AD, so one AD hitting LimitExceeded must NOT skip other ADs.
+        let mut skipped_pairs: std::collections::HashSet<(usize, String)> = std::collections::HashSet::new();
+        let total_pairs = p.specs.len() * p.ads.len();
         loop {
-            let mut drop_spec: Option<usize> = None;
-            for (si, (spec, image_id)) in active_specs.iter().enumerate() {
+            for (si, (spec, image_id)) in p.specs.iter().enumerate() {
                 for ad in &p.ads {
+                    if skipped_pairs.contains(&(si, ad.clone())) {
+                        continue;
+                    }
                     if !self.jobs.read().await.get(id).is_some_and(|j| j.view.status == "RUNNING") {
                         return None;
                     }
@@ -1033,21 +1045,28 @@ impl GrabberManager {
                         }
                         Ok(resp) => {
                             let msg = resp.body.get("message").and_then(|v| v.as_str()).unwrap_or("Unknown error").to_string();
+                            let code = resp.body.get("code").and_then(|v| v.as_str()).unwrap_or("");
                             let status = resp.status;
-                            // LimitExceeded on one spec: drop this spec instead of hammering a permanently
-                            // over-quota spec every round while smaller fallbacks remain.
-                            let is_limit = msg.contains("LimitExceeded") || msg.to_ascii_lowercase().contains("limit");
-                            let has_fallback = active_specs.len() > 1;
-                            let fatal = matches!(status, 400 | 401 | 403 | 404) && !is_capacity_error(status, &msg) && !(is_limit && has_fallback);
+                            // Only explicit HTTP 400 LimitExceeded/QuotaExceeded marks this (spec, AD) pair
+                            // as exhausted; 429 rate limits must keep retrying with Retry-After backoff.
+                            let is_limit = status == 400 && matches!(code, "LimitExceeded" | "QuotaExceeded");
+                            if is_limit {
+                                skipped_pairs.insert((si, ad.clone()));
+                            }
+                            let has_remaining = skipped_pairs.len() < total_pairs;
+                            let fatal = matches!(status, 400 | 401 | 403 | 404) && !is_capacity_error(status, &msg) && !(is_limit && has_remaining);
                             let wait = self.note_retry(id, *attempt, &tag, status, resp.retry_after, &msg, interval_sec, req.jitter_sec, &mut backoff_level).await;
                             if fatal {
-                                self.fail(id, "遇到不可重试的错误，任务停止".to_string()).await;
+                                let why = if is_limit {
+                                    "所有候选规格在全部可用域均超出账号额度，任务停止".to_string()
+                                } else {
+                                    "遇到不可重试的错误，任务停止".to_string()
+                                };
+                                self.fail(id, why).await;
                                 return None;
                             }
-                            if is_limit && has_fallback {
-                                self.log(id, format!("⏭️ 规格 {} 超出账号额度，自动跳过并继续尝试降级规格", tag)).await;
-                                drop_spec = Some(si);
-                                break;
+                            if is_limit {
+                                self.log(id, format!("⏭️ {} 超出额度，后续跳过该组合并继续尝试其余可用域/规格", tag)).await;
                             }
                             wait
                         }
@@ -1059,16 +1078,10 @@ impl GrabberManager {
                     };
                     tokio::time::sleep(std::time::Duration::from_secs(wait_sec)).await;
                 }
-                if drop_spec.is_some() {
-                    break;
-                }
             }
-            if let Some(si) = drop_spec {
-                active_specs.remove(si);
-                if active_specs.is_empty() {
-                    self.fail(id, "所有候选规格均超出账号额度，任务停止".to_string()).await;
-                    return None;
-                }
+            if skipped_pairs.len() >= total_pairs {
+                self.fail(id, "所有候选规格在全部可用域均超出账号额度，任务停止".to_string()).await;
+                return None;
             }
         }
     }
@@ -1244,6 +1257,7 @@ impl GrabberManager {
         self.with_job(id, |j| {
             j.view.attempts = attempt;
             j.view.status = "SUCCEEDED".to_string();
+            j.view.finished_at = Some(Utc::now().to_rfc3339());
             j.view.finishing = true;
             j.view.next_retry_at = None;
             j.view.last_error = None;

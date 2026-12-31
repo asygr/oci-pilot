@@ -640,10 +640,16 @@ async fn fleet_usage(State(state): State<AppState>, Query(q): Query<FreshQ>) -> 
     for (idx, acc) in accounts.into_iter().enumerate() {
         let (cache, gate) = (state.cache.clone(), gate.clone());
         let fresh = q.wants_refresh(&acc.id);
+        let skip_other = q.is_single_other(&acc.id);
         set.spawn(async move {
             let key = format!("/accounts/{}/~usage", acc.id);
-            if !fresh && let Some((item, at)) = cache.get_part::<Value>(&key).await {
-                return (idx, at, item);
+            if !fresh {
+                if let Some((item, at)) = cache.get_part::<Value>(&key).await {
+                    return (idx, at, item);
+                }
+                if skip_other && let Some((item, at)) = cache.get_part_stale::<Value>(&key).await {
+                    return (idx, at, item);
+                }
             }
             if !fresh && patrol::given_up(&acc.id) {
                 let item = json!({
@@ -1218,14 +1224,7 @@ async fn unassign_public_ip(
 // Storage
 // ============================================================
 
-#[derive(serde::Serialize)]
-struct RegionalBootVolume {
-    region: String,
-    #[serde(flatten)]
-    inner: storage::BootVolumeInfo,
-}
-
-async fn list_boot_volumes(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<RegionalBootVolume>> {
+async fn list_boot_volumes(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<RegionQ>) -> ApiResult<Vec<storage::RegionalBootVolume>> {
     let acc = find_account(&state, &id).await?;
     let base = OciClient::new(acc.clone())?;
     let regions = match q.region.as_deref().filter(|r| !r.is_empty() && *r != "all") {
@@ -1236,7 +1235,7 @@ async fn list_boot_volumes(State(state): State<AppState>, Path(id): Path<String>
     let mut last_err = None;
     for r in regions {
         match storage::list_boot_volumes(&base.with_region(&r)).await {
-            Ok(l) => out.extend(l.into_iter().map(|inner| RegionalBootVolume { region: r.clone(), inner })),
+            Ok(l) => out.extend(l.into_iter().map(|inner| storage::RegionalBootVolume { region: r.clone(), inner })),
             Err(e) => last_err = Some(e),
         }
     }
@@ -1476,7 +1475,7 @@ async fn get_security(State(state): State<AppState>, headers: HeaderMap) -> ApiR
         .map(|t| {
             json!({
                 "id": t.id, "name": t.name, "prefix": t.prefix, "kind": t.kind,
-                "created_at": t.created_at, "last_used_at": t.last_used_at,
+                "created_at": t.created_at, "last_used_at": token_last_used(&t.hash, t.last_used_at.as_deref()),
                 "expires_at": crate::auth_guard::session_expires_at(t).map(|d| d.to_rfc3339()),
                 "current": Some(&t.hash) == mine.as_ref(),
             })
@@ -1737,6 +1736,11 @@ impl FreshQ {
             None => true,
         }
     }
+
+    /// True when the caller is retrying a single specific account and `acc_id` is NOT that target.
+    pub(crate) fn is_single_other(&self, acc_id: &str) -> bool {
+        self.account_id.as_deref().filter(|s| !s.is_empty()).is_some_and(|target| target != acc_id)
+    }
 }
 
 async fn fleet_overview(State(state): State<AppState>, Query(q): Query<FreshQ>) -> Result<Response, ApiError> {
@@ -1749,12 +1753,17 @@ async fn fleet_overview(State(state): State<AppState>, Query(q): Query<FreshQ>) 
     // server's IP don't all call the cloud API in the same second.
     let gate = Arc::new(tokio::sync::Semaphore::new(3));
     for (idx, acc) in accounts.into_iter().enumerate() {
-        let (gate, cache, fresh) = (gate.clone(), state.cache.clone(), q.wants_refresh(&acc.id));
+        let (gate, cache, fresh, skip_other) = (gate.clone(), state.cache.clone(), q.wants_refresh(&acc.id), q.is_single_other(&acc.id));
         set.spawn(async move {
             let summary = acc.redacted();
             let key = format!("/accounts/{}/~overview", acc.id);
-            if !fresh && let Some(((health, audit), at)) = cache.get_part::<Checked>(&key).await {
-                return (idx, at, FleetAccountItem { account: summary, health, audit });
+            if !fresh {
+                if let Some(((health, audit), at)) = cache.get_part::<Checked>(&key).await {
+                    return (idx, at, FleetAccountItem { account: summary, health, audit });
+                }
+                if skip_other && let Some(((health, audit), at)) = cache.get_part_stale::<Checked>(&key).await {
+                    return (idx, at, FleetAccountItem { account: summary, health, audit });
+                }
             }
             if !fresh && patrol::given_up(&acc.id) {
                 let health = identity::HealthReport {
@@ -1781,7 +1790,9 @@ async fn fleet_overview(State(state): State<AppState>, Query(q): Query<FreshQ>) 
                 }
                 Err(e) => (key_error_report(&acc, e), None),
             };
-            let transient = health.status == "RATE_LIMITED" || (health.status == "ERROR" && (health.http_status == 0 || health.http_status >= 500));
+            let transient = health.status == "RATE_LIMITED"
+                || (health.status == "ALIVE" && audit.is_none())
+                || (health.status == "ERROR" && (health.http_status == 0 || health.http_status >= 500));
             cache.put_part_status(key, &(&health, &audit), if transient { 503 } else { 200 }).await;
             (idx, now_sec(), FleetAccountItem { account: summary, health, audit })
         });
@@ -1847,30 +1858,41 @@ fn now_sec() -> u64 {
     chrono::Utc::now().timestamp().max(0) as u64
 }
 
+/// Check local cache / refused circuit-breaker for an account's machines without hitting Oracle.
+async fn machines_cached(cache: &crate::cache::ApiCache, acc: &AccountConfig, skip_other: bool) -> Option<(Vec<compute::InstanceInfo>, Vec<PartialErr>, u64)> {
+    let whole = format!("/accounts/{}/instances", acc.id);
+    let partial = format!("/accounts/{}/~instances", acc.id);
+    if let Some((list, at)) = cache.get_part(&whole).await {
+        return Some((list, vec![], at));
+    }
+    if let Some(((list, errs), at)) = cache.get_part(&partial).await {
+        return Some((list, errs, at));
+    }
+    if skip_other && let Some(((list, errs), at)) = cache.get_part_stale(&partial).await {
+        return Some((list, errs, at));
+    }
+    if patrol::given_up(&acc.id) {
+        return Some((
+            vec![],
+            vec![PartialErr {
+                account_id: acc.id.clone(),
+                account_name: acc.label(),
+                region: acc.region.clone(),
+                error: "Oracle 拒绝了这个账号的密钥，面板没有再去访问".into(),
+            }],
+            now_sec(),
+        ));
+    }
+    None
+}
+
 /// Every machine of an account, as kept or (nothing kept, or `fresh`) from Oracle, and since when.
 /// A complete list is the same thing as the account's own instances page, and shares its place.
 async fn machines_of(cache: &crate::cache::ApiCache, acc: &AccountConfig, fresh: bool) -> (Vec<compute::InstanceInfo>, Vec<PartialErr>, u64) {
     let whole = format!("/accounts/{}/instances", acc.id);
     let partial = format!("/accounts/{}/~instances", acc.id);
-    if !fresh {
-        if let Some((list, at)) = cache.get_part(&whole).await {
-            return (list, vec![], at);
-        }
-        if let Some(((list, errs), at)) = cache.get_part(&partial).await {
-            return (list, errs, at);
-        }
-        if patrol::given_up(&acc.id) {
-            return (
-                vec![],
-                vec![PartialErr {
-                    account_id: acc.id.clone(),
-                    account_name: acc.label(),
-                    region: acc.region.clone(),
-                    error: "Oracle 拒绝了这个账号的密钥，面板没有再去访问".into(),
-                }],
-                now_sec(),
-            );
-        }
+    if !fresh && let Some(hit) = machines_cached(cache, acc, false).await {
+        return hit;
     }
     let (list, errs) = instances_for_report(acc, &None).await;
     patrol::observe(&acc.id, &list, errs.is_empty());
@@ -1891,12 +1913,18 @@ async fn fleet_instances(State(state): State<AppState>, Query(q): Query<FleetIns
     for (idx, acc) in accounts.into_iter().enumerate() {
         let (cache, gate) = (state.cache.clone(), gate.clone());
         let fresh = q.refresh.is_some() && q.account_id.as_deref().filter(|s| !s.is_empty()).is_none_or(|t| t == acc.id);
+        let skip_other = q.account_id.as_deref().filter(|s| !s.is_empty()).is_some_and(|t| t != acc.id);
         set.spawn(async move {
-            let _permit = gate.acquire_owned().await;
-            if idx > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(rand::random_range(100..400))).await;
-            }
-            let (insts, errs, at) = machines_of(&cache, &acc, fresh).await;
+            // Serve cache hits and refused accounts immediately with zero semaphore/jitter delay.
+            let (insts, errs, at) = if !fresh && let Some(hit) = machines_cached(&cache, &acc, skip_other).await {
+                hit
+            } else {
+                let _permit = gate.acquire_owned().await;
+                if idx > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(rand::random_range(100..400))).await;
+                }
+                machines_of(&cache, &acc, true).await
+            };
             let mapped = insts
                 .into_iter()
                 .map(|instance| FleetInstance {
@@ -2247,19 +2275,33 @@ pub async fn run_server(host: &str, port: u16) -> anyhow::Result<()> {
     let app = build_router(state.clone());
     // Listening: a self-upgrade that restarted into this version has succeeded.
     crate::selfupdate::finalize(&data_dir);
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-    tracing::info!("收到退出信号，正在刷新缓存与状态到磁盘...");
+    let shut_state = state.clone();
+    let shutdown = async move {
+        shutdown_signal().await;
+        tracing::info!("收到退出信号，立即唤醒长轮询并刷新缓存与状态到磁盘...");
+        // Wake 25s agent long-polls immediately so axum finishes well inside Docker's 10s stop window.
+        crate::agent::begin_shutdown();
+        flush_all_state(&shut_state).await;
+    };
+    let serve = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown);
+    if let Err(e) = serve.await {
+        tracing::warn!("HTTP 服务退出异常：{:#}", e);
+    }
+    // Second quick flush to capture any last in-flight writes before exiting.
+    flush_all_state(&state).await;
+    Ok(())
+}
+
+async fn flush_all_state(state: &AppState) {
     state.cache.flush_now().await;
     crate::agent_history::flush_now();
-    {
+    if has_token_touches() {
         let mut cfg = state.config.write().await;
         if flush_token_touches(&mut cfg) {
-            let _ = save(&state, &cfg).await;
+            let _ = save(state, &cfg).await;
         }
     }
-    Ok(())
 }
 
 async fn shutdown_signal() {
@@ -2290,6 +2332,13 @@ static TOKEN_TOUCHES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Strin
 pub(crate) fn touch_token(hash: &str) {
     let ts = chrono::Utc::now().to_rfc3339();
     TOKEN_TOUCHES.lock().unwrap_or_else(|e| e.into_inner()).insert(hash.to_string(), ts);
+}
+
+pub(crate) fn token_last_used(hash: &str, saved: Option<&str>) -> Option<String> {
+    if let Some(ts) = TOKEN_TOUCHES.lock().unwrap_or_else(|e| e.into_inner()).get(hash) {
+        return Some(ts.clone());
+    }
+    saved.map(String::from)
 }
 
 pub(crate) fn has_token_touches() -> bool {

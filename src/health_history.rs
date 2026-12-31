@@ -34,10 +34,16 @@ pub struct HealthHistoryStore {
 
 impl HealthHistoryStore {
     pub fn load(path: PathBuf) -> Self {
-        let initial = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<HashMap<String, AccountHealthHistory>>(&s).ok())
-            .unwrap_or_default();
+        let initial = match std::fs::read_to_string(&path) {
+            Ok(s) => match serde_json::from_str::<HashMap<String, AccountHealthHistory>>(&s) {
+                Ok(v) => v,
+                Err(_) => {
+                    crate::backup::preserve_corrupt(&path);
+                    HashMap::new()
+                }
+            },
+            Err(_) => HashMap::new(),
+        };
         Self {
             data: Arc::new(RwLock::new(initial)),
             path,

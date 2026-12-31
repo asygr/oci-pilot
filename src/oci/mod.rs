@@ -109,7 +109,7 @@ fn remaining_cooldown(account_id: &str) -> Option<std::time::Duration> {
     }
 }
 
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
@@ -259,29 +259,56 @@ impl OciClient {
         body: Option<&Value>,
     ) -> Result<OciResponse> {
         let retries = if method == Method::GET { 3 } else { 0 };
+        let max_wait = std::time::Duration::from_secs(if method == Method::GET { 15 } else { 30 });
         let mut attempt = 0;
-        loop {
-            if let Some(wait) = remaining_cooldown(&self.account.id) {
-                if method == Method::GET {
-                    // Cap wait on interactive reads so UI doesn't hang for minutes; long cooldowns
-                    // still pause background loops and avoid piling onto a throttled tenancy.
-                    tokio::time::sleep(wait.min(std::time::Duration::from_secs(15))).await;
-                } else {
-                    tokio::time::sleep(wait.min(std::time::Duration::from_secs(30))).await;
-                }
+        let synthetic_429 = |wait: std::time::Duration| -> OciResponse {
+            let secs = wait.as_secs().max(1);
+            OciResponse {
+                status: 429,
+                ok: false,
+                body: serde_json::json!({
+                    "code": "TooManyRequests",
+                    "message": format!("该账号正处于 Oracle 限流冷却中（剩余约 {} 秒），已暂停发包避免触发风控", secs),
+                }),
+                next_page: None,
+                retry_after: Some(secs),
             }
-            let resp = {
+        };
+        loop {
+            let resp = loop {
+                if let Some(wait) = remaining_cooldown(&self.account.id) {
+                    if wait > max_wait {
+                        return Ok(synthetic_429(wait));
+                    }
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
                 let _permit = self.limiter.acquire().await.expect("semaphore closed");
-                self.request_once(method.clone(), host, path_and_query, body).await?
+                // Re-check after acquiring the per-account permit so queued sibling calls
+                // (e.g. concurrent VNIC lookups) immediately observe a 429 triggered ahead of them.
+                if let Some(wait) = remaining_cooldown(&self.account.id) {
+                    drop(_permit);
+                    if wait > max_wait {
+                        return Ok(synthetic_429(wait));
+                    }
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                break self.request_once(method.clone(), host, path_and_query, body).await?;
             };
             if resp.status == 429 {
                 let cool = resp.retry_after.unwrap_or(if method == Method::GET { 10 } else { 45 });
                 note_cooldown(&self.account.id, cool);
+                // If Oracle asked us to cool down longer than this request's wait budget,
+                // return 429 immediately instead of hammering again before cooldown expires.
+                if cool > max_wait.as_secs() {
+                    return Ok(resp);
+                }
             }
             if (resp.status == 429 || matches!(resp.status, 502..=504)) && attempt < retries {
                 attempt += 1;
                 let base_ms = if resp.status == 429 {
-                    resp.retry_after.map(|s| s.min(30) * 1000).unwrap_or(1500u64 * (1 << attempt))
+                    resp.retry_after.map(|s| s * 1000).unwrap_or(1500u64 * (1 << attempt))
                 } else {
                     800u64 * (1 << attempt)
                 };
@@ -387,11 +414,11 @@ impl OciClient {
                 .await
             {
                 match proxied {
-                    Ok((status, text, next_page)) => {
+                    Ok((status, text, next_page, retry_after)) => {
                         note_egress(&self.account.id, "agent", None);
                         let ok = (200..300).contains(&status);
                         let json = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
-                        return Ok(OciResponse { status, ok, body: json, next_page, retry_after: None });
+                        return Ok(OciResponse { status, ok, body: json, next_page, retry_after });
                     }
                     // Reads are safe to repeat. A write may already have reached OCI: sending it
                     // again could launch a second instance, so that error goes to the caller.

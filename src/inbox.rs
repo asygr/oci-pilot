@@ -41,7 +41,16 @@ static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
 
 pub fn init(data: &Path) {
     let path = data.join("notices.json");
-    let items = std::fs::read_to_string(&path).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
+    let items = match std::fs::read_to_string(&path) {
+        Ok(r) => match serde_json::from_str(&r) {
+            Ok(v) => v,
+            Err(_) => {
+                crate::backup::preserve_corrupt(&path);
+                Vec::new()
+            }
+        },
+        Err(_) => Vec::new(),
+    };
     let _ = STORE.set(Mutex::new(Store { items, path }));
 }
 

@@ -103,7 +103,7 @@ impl TaskManager {
             let mut finished: Vec<(String, String)> = snap
                 .iter()
                 .filter(|v| v.status != "RUNNING" && !left_open(&snap, v))
-                .map(|v| (v.id.clone(), v.started_at.clone()))
+                .map(|v| (v.id.clone(), v.finished_at.clone().unwrap_or_else(|| v.started_at.clone())))
                 .collect();
             if finished.len() > MAX_FINISHED_TASKS {
                 finished.sort_by(|a, b| b.1.cmp(&a.1));

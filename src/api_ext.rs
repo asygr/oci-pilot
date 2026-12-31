@@ -306,12 +306,17 @@ async fn fleet_egress(State(st): State<AppState>, Query(q): Query<FreshQ>) -> Re
     let gate = Arc::new(tokio::sync::Semaphore::new(3));
     let mut set = JoinSet::new();
     for (idx, acc) in accounts.into_iter().enumerate() {
-        let (gate, cache, fresh) = (gate.clone(), st.cache.clone(), q.wants_refresh(&acc.id));
+        let (gate, cache, fresh, skip_other) = (gate.clone(), st.cache.clone(), q.wants_refresh(&acc.id), q.is_single_other(&acc.id));
         set.spawn(async move {
             let key = format!("/accounts/{}/~egress", acc.id);
             let now = chrono::Utc::now().timestamp().max(0) as u64;
-            if !fresh && let Some((row, at)) = cache.get_part::<FleetEgress>(&key).await {
-                return (row, at);
+            if !fresh {
+                if let Some((row, at)) = cache.get_part::<FleetEgress>(&key).await {
+                    return (row, at);
+                }
+                if skip_other && let Some((row, at)) = cache.get_part_stale::<FleetEgress>(&key).await {
+                    return (row, at);
+                }
             }
             if !fresh && patrol::given_up(&acc.id) {
                 return (
@@ -351,9 +356,11 @@ async fn fleet_egress(State(st): State<AppState>, Query(q): Query<FreshQ>) -> Re
     }
     let mut out = Vec::new();
     let mut oldest = chrono::Utc::now().timestamp().max(0) as u64;
-    while let Some(Ok((x, at))) = set.join_next().await {
-        oldest = oldest.min(at);
-        out.push(x);
+    while let Some(res) = set.join_next().await {
+        if let Ok((x, at)) = res {
+            oldest = oldest.min(at);
+            out.push(x);
+        }
     }
     out.sort_by(|a, b| b.total_bytes.partial_cmp(&a.total_bytes).unwrap_or(std::cmp::Ordering::Equal));
     Ok(([(crate::cache::FETCHED_AT, oldest.to_string())], Json(out)).into_response())

@@ -3,10 +3,11 @@ import { Gauge, RefreshCw, Wallet } from 'lucide-react'
 import { freshly } from '../../api'
 import { api2 } from '../../api2'
 import { useApp } from '../../app/store'
-import { useAsync } from '../../lib/hooks'
+import { errMsg, useAsync } from '../../lib/hooks'
 import { href } from '../../lib/router'
 import { Bar, ErrorBanner, ErrorsBanner, PageHeader, Section } from '../../ui/bits'
 import { Select } from '../../ui/Select'
+import { useToast } from '../../ui/toast'
 import { instPath } from '../instances/actions'
 
 const FREE_TB = 10
@@ -15,17 +16,21 @@ const fmtTraffic = (n: number) => (n >= 1e12 ? `${(n / 1e12).toFixed(2)} TB` : n
 
 export function TrafficPage() {
   const app = useApp()
+  const toast = useToast()
   const fe = useAsync(() => api2.fleetEgress(), [])
   const [accFilter, setAccFilter] = useState('ALL')
-  const [retryingId, setRetryingId] = useState<string | null>(null)
+  const [retryingIds, setRetryingIds] = useState<string[]>([])
 
   const retryOne = async (accountId: string) => {
-    setRetryingId(accountId)
+    setRetryingIds((prev) => (prev.includes(accountId) ? prev : [...prev, accountId]))
     try {
       const res = await freshly(() => api2.fleetEgress(accountId))
-      fe.setData(res)
+      const updated = res.find((x) => x.account_id === accountId)
+      fe.setData((prev) => (prev && updated ? prev.map((x) => (x.account_id === accountId ? updated : x)) : res))
+    } catch (e) {
+      toast(errMsg(e), { isErr: true })
     } finally {
-      setRetryingId((cur) => (cur === accountId ? null : cur))
+      setRetryingIds((prev) => prev.filter((id) => id !== accountId))
     }
   }
 
@@ -105,10 +110,10 @@ export function TrafficPage() {
                             <button
                               type="button"
                               className="link text-[12px]"
-                              disabled={retryingId === a.account_id}
+                              disabled={retryingIds.includes(a.account_id)}
                               onClick={() => retryOne(a.account_id)}
                             >
-                              {retryingId === a.account_id ? '重试中…' : '重试'}
+                              {retryingIds.includes(a.account_id) ? '重试中…' : '重试'}
                             </button>
                           </span>
                         )}

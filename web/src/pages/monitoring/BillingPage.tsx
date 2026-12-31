@@ -3,11 +3,12 @@ import type { ReactNode } from 'react'
 import { AlertTriangle, CheckCircle2, CreditCard, RefreshCw, Wallet } from 'lucide-react'
 import { api, freshly } from '../../api'
 import { useApp } from '../../app/store'
-import { useAsync } from '../../lib/hooks'
+import { errMsg, useAsync } from '../../lib/hooks'
 import { byCurrency, isCharged, isCredit, moneyText } from '../../lib/money'
 import { href } from '../../lib/router'
 import { Badge, EmptyState, ErrorBanner, PageHeader, Section } from '../../ui/bits'
 import { Select } from '../../ui/Select'
+import { useToast } from '../../ui/toast'
 
 /** Serf tile foot: the state as an icon + words; the figure above stays in ink. */
 function TileFoot({ tone, children }: { tone: 'good' | 'warn' | 'bad'; children: ReactNode }) {
@@ -22,17 +23,21 @@ function TileFoot({ tone, children }: { tone: 'good' | 'warn' | 'bad'; children:
 
 export function BillingPage() {
   const app = useApp()
+  const toast = useToast()
   const fu = useAsync(() => api.fleetUsage(), [])
   const [typeFilter, setTypeFilter] = useState<'ALL' | 'ALERT' | 'TRIAL' | 'PAYG' | 'FREE'>('ALL')
-  const [retryingId, setRetryingId] = useState<string | null>(null)
+  const [retryingIds, setRetryingIds] = useState<string[]>([])
 
   const retryOne = async (accountId: string) => {
-    setRetryingId(accountId)
+    setRetryingIds((prev) => (prev.includes(accountId) ? prev : [...prev, accountId]))
     try {
       const res = await freshly(() => api.fleetUsage(accountId))
-      fu.setData(res)
+      const updated = res.find((x) => x.account_id === accountId)
+      fu.setData((prev) => (prev && updated ? prev.map((x) => (x.account_id === accountId ? updated : x)) : res))
+    } catch (e) {
+      toast(errMsg(e), { isErr: true })
     } finally {
-      setRetryingId((cur) => (cur === accountId ? null : cur))
+      setRetryingIds((prev) => prev.filter((id) => id !== accountId))
     }
   }
 
@@ -224,10 +229,10 @@ export function BillingPage() {
                               <button
                                 type="button"
                                 className="link text-[12px]"
-                                disabled={retryingId === u.account_id}
+                                disabled={retryingIds.includes(u.account_id)}
                                 onClick={() => retryOne(u.account_id)}
                               >
-                                {retryingId === u.account_id ? '重试中…' : '重试'}
+                                {retryingIds.includes(u.account_id) ? '重试中…' : '重试'}
                               </button>
                             </span>
                           )}
