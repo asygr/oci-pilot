@@ -37,7 +37,7 @@ export function BlockVolumesPage({ route }: { route: Route }) {
 
   const ids = app.scopedIds
   const effectiveAcc = accFilter !== 'ALL' && ids.includes(accFilter) ? accFilter : 'ALL'
-  const { rows, errors, loading, progress, reload } = useFanout('block-volumes', ids, (id) => api2.listBlockVolumes(id))
+  const { rows, errors, loading, progress, reload, retryAccount } = useFanout('block-volumes', ids, (id) => api2.listBlockVolumes(id))
   const filtered = useMemo(() => {
     const t = q.trim().toLowerCase()
     return rows.filter((r) => {
@@ -132,7 +132,7 @@ export function BlockVolumesPage({ route }: { route: Route }) {
         }
       />
       <LoadProgress done={progress.done} total={progress.total} loading={loading} />
-      <ErrorsBanner errors={errors} label={app.accountName} onRetry={() => reload()} />
+      <ErrorsBanner errors={errors} label={app.accountName} onRetry={() => reload()} onRetryAccount={retryAccount} />
       {!loading && rows.length === 0 && errors.length === 0 ? (
         <EmptyState
           icon={Database}

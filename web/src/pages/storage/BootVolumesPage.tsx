@@ -32,7 +32,7 @@ export function BootVolumesPage({ route }: { route: Route }) {
   const [use, setUse] = useState<DiskSource | null>(null)
 
   const ids = app.scopedIds
-  const { rows, errors, loading, progress, reload } = useFanout('boot-volumes', ids, (id) => api.listBootVolumes(id))
+  const { rows, errors, loading, progress, reload, retryAccount } = useFanout('boot-volumes', ids, (id) => api.listBootVolumes(id))
 
   const usage = useMemo(() => {
     const m = new Map<string, number>()
@@ -165,7 +165,7 @@ export function BootVolumesPage({ route }: { route: Route }) {
       />
 
       <LoadProgress done={progress.done} total={progress.total} loading={loading} />
-      <ErrorsBanner errors={errors} label={app.accountName} onRetry={() => reload()} />
+      <ErrorsBanner errors={errors} label={app.accountName} onRetry={() => reload()} onRetryAccount={retryAccount} />
 
       {ids.length === 1 && rows.length > 0 && (
         <div className="card mb-4 max-w-md p-4">

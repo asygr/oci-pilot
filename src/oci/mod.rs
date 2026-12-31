@@ -144,6 +144,7 @@ fn note_egress(account_id: &str, via: &str, note: Option<String>) {
 
 pub fn build_http(proxy: Option<&str>, timeout_secs: u64) -> Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
+        .user_agent(concat!("oci-pilot/", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .pool_max_idle_per_host(6)
         .pool_idle_timeout(std::time::Duration::from_secs(90));

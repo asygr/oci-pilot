@@ -1993,9 +1993,17 @@ async fn batch_sync_accounts(State(state): State<AppState>, Json(req): Json<Batc
             .cloned()
             .collect()
     };
+    let gate = Arc::new(tokio::sync::Semaphore::new(3));
     let mut set = JoinSet::new();
-    for acc in targets {
-        set.spawn(async move { (acc.id.clone(), enrich(&acc).await) });
+    for (idx, acc) in targets.into_iter().enumerate() {
+        let gate = gate.clone();
+        set.spawn(async move {
+            let _permit = gate.acquire_owned().await;
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(rand::random_range(150..500))).await;
+            }
+            (acc.id.clone(), enrich(&acc).await)
+        });
     }
     let mut synced = 0usize;
     let mut failed = 0usize;
@@ -2034,12 +2042,13 @@ struct GrabTemplate {
 
 async fn fleet_batch_grab(State(state): State<AppState>, Json(req): Json<FleetBatchGrabReq>) -> ApiResult<Value> {
     let accounts: Vec<AccountConfig> = state.config.read().await.accounts.iter().filter(|a| req.account_ids.contains(&a.id)).cloned().collect();
+    let gate = Arc::new(tokio::sync::Semaphore::new(3));
     let mut set = JoinSet::new();
     // One generated pair is shared by every account of the batch that has no key of its own.
     let mut generated: Option<sshkeys::Resolved> = None;
     let mut failed = Vec::new();
-    for acc in accounts {
-        let grabber = state.grabber.clone();
+    for (idx, acc) in accounts.into_iter().enumerate() {
+        let (grabber, gate) = (state.grabber.clone(), gate.clone());
         let mut m = req.template.rest.clone();
         m.insert("account_id".into(), json!(acc.id));
         let mut parsed: Result<GrabRequest, _> = serde_json::from_value(Value::Object(m));
@@ -2054,6 +2063,10 @@ async fn fleet_batch_grab(State(state): State<AppState>, Json(req): Json<FleetBa
             }
         }
         set.spawn(async move {
+            let _permit = gate.acquire_owned().await;
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(rand::random_range(250..900))).await;
+            }
             let label = acc.label();
             let job_req = parsed.map_err(|e| (label.clone(), e.to_string()))?;
             grabber.start_job(acc, job_req).await.map(hide_token).map_err(|e| (label, format!("{:#}", e)))
@@ -2083,9 +2096,15 @@ async fn fleet_batch_open_ports(State(state): State<AppState>, Json(req): Json<F
         let cfg = state.config.read().await;
         cfg.accounts.iter().filter(|a| req.account_ids.contains(&a.id)).cloned().collect()
     };
+    let gate = Arc::new(tokio::sync::Semaphore::new(3));
     let mut set = JoinSet::new();
-    for acc in accounts {
+    for (idx, acc) in accounts.into_iter().enumerate() {
+        let gate = gate.clone();
         set.spawn(async move {
+            let _permit = gate.acquire_owned().await;
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(rand::random_range(150..500))).await;
+            }
             let label = acc.label();
             let base = match OciClient::new(acc.clone()) {
                 Ok(c) => c,
@@ -2122,9 +2141,15 @@ struct BatchAddAccountsReq {
 }
 
 async fn batch_add_accounts(State(state): State<AppState>, Json(req): Json<BatchAddAccountsReq>) -> ApiResult<Value> {
+    let gate = Arc::new(tokio::sync::Semaphore::new(3));
     let mut set = JoinSet::new();
     for (idx, item) in req.items.into_iter().enumerate() {
+        let gate = gate.clone();
         set.spawn(async move {
+            let _permit = gate.acquire_owned().await;
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(rand::random_range(150..500))).await;
+            }
             let name = item.name.clone().unwrap_or_default();
             build_account(item).await.map_err(|e| (idx, name, format!("{:#}", e)))
         });

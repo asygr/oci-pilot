@@ -30,7 +30,7 @@ export function ReservedIpsPage({ route }: { route: Route }) {
 
   const ids = app.scopedIds
   const effectiveAcc = accFilter !== 'ALL' && ids.includes(accFilter) ? accFilter : 'ALL'
-  const { rows, errors, loading, progress, reload } = useFanout('public-ips', ids, (id) => api.listPublicIps(id))
+  const { rows, errors, loading, progress, reload, retryAccount } = useFanout('public-ips', ids, (id) => api.listPublicIps(id))
 
   const filtered = useMemo(() => {
     const term = q.trim().toLowerCase()
@@ -117,7 +117,7 @@ export function ReservedIpsPage({ route }: { route: Route }) {
         }
       />
       <LoadProgress done={progress.done} total={progress.total} loading={loading} />
-      <ErrorsBanner errors={errors} label={app.accountName} onRetry={() => reload()} />
+      <ErrorsBanner errors={errors} label={app.accountName} onRetry={() => reload()} onRetryAccount={retryAccount} />
 
       {!loading && rows.length === 0 && errors.length === 0 ? (
         <EmptyState

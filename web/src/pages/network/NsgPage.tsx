@@ -22,7 +22,7 @@ export function NsgPage({ route }: { route: Route }) {
   const [accFilter, setAccFilter] = useState('ALL')
   const ids = app.scopedIds
   const effectiveAcc = accFilter !== 'ALL' && ids.includes(accFilter) ? accFilter : 'ALL'
-  const { rows: rawRows, errors, loading, progress, reload } = useFanout('nsgs', ids, (id) => api2.listNsgs(id))
+  const { rows: rawRows, errors, loading, progress, reload, retryAccount } = useFanout('nsgs', ids, (id) => api2.listNsgs(id))
   const rows = useMemo(
     () =>
       rawRows.filter(
@@ -88,7 +88,7 @@ export function NsgPage({ route }: { route: Route }) {
         }
       />
       <LoadProgress done={progress.done} total={progress.total} loading={loading} />
-      <ErrorsBanner errors={errors} label={app.accountName} onRetry={() => reload()} />
+      <ErrorsBanner errors={errors} label={app.accountName} onRetry={() => reload()} onRetryAccount={retryAccount} />
       {!loading && rawRows.length === 0 && errors.length === 0 ? (
         <EmptyState
           icon={ShieldHalf}

@@ -29,7 +29,7 @@ export function SecurityListsPage({ route }: { route: Route }) {
 
   const ids = app.scopedIds
   const activeAccs = useMemo(() => accs.filter((id) => ids.includes(id)), [accs, ids])
-  const { rows, errors, loading, progress, reload } = useFanout('security-lists', ids, (id) => api.listSecurityLists(id))
+  const { rows, errors, loading, progress, reload, retryAccount } = useFanout('security-lists', ids, (id) => api.listSecurityLists(id))
 
   const filtered = useMemo(() => {
     const term = q.trim().toLowerCase()
@@ -111,7 +111,7 @@ export function SecurityListsPage({ route }: { route: Route }) {
       />
 
       <LoadProgress done={progress.done} total={progress.total} loading={loading} />
-      <ErrorsBanner errors={errors} label={app.accountName} onRetry={() => reload()} />
+      <ErrorsBanner errors={errors} label={app.accountName} onRetry={() => reload()} onRetryAccount={retryAccount} />
 
       {!loading && rows.length === 0 && errors.length === 0 ? (
         <EmptyState
